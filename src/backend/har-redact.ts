@@ -19,6 +19,7 @@ import {
   type Redaction,
 } from '../shared/redact.ts';
 import {
+  bodyKind,
   isTextual,
   KnownValues,
   looksCompressed,
@@ -183,6 +184,37 @@ export function textOfBytes(
   }
 }
 
+/**
+ * How many bytes at the end of `bytes` are the start of a UTF-8 character that was cut off: 0 to
+ * 3. A body kept to its first few MB can end partway through one.
+ */
+export function cutUtf8Tail(bytes: Uint8Array): number {
+  const n = bytes.length;
+  for (let back = 1; back <= Math.min(3, n); back++) {
+    const byte = bytes[n - back]!;
+    if ((byte & 0xc0) === 0x80) continue; // A continuation byte: look further back.
+    const needs = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+    return needs > back ? back : 0;
+  }
+  return 0;
+}
+
+/** The media type the rules read: gRPC's isn't read as text, but a body that decodes as text is. */
+export function rulesType(mediaType: string): string {
+  return bodyKind(mediaType) === 'opaque' ? 'text/plain' : mediaType;
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** Bytes as UTF-8, or undefined if they aren't. */
+function utf8Text(bytes: Uint8Array): string | undefined {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
 function bytesOfText(text: string, encoding: Encoding): Buffer {
   if (encoding === 'latin1') return Buffer.from(text, 'latin1');
   const le = Buffer.from(text, 'utf16le');
@@ -233,6 +265,27 @@ function redactBodyText(
   const notChecked = { in: where, notScanned: 'binary', count: 1 };
   // Compressed without saying so: anyone can decompress it, and nothing in it can be checked.
   if (looksCompressed(bytes)) return { text: undefined, records, notScanned: notChecked, leftOut: true };
+  // Cut short inside a UTF-8 character, so written as base64: read as UTF-8 without that half
+  // character, as the window and agents read UTF-8, whatever its type (security review 2, F8).
+  // Written back as base64, the half character after it unless a value hidden runs to the cut.
+  if (options.cut) {
+    const tail = cutUtf8Tail(bytes);
+    // What's before the half character, if it's UTF-8 (all the bytes, if UTF-8, were text already).
+    const kept = utf8Text(bytes.subarray(0, bytes.length - tail));
+    if (kept !== undefined && !kept.includes('\u0000')) {
+      const result = redactBody(kept, rulesType(mediaType), known, { cut: true });
+      add(result.records);
+      const toCut = result.spans.some((s) => s.end >= kept.length);
+      const end = toCut ? Buffer.alloc(0) : bytes.subarray(bytes.length - tail);
+      return {
+        // With nothing hidden, these are the same bytes.
+        text: Buffer.concat([Buffer.from(applySpans(kept, result.spans)), end]).toString('base64'),
+        records,
+        ...(result.notScanned ? { notScanned: { in: where, notScanned: result.notScanned, count: 1 } } : {}),
+        leftOut: false,
+      };
+    }
+  }
   const asText = isTextual(mediaType) ? textOfBytes(bytes, mediaType) : undefined;
   if (!asText) {
     // Not text, or text it can't read: not checked by its type's rules, but left out if its bytes

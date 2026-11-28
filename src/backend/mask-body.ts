@@ -8,9 +8,11 @@
  * them from source in tests.
  */
 import { applySpans, mergeSpans, redactHeader, redactUrl, type Span } from '../shared/redact.ts';
-import { bodyKind, isTextual, KnownValues, redactBody, secretInBytes } from '../shared/redact-body.ts';
-import { textOfBytes, type Encoding } from './har-redact.ts';
+import { isTextual, KnownValues, redactBody, secretInBytes } from '../shared/redact-body.ts';
+import { cutUtf8Tail, rulesType, textOfBytes, type Encoding } from './har-redact.ts';
 import type { SseItem } from '../shared/sse.ts';
+
+export { cutUtf8Tail };
 
 /** A byte range in a body, [start, end). */
 export type ByteRange = [number, number];
@@ -40,21 +42,6 @@ export const HIDDEN_BINARY =
   'This body isn’t text and holds what looks like a secret, so it isn’t shown while View › Hide Secrets is on.';
 
 const STAR = 0x2a;
-
-/**
- * How many bytes at the end of `bytes` are the start of a UTF-8 character that was cut off: 0 to
- * 3. A body kept to its first few MB can end partway through one.
- */
-export function cutUtf8Tail(bytes: Uint8Array): number {
-  const n = bytes.length;
-  for (let back = 1; back <= Math.min(3, n); back++) {
-    const byte = bytes[n - back]!;
-    if ((byte & 0xc0) === 0x80) continue; // A continuation byte: look further back.
-    const needs = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
-    return needs > back ? back : 0;
-  }
-  return 0;
-}
 
 interface Decoded {
   text: string;
@@ -146,11 +133,6 @@ export function byteRanges(text: string, spans: readonly Span[], encoding: Decod
     out.push([start, bytes]);
   }
   return out;
-}
-
-/** The media type the rules read: gRPC's isn't read as text, but a body that decodes as text is. */
-function rulesType(mediaType: string): string {
-  return bodyKind(mediaType) === 'opaque' ? 'text/plain' : mediaType;
 }
 
 /**
