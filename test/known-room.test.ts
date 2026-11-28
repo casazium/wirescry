@@ -637,15 +637,23 @@ describe('the MCP tools say when the list was full', () => {
       body: async (d) =>
         d.summary.id === 'bin'
           ? ({
-              size: 10,
-              truncated: false,
-              masked: { ranges: [], binary: true, ...(full ? { full: true } : {}) },
+              content: {
+                size: 10,
+                truncated: false,
+                masked: { ranges: [], binary: true, ...(full ? { full: true } : {}) },
+              },
+              stamp: 'S1',
             } as never)
           : ({
-              size: 10,
-              truncated: false,
-              masked: { text: 'x'.repeat(10), ranges: [], ...(full ? { full: true } : {}) },
+              content: {
+                size: 10,
+                truncated: false,
+                masked: { text: 'x'.repeat(10), ranges: [], ...(full ? { full: true } : {}) },
+              },
+              stamp: 'S1',
             } as never),
+      stamp: async () => 'S1',
+      bodySerial: () => 1,
       wsPage: () =>
         ({
           messages: [{ index: 0, fromClient: false, time: 0, size: 1, isBinary: false, base64: 'eA==' }],
