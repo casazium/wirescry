@@ -3,10 +3,23 @@ import { stat } from 'node:fs/promises';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createDecodeStream } from 'http-encoding';
-import type { BodyContent, Header } from '../shared/api';
+import type { BodyContent, BodyInfo, Header } from '../shared/api';
 
 /** Bodies sent to the UI are cut to this size; the full body stays in the store. */
 export const MAX_BODY_TO_UI = 5 * 1024 * 1024;
+
+/**
+ * Whether a body was cut short where it was recorded: kept only in part, or its connection closed
+ * before it ended. A known value's start at the end of what's kept is hidden (F8).
+ */
+export function cutShort(info: BodyInfo | undefined): boolean {
+  return info !== undefined && (info.incomplete === true || info.stored < info.size);
+}
+
+/** Whether what's read of a body ends where it was cut: read only in part, or cut short. */
+export function endsCut(info: BodyInfo | undefined, read: { truncated: boolean }): boolean {
+  return read.truncated || cutShort(info);
+}
 
 export function headerValue(headers: Header[] | undefined, name: string): string | undefined {
   const lower = name.toLowerCase();

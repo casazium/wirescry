@@ -40,7 +40,7 @@ import { knownPart } from './har-redact';
 import { HarRedactor, type RedactOutcome } from './redactor';
 import type { Encryptor } from './secure-store';
 import { BodyMemo, Nudger } from './body-memo';
-import { headerValue, toBodyContent, writeBodyToFile, type WrittenBody } from './body-content';
+import { endsCut, headerValue, toBodyContent, writeBodyToFile, type WrittenBody } from './body-content';
 import { exchangeType } from '../shared/exchange-type';
 import { Formatter, MAX_FORMAT_INPUT } from './formatter';
 import {
@@ -913,14 +913,8 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     /** For an agent (MCP): its own queue group, never dropped for the window's. */
     agent = false,
   ): Promise<MaskAnswer> => {
-    /**
-     * Whether what's read of a body ends where it was cut: read only in part, kept only in part, or
-     * ended early because its connection closed. A known value's start is hidden there (F8).
-     */
-    const endsCut = (which: BodySide, read: BodyContent): boolean => {
-      const info = which === 'request' ? exchange.requestBody : exchange.responseBody;
-      return read.truncated || info?.incomplete === true || (info !== undefined && info.stored < info.size);
-    };
+    const endsCutHere = (which: BodySide, read: BodyContent): boolean =>
+      endsCut(which === 'request' ? exchange.requestBody : exchange.responseBody, read);
     let request: { bytes: Uint8Array; mediaType: string; cut: boolean } | undefined;
     if (side === 'response') {
       try {
@@ -929,7 +923,9 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
           request = {
             bytes: Buffer.from(body.base64, 'base64'),
             mediaType: body.contentType ?? '',
-            cut: body.truncated,
+            // Cut by the same rule as when the request body itself is masked: half a character at its
+            // end is left off, so the rest can be read and its values learned.
+            cut: endsCutHere('request', body),
           };
         }
       } catch {
@@ -942,7 +938,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
       body: {
         bytes: Buffer.from(content.base64, 'base64'),
         mediaType: content.contentType ?? '',
-        cut: endsCut(side, content),
+        cut: endsCutHere(side, content),
       },
       ...(formatted !== undefined ? { formatted } : {}),
     });
