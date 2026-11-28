@@ -698,3 +698,141 @@ describe('redactHarEntry', () => {
     );
   });
 });
+
+describe('a body cut short inside a UTF-8 character (security review 2, F8)', () => {
+  const HALF = Buffer.from([0xc3]);
+  const content = (entry: Json) =>
+    (entry.response as { content: { text?: string; encoding?: string } }).content;
+  /** A response body of `type`, kept as `how`, with the bearer token known from its request. */
+  function cutBody(bytes: Buffer, type: string, how: 'kept' | 'early' | 'whole') {
+    return redact({
+      detail: detail({
+        requestHeaders: [['authorization', `Bearer ${BEARER}`]],
+        responseHeaders: [['content-type', type]],
+        responseBody: {
+          size: how === 'kept' ? bytes.length + 10 : bytes.length,
+          stored: bytes.length,
+          ...(how === 'early' ? { incomplete: true } : {}),
+        },
+      }),
+      requestBody: null,
+      responseBody: body(bytes),
+    });
+  }
+  const written = (entry: Json) => Buffer.from(content(entry).text!, 'base64');
+
+  it.each(['kept', 'early'] as const)(
+    'reads one %s as UTF-8 without its half character, of any type',
+    (how) => {
+      const bytes = Buffer.concat([Buffer.from(`{"password":"${PASSWORD}","n":"`), HALF]);
+      for (const type of ['application/x-custom', 'application/octet-stream', '']) {
+        const { entry, input } = cutBody(bytes, type, how);
+        // Said where it was redacted.
+        expect(entry._wirescryRedactions).toEqual(
+          expect.arrayContaining([expect.objectContaining({ in: 'response.content' })]),
+        );
+        expect(content(input).encoding).toBe('base64');
+        expect(content(entry).encoding).toBe('base64');
+        // The half character is written back after it.
+        expect(written(entry)).toEqual(Buffer.concat([Buffer.from('{"password":"[redacted]","n":"'), HALF]));
+      }
+    },
+  );
+
+  it('reads a text type as UTF-8, not Latin-1, so a value past ASCII is hidden whole', () => {
+    const value = 'Mx4Tp' + String.fromCodePoint(0xe4) + '7Hc2Wn9Ld';
+    const bytes = Buffer.concat([Buffer.from(`{"password":"${value}","n":"`), HALF]);
+    const { entry } = cutBody(bytes, 'application/json', 'kept');
+    expect(written(entry).toString('latin1')).toBe(
+      '{"password":"[redacted]","n":"' + HALF.toString('latin1'),
+    );
+  });
+
+  it('hides a known value’s start just before the half character, and leaves the half off', () => {
+    const bytes = Buffer.concat([Buffer.from(`note ${BEARER.slice(0, 12)}`), HALF]);
+    const { entry } = cutBody(bytes, 'text/plain', 'early');
+    // Hidden to the cut: the half character after it is part of what's hidden.
+    expect(written(entry)).toEqual(Buffer.from('note [redacted]'));
+  });
+
+  it.each([
+    ['two of three bytes', Buffer.from('€').subarray(0, 2)],
+    ['one of four bytes', Buffer.from('\u{1F600}').subarray(0, 1)],
+    ['three of four bytes', Buffer.from('\u{1F600}').subarray(0, 3)],
+  ])('leaves off a half character of %s', (_name, half) => {
+    const bytes = Buffer.concat([Buffer.from(`{"password":"${PASSWORD}","n":"`), half]);
+    const { entry } = cutBody(bytes, 'application/x-custom', 'kept');
+    expect(written(entry)).toEqual(Buffer.concat([Buffer.from('{"password":"[redacted]","n":"'), half]));
+  });
+
+  it.each(['application/grpc', 'application/grpc+proto', 'application/grpc-web-text'])(
+    'reads one typed %s by the rules for text, as the window does',
+    (type) => {
+      const bytes = Buffer.concat([Buffer.from(`{"password":"${PASSWORD}","n":"token ${BEARER} and `), HALF]);
+      const { entry } = cutBody(bytes, type, 'kept');
+      const out = written(entry).toString('latin1');
+      expect(out.includes(PASSWORD)).toBe(false);
+      expect(out.includes(BEARER)).toBe(false);
+      expect(out.startsWith('{"password":"[redacted]"')).toBe(true);
+    },
+  );
+
+  it('reads a request body the same way', () => {
+    const bytes = Buffer.concat([Buffer.from(`{"password":"${PASSWORD}","n":"`), HALF]);
+    const { entry } = redact({
+      detail: detail({
+        requestHeaders: [['content-type', 'application/x-custom']],
+        requestBody: { size: bytes.length, stored: bytes.length, incomplete: true },
+      }),
+      requestBody: body(bytes),
+      responseBody: null,
+    });
+    const post = (entry.request as { postData: { text: string; _encoding?: string } }).postData;
+    expect(post._encoding).toBe('base64');
+    expect(Buffer.from(post.text, 'base64')).toEqual(
+      Buffer.concat([Buffer.from('{"password":"[redacted]","n":"'), HALF]),
+    );
+    expect(entry._wirescryRedactions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ in: 'request.postData' })]),
+    );
+  });
+
+  it('keeps a byte-order mark where it was', () => {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    const bytes = Buffer.concat([bom, Buffer.from(`{"password":"${PASSWORD}","n":"`), HALF]);
+    const { entry } = cutBody(bytes, 'application/x-custom', 'kept');
+    expect(written(entry)).toEqual(Buffer.concat([bom, Buffer.from('{"password":"[redacted]","n":"'), HALF]));
+  });
+
+  it('keeps a cut body with nothing to hide exactly as it was', () => {
+    const bytes = Buffer.concat([Buffer.from('{"note":"nothing here","n":"'), HALF]);
+    const { entry, input, notScanned } = cutBody(bytes, 'application/x-custom', 'kept');
+    expect(content(entry).text).toBe(content(input).text);
+    expect(notScanned).toBe(0);
+  });
+
+  it('leaves a whole body, one with a NUL, and one broken before its end to the binary checks', () => {
+    const cases: Array<[Buffer, 'kept' | 'whole']> = [
+      // Whole: its broken end isn't left off.
+      [Buffer.concat([Buffer.from(`{"password":"${PASSWORD}"}`), HALF]), 'whole'],
+      // A NUL: binary in disguise.
+      [Buffer.concat([Buffer.from(`{"password":"${PASSWORD}","n":"\u0000`), HALF]), 'kept'],
+      // Broken before its end: not UTF-8 however it's cut.
+      [Buffer.concat([Buffer.from(`{"password":"${PASSWORD}","n":"`), HALF, Buffer.from('xy')]), 'kept'],
+    ];
+    for (const [bytes, how] of cases) {
+      // Not read as text: the password its bytes show leaves the whole body out.
+      const { entry, notScanned, leftOut } = cutBody(bytes, 'application/x-custom', how);
+      expect(content(entry).text, bytes.toString('latin1')).toBeUndefined();
+      expect([notScanned, leftOut]).toEqual([1, 1]);
+      // With nothing in them, they're kept as they were, unchecked.
+      const plain = Buffer.from(
+        bytes.toString('latin1').replace(`"password":"${PASSWORD}"`, '"note":"nothing"'),
+        'latin1',
+      );
+      const kept = cutBody(plain, 'application/x-custom', how);
+      expect(content(kept.entry).text).toBe(content(kept.input).text);
+      expect([kept.notScanned, kept.leftOut]).toEqual([1, 0]);
+    }
+  });
+});

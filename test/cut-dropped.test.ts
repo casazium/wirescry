@@ -458,7 +458,33 @@ describe('a request body cut short, learned before its response is masked', () =
       side: 'response',
       mask: true,
     });
+    lastId = id!;
     return shown.masked && 'text' in shown.masked ? shown.masked.text : undefined;
+  }
+
+  let lastId = '';
+  let exports = 0;
+  /** The last exchange in a redacted HAR: its request body's bytes and its response's text. */
+  async function exported(): Promise<{ request: Buffer; response: string }> {
+    const file = path.join(dir, `export-${exports++}.har`);
+    await backend.exportHar(file, [lastId], { redact: true });
+    const entry = (
+      JSON.parse(await readFile(file, 'utf8')) as {
+        log: {
+          entries: Array<{
+            request: { postData?: { text: string; _encoding?: string } };
+            response: { content: { text?: string; encoding?: string } };
+          }>;
+        };
+      }
+    ).log.entries[0]!;
+    const post = entry.request.postData!;
+    const bytes = (text: string | undefined, encoding: string | undefined) =>
+      Buffer.from(text ?? '', encoding === 'base64' ? 'base64' : 'utf8');
+    return {
+      request: bytes(post.text, post._encoding),
+      response: bytes(entry.response.content.text, entry.response.content.encoding).toString('utf8'),
+    };
   }
 
   it('learns a value from a request body kept whole (the control)', async () => {
@@ -471,6 +497,11 @@ describe('a request body cut short, learned before its response is masked', () =
     expect(await echoed('/learn-cut', `${HEAD}\u00e9 and more"}`, 'application/x-custom')).toBe(
       'you sent [redacted]',
     );
+    // And in a redacted HAR, where the request body is written as base64 (it isn't whole UTF-8).
+    const har = await exported();
+    expect(har.response).toBe('you sent [redacted]');
+    expect(har.request.includes(P)).toBe(false);
+    expect(har.request.toString('latin1').startsWith('{"password":"[redacted]"')).toBe(true);
   });
 
   it('learns a value with a character past ASCII, from a JSON body kept only in part', async () => {
@@ -485,6 +516,10 @@ describe('a request body cut short, learned before its response is masked', () =
         `you sent ${value}`,
       ),
     ).toBe('you sent [redacted]');
+    // A HAR reads it as UTF-8 too, not as Latin-1.
+    const har = await exported();
+    expect(har.response).toBe('you sent [redacted]');
+    expect(har.request.includes(Buffer.from(value))).toBe(false);
   });
 
   // A known limit, not a choice: a whole body that isn't UTF-8 is hidden whole when masked itself,
@@ -504,6 +539,7 @@ describe('a request body cut short, learned before its response is masked', () =
     expect(await echoed('/learn-part', body, 'application/x-custom', `you sent ${other}`)).toBe(
       `you sent ${other}`,
     );
+    expect((await exported()).response).toBe(`you sent ${other}`);
   });
 
   it('shows a value no request body held', async () => {
