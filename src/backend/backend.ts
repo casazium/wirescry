@@ -248,6 +248,8 @@ export interface RunningBackend {
   searchListeners(): number;
   /** How many exchanges body search remembers something about. For tests. */
   bodyMemoSize(): number;
+  /** How many masked bodies agents' reads keep. For tests. */
+  agentBodiesKept(): number;
   /** Writes one whole body of an exchange to a file, decoded where possible. */
   saveBody(file: string, exchangeId: string, side: BodySide): Promise<WrittenBody>;
   /** Proxy listeners for single devices (Android setup), besides the main proxy. */
@@ -417,8 +419,11 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     if (exchange) updates.change(exchange.summary);
   });
 
+  // Agents' masked bodies of an exchange (the MCP reader's, made below).
+  let forgetAgentBodies: (id: string) => void = () => undefined;
   // Everything kept about an exchange besides its store entry.
   const forget = (id: string): void => {
+    forgetAgentBodies(id);
     bodyMemo.forget(id);
     nudges.forget(id);
     completed.delete(id);
@@ -944,6 +949,8 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     side: BodySide,
     content: BodyContent,
     agent = false,
+    /** Given the session's stamp, when the worker masked it (an agent's cache uses it). */
+    stamped?: (stamp: string) => void,
   ): Promise<BodyContent> => {
     const [type, encoding] = redactHeaders([
       ['content-type', content.contentType ?? ''],
@@ -967,6 +974,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     }
     if ('failed' in answer) return hidden(answer.failed);
     const { masked, full } = answer;
+    stamped?.(answer.stamp);
     if ('hidden' in masked) return hidden(masked.hidden);
     return {
       ...shown,
@@ -1093,8 +1101,13 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     part: maskPart,
     body: async (exchange, side) => {
       const content = await readBody(exchange, side);
-      return content ? maskedBody(exchange, side, content, true) : null;
+      if (!content) return null;
+      let stamp: string | undefined;
+      const shown = await maskedBody(exchange, side, content, true, (s) => (stamp = s));
+      return { content: shown, ...(stamp !== undefined ? { stamp } : {}) };
     },
+    stamp: () => masker.stamp(`${AGENT_GROUP}stamp`),
+    bodySerial: (id, side) => bodies.state(id, side)?.serial,
     wsPage: (id, after, limit) => websockets.get(id, after, limit),
     maskMessages: (exchange, page, fresh) => maskedMessages(exchange, page, fresh, true),
     teachMessages: async (exchange, page, fresh) => {
@@ -1107,6 +1120,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     },
     generation: () => masker.generation,
   });
+  forgetAgentBodies = (id) => mcpReader.forget(id);
   const mcpActivity: McpActivity[] = [];
   let mcpProblem: string | undefined;
   const mcpServer = new McpHttpServer({
@@ -1633,8 +1647,9 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
         nudges.clear();
         updates.reset();
         store.clear();
-        // The session's values go with its traffic.
+        // The session's values go with its traffic, and what agents were shown masked with them.
         masker.reset();
+        mcpReader.forget();
         windowKnown.clear();
         completed.clear();
         for (const timer of completionTimers.values()) clearTimeout(timer);
@@ -2036,6 +2051,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     importHar,
     searchesRunning: () => searches.size,
     bodyMemoSize: () => bodyMemo.size,
+    agentBodiesKept: () => mcpReader.bodiesKept,
     // Each open window has one listener of its own (for openWindows); the rest are searches'.
     searchListeners: () =>
       [...openWindows].reduce((sum, signal) => sum + getEventListeners(signal, 'abort').length - 1, 0),

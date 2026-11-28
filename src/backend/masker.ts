@@ -72,6 +72,7 @@ class WorkerGone extends Error {
 /** A job's time: 20 s, plus 3 s for each MB of text in it. Waiting doesn't count. */
 export function maskTimeLimitMs(job: MaskBody | WorkJob): number {
   let chars = 0;
+  if ('op' in job && job.op === 'stamp') return 20_000;
   if ('fields' in job) for (const f of job.fields) chars += f.value.length;
   else if ('messages' in job) for (const m of job.messages) chars += m.bytes.length;
   else if ('items' in job) {
@@ -130,9 +131,32 @@ export class Masker {
     if (this.started && !this.needsAll) this.dirty.add(id);
   }
 
-  /** Forgets the session's values (Clear): the next job's worker learns what's left. */
+  /**
+   * Forgets the session's values (Clear): the next job's worker learns what's left. An agent's
+   * jobs still waiting fail: they were asked of the old session, and the new one knows less.
+   */
   reset(): void {
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      const waiting = this.queue[i]!;
+      if (waiting.group.startsWith(AGENT_GROUP)) {
+        this.queue.splice(i, 1);
+        waiting.resolve({ failed: MASK_FAILED });
+      }
+    }
     this.stop(new WorkerGone('the list was cleared'));
+  }
+
+  /**
+   * The session's stamp as it is now, everything changed so far taught first; undefined if it
+   * can't be had. A body masked with the same stamp was masked with the same session values.
+   */
+  async stamp(group: string): Promise<string | undefined> {
+    try {
+      const answer = this.answer(await this.enqueue(group, { op: 'stamp' }), 'stamp');
+      return 'failed' in answer ? undefined : answer.stamp;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -168,7 +192,7 @@ export class Masker {
   }
 
   /** The worker's answer of the kind asked for; any other is a fault: the worker is stopped. */
-  private answer<K extends 'masked' | 'messages' | 'items' | 'fields'>(
+  private answer<K extends 'masked' | 'messages' | 'items' | 'fields' | 'stamp'>(
     response: Reply | { failed: string },
     key: K,
   ): Answered<K> | { failed: string } {

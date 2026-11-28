@@ -5,7 +5,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   MASK_FAILED,
   MASK_TOO_SLOW,
@@ -483,5 +483,105 @@ describe('Masker: an agent’s jobs and the window’s', () => {
     const window = track('window', masker.mask('w', job({}, 'w')));
     await Promise.all([running, agent2, agent3, window]);
     expect(order).toEqual(['agent 1', 'window', 'agent 2', 'agent 3']);
+  });
+});
+
+describe('Masker: the session’s stamp (security review 2, F11)', () => {
+  /** A stamp's parts: worker, how many values, and whether the session is full. */
+  const parts = (stamp: string | undefined) => {
+    const [epoch, size, full] = (stamp ?? '').split(':');
+    return { epoch, size: Number(size), full: full === 'true' };
+  };
+  const stampOf = (answer: MaskAnswer): string => {
+    if ('failed' in answer) throw new Error(answer.failed);
+    return answer.stamp;
+  };
+
+  it('stays the same while nothing new is taught, and a body masked then has it too', async () => {
+    const { parts: list, source } = session({ a: part('a', SECRET) });
+    const masker = make(source);
+    const masked = stampOf(await masker.mask('x', job(part('x'), 'text')));
+    expect(await masker.stamp('mcp:stamp')).toBe(masked);
+    // A changed exchange that names nothing new.
+    list.a = { ...part('a', SECRET), extra: 1 };
+    masker.touched('a');
+    expect(await masker.stamp('mcp:stamp')).toBe(masked);
+    // An exchange's own values in a masked body aren't the session's.
+    stampOf(await masker.mask('y', job(part('y', OTHER), `x ${OTHER}`)));
+    expect(await masker.stamp('mcp:stamp')).toBe(masked);
+  });
+
+  it('changes once a new value is taught, the changed exchange taught before it’s given', async () => {
+    const { parts: list, source } = session({ a: part('a') });
+    const masker = make(source);
+    const before = await masker.stamp('mcp:stamp');
+    expect(before).toBeDefined();
+    list.b = part('b', SECRET);
+    masker.touched('b');
+    // No other job between: the stamp job teaches b itself.
+    const after = await masker.stamp('mcp:stamp');
+    expect(after).not.toBe(before);
+    expect(parts(after).size).toBeGreaterThan(parts(before).size);
+    expect(textOf(await masker.mask('x', job(part('x'), `t ${SECRET}`)))).toBe('t [redacted]');
+  });
+
+  it('changes when the session fills, though no value was added', async () => {
+    // Values sharing their longest run: only 8 are kept, the ninth turned away.
+    const run = 'Q2xA9fK3mZ7pL1sW';
+    const list: Record<string, Json> = {};
+    for (let i = 1; i <= 8; i++) list[`v${i}`] = part(`v${i}`, `${run}.${i}`);
+    const { parts: all, source } = session(list);
+    const masker = make(source);
+    const before = await masker.stamp('mcp:stamp');
+    expect(parts(before).full).toBe(false);
+    all.v9 = part('v9', `${run}.9`);
+    masker.touched('v9');
+    const after = await masker.stamp('mcp:stamp');
+    expect(parts(after).size).toBe(parts(before).size);
+    expect(parts(after).full).toBe(true);
+    expect(after).not.toBe(before);
+  });
+
+  it('differs for a new worker, even taught the same', async () => {
+    const masker = make(session({ a: part('a', SECRET) }).source);
+    const first = await masker.stamp('mcp:stamp');
+    masker.reset();
+    const second = await masker.stamp('mcp:stamp');
+    expect(parts(second).size).toBe(parts(first).size);
+    expect(second).not.toBe(first);
+  });
+
+  it('is undefined once the masker is closed', async () => {
+    const masker = make(session().source);
+    await masker.close();
+    expect(await masker.stamp('mcp:stamp')).toBeUndefined();
+  });
+
+  it('is the worker’s own answer, and undefined when the worker can’t be taught first', async () => {
+    expect(await make(session().source, FAKE).stamp('mcp:stamp')).toBe('worker 1');
+    const failing = make(session({ a: { name: 'a', fail: true } }).source, FAKE);
+    expect(await failing.stamp('mcp:stamp')).toBeUndefined();
+  });
+
+  it('gives the stamp job 20 s', () => {
+    expect(maskTimeLimitMs({ op: 'stamp' })).toBe(20_000);
+  });
+});
+
+describe('Masker: Clear fails an agent’s waiting jobs', () => {
+  it('fails an agent’s waiting jobs, not the window’s, and runs the window’s on the new worker', async () => {
+    const masker = make(session().source, FAKE);
+    const running = masker.mask('mcp:a', job({ mode: 'slow' }, 'a'));
+    const agent = masker.mask('mcp:b', job({}, 'b'));
+    const agentStamp = masker.stamp('mcp:stamp');
+    const window = masker.mask('w', job({}, 'w'));
+    // The first worker has started its job.
+    await vi.waitFor(async () => expect(await started()).toBe(1), { timeout: 10_000 });
+    masker.reset();
+    expect(await agent).toEqual({ failed: MASK_FAILED });
+    expect(await agentStamp).toBeUndefined();
+    // The one running was on the old worker: it fails too.
+    expect(await running).toEqual({ failed: MASK_FAILED });
+    expect(fake(await window).worker).toBe(2);
   });
 });

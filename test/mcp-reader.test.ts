@@ -49,6 +49,8 @@ function backend(list: ExchangeSummary[], more: Partial<ReaderBackend> = {}): Re
     teachMessages: async () => undefined,
     teachEvents: async () => undefined,
     generation: () => 1,
+    stamp: async () => 'S1',
+    bodySerial: () => 1,
     ...more,
   };
 }
@@ -202,7 +204,9 @@ describe('get', () => {
 describe('body', () => {
   const text = 'a'.repeat(30_000) + ' [redacted] ' + 'b'.repeat(10);
   const withBody = (content: unknown) =>
-    backend([summary('a')], { body: vi.fn(async () => content as never) });
+    backend([summary('a')], {
+      body: vi.fn(async () => (content === null ? null : ({ content, stamp: 'S1' } as never))),
+    });
 
   it('pages through the masked text, masking it once', async () => {
     const b = withBody({
@@ -662,11 +666,14 @@ describe('what the reader keeps', () => {
   it('keeps the 4 bodies read most recently, and masks one again once it’s let go', async () => {
     const ids = ['a', 'b', 'c', 'd', 'e'];
     const body = vi.fn(async () => ({
-      base64: '',
-      size: 1,
-      truncated: false,
-      contentType: 'text/plain',
-      masked: { text: 'x', ranges: [] },
+      content: {
+        base64: '',
+        size: 1,
+        truncated: false,
+        contentType: 'text/plain',
+        masked: { text: 'x', ranges: [] },
+      },
+      stamp: 'S1',
     }));
     const r = new Reader(
       backend(
@@ -687,7 +694,10 @@ describe('what the reader keeps', () => {
     let fail = true;
     const body = vi.fn(async () => {
       if (fail) throw new Error(`disk said ${SECRET}`);
-      return { base64: '', size: 1, truncated: false, masked: { text: 'ok', ranges: [] } };
+      return {
+        content: { base64: '', size: 1, truncated: false, masked: { text: 'ok', ranges: [] } },
+        stamp: 'S1',
+      };
     });
     const r = new Reader(backend([summary('a')], { body: body as never }));
     const error = await r.body('a', 'request', 0, 10).catch((e: unknown) => e);
@@ -760,5 +770,276 @@ describe('what the reader keeps', () => {
     );
     await expect(r.messages('w', -1, 5)).rejects.toThrow('broken');
     expect(maskMessages).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a cached body is used only while nothing it was masked with changed (F11)', () => {
+  type Json = Record<string, unknown>;
+  const content = (text: string) => ({
+    base64: '',
+    size: 5,
+    truncated: false,
+    contentType: 'text/plain',
+    masked: { text, ranges: [] },
+  });
+
+  /** A backend whose session stamp, exchange and bodies a test changes as it goes. */
+  function setup() {
+    const state = {
+      stamp: 'S1' as string | undefined,
+      own: { url: 'https://api.test/a' } as Json,
+      text: 'one',
+      reqSize: 10,
+      reqSerial: 1,
+      respSize: 5,
+      respSerial: 1,
+      noStamp: false,
+      stampThrows: false,
+      gone: false,
+      hidden: false,
+    };
+    let release: (() => void) | undefined;
+    let gate: Promise<void> | undefined;
+    const body = vi.fn(async () => {
+      // What it masks with is taken when the job starts.
+      const text = state.text;
+      const stamp = state.stamp;
+      if (gate) await gate;
+      const shown = state.hidden
+        ? {
+            base64: '',
+            size: 5,
+            truncated: false,
+            masked: { hidden: 'Couldn’t check this body for secrets.' },
+          }
+        : content(text);
+      return { content: shown, ...(state.noStamp || stamp === undefined ? {} : { stamp }) };
+    });
+    const stamp = vi.fn(async () => {
+      if (state.stampThrows) throw new Error('stopping');
+      return state.stamp;
+    });
+    const detailOf = (id: string): ExchangeDetail | undefined =>
+      state.gone || (id !== 'a' && id !== 'b')
+        ? undefined
+        : ({
+            summary: summary(id),
+            requestHeaders: [],
+            requestBody: { size: state.reqSize, stored: state.reqSize },
+            responseBody: { size: state.respSize, stored: state.respSize },
+            // The exchange's own values as they are when it's looked up.
+            own: state.own,
+          } as unknown as ExchangeDetail);
+    const r = new Reader(
+      backend([summary('a'), summary('b')], {
+        detail: detailOf,
+        body: body as never,
+        stamp,
+        part: (d) => (d as unknown as { own: Json }).own,
+        bodySerial: (_id, side) => (side === 'request' ? state.reqSerial : state.respSerial),
+      }),
+    );
+    const read = async (id = 'a', side: 'request' | 'response' = 'response') => {
+      const out = await r.body(id, side, 0, 100);
+      return out.kind === 'text' ? out.text : out.kind;
+    };
+    const hold = () => {
+      gate = new Promise((resolve) => (release = resolve));
+    };
+    const open = () => {
+      gate = undefined;
+      release?.();
+    };
+    return { state, body, stamp, r, read, hold, open };
+  }
+
+  it('reuses it while the stamp, the exchange’s own values and the bodies are the same', async () => {
+    const { body, stamp, read } = setup();
+    expect(await read()).toBe('one');
+    expect(await read()).toBe('one');
+    expect(await read()).toBe('one');
+    expect(body).toHaveBeenCalledTimes(1);
+    // Asked only to reuse it, not after masking it.
+    expect(stamp).toHaveBeenCalledTimes(2);
+  });
+
+  it('masks it again once the session learned more, then reuses that', async () => {
+    const { state, body, read } = setup();
+    expect(await read()).toBe('one');
+    state.stamp = 'S2';
+    state.text = 'two';
+    expect(await read()).toBe('two');
+    expect(await read()).toBe('two');
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('masks it again when the exchange’s own values changed, though the stamp is the same', async () => {
+    const { state, body, read } = setup();
+    await read();
+    state.own = { url: 'https://api.test/a', trailers: [{ name: 'x', value: 'y' }] };
+    state.text = 'two';
+    expect(await read()).toBe('two');
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('masks a response again when its request body changed, in size or as stored', async () => {
+    const { state, body, read } = setup();
+    await read();
+    state.reqSize = 20;
+    await read();
+    expect(body).toHaveBeenCalledTimes(2);
+    state.reqSerial = 2;
+    await read();
+    expect(body).toHaveBeenCalledTimes(3);
+    state.respSerial = 2;
+    await read();
+    expect(body).toHaveBeenCalledTimes(4);
+    await read();
+    expect(body).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps a request body when only the response changed', async () => {
+    const { state, body, read } = setup();
+    await read('a', 'request');
+    state.respSize = 50;
+    state.respSerial = 2;
+    await read('a', 'request');
+    expect(body).toHaveBeenCalledTimes(1);
+  });
+
+  it('never reuses a body masked without a stamp, nor keeps it', async () => {
+    const { state, body, r, read } = setup();
+    state.noStamp = true;
+    await read();
+    expect(r.bodiesKept).toBe(0);
+    await read();
+    expect(body).toHaveBeenCalledTimes(2);
+    // One that failed isn't kept either; one with a stamp is.
+    state.noStamp = false;
+    await read();
+    expect(r.bodiesKept).toBe(1);
+  });
+
+  it('never lets a read that joined a mask with no stamp take it, though the stamp now is none too', async () => {
+    const { state, body, read, hold, open } = setup();
+    state.stamp = undefined;
+    hold();
+    const first = read();
+    const second = read();
+    open();
+    await Promise.all([first, second]);
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('masks it again when the stamp can’t be had, or asking throws', async () => {
+    const { state, body, read } = setup();
+    await read();
+    state.stamp = undefined;
+    await read();
+    expect(body).toHaveBeenCalledTimes(2);
+    state.stamp = 'S1';
+    await read();
+    state.stampThrows = true;
+    await read();
+    expect(body).toHaveBeenCalledTimes(4);
+  });
+
+  it('masks it again when the exchange’s own values change while it’s masked', async () => {
+    const { state, body, read, hold, open } = setup();
+    hold();
+    const reading = read();
+    state.own = { url: 'https://api.test/a', trailers: [{ name: 'x', value: 'y' }] };
+    state.text = 'two';
+    open();
+    expect(await reading).toBe('two');
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives an error when the exchange keeps changing, after three tries', async () => {
+    const { state, body, read } = setup();
+    let n = 0;
+    Object.defineProperty(state, 'own', { get: () => ({ n: n++ }) });
+    await expect(read()).rejects.toThrow('That body kept changing while it was read. Try again.');
+    expect(body).toHaveBeenCalledTimes(3);
+  });
+
+  it('masks a response again when its request body changes while it’s masked', async () => {
+    const { state, body, read, hold, open } = setup();
+    hold();
+    const reading = read();
+    state.reqSize = 20;
+    state.text = 'two';
+    open();
+    expect(await reading).toBe('two');
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives a body that couldn’t be checked to every read at the same time, not an error', async () => {
+    const { state, read, hold, open } = setup();
+    state.hidden = true;
+    state.noStamp = true;
+    hold();
+    const reads = Array.from({ length: 6 }, () => read());
+    open();
+    expect(await Promise.all(reads)).toEqual(Array(6).fill('hidden'));
+  });
+
+  it('counts a body masked again as the newest kept', async () => {
+    const { state, body, read } = setup();
+    for (const id of ['a', 'b']) {
+      await read(id, 'request');
+      await read(id, 'response');
+    }
+    // a's request body is masked again (its exchange changed): now the newest of the four.
+    state.own = { url: 'https://api.test/a', more: 1 };
+    await read('a', 'request');
+    // A fifth body (a's response, stored anew) pushes out the oldest: not a's request.
+    state.respSerial = 2;
+    await read('a', 'response');
+    const masks = body.mock.calls.length;
+    await read('a', 'request');
+    expect(body).toHaveBeenCalledTimes(masks);
+  });
+
+  it('masks a stale body again once for reads at the same time', async () => {
+    const { state, body, read } = setup();
+    await read();
+    state.stamp = 'S2';
+    state.text = 'two';
+    expect(await Promise.all([read(), read(), read()])).toEqual(['two', 'two', 'two']);
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('forgets one exchange’s bodies, or all of them', async () => {
+    const { body, r, read } = setup();
+    await read('a');
+    await read('b');
+    r.forget('a');
+    await read('a');
+    await read('b');
+    expect(body).toHaveBeenCalledTimes(3);
+    r.forget();
+    await read('a');
+    await read('b');
+    expect(body).toHaveBeenCalledTimes(5);
+  });
+
+  it('never keeps a body read across a Clear', async () => {
+    const { state, body, r, read, hold, open } = setup();
+    hold();
+    const reading = read();
+    r.forget();
+    open();
+    await reading;
+    await read();
+    expect(body).toHaveBeenCalledTimes(2);
+    // And a read that ends after its exchange went gives nothing.
+    hold();
+    const gone = read();
+    state.stamp = 'S3';
+    r.forget();
+    state.gone = true;
+    open();
+    await expect(gone).rejects.toThrow(/No such exchange/);
   });
 });

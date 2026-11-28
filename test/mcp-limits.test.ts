@@ -65,6 +65,8 @@ function heldBackend() {
     },
     part: () => ({}),
     body: async () => null,
+    stamp: async () => undefined,
+    bodySerial: () => undefined,
     wsPage: () => ({ messages: [], dropped: 0, total: 0 }),
     maskMessages: async (_d, page) => page,
     sseRead: async () => null,

@@ -16,6 +16,7 @@ parentPort.on('message', (message) => {
     for (const part of message.parts) taught.push(part.name);
     return reply({ ok: true, taught: true });
   }
+  if (message.op === 'stamp') return reply({ ok: true, stamp: `worker ${workerNumber}` });
   const mode = message.own.mode;
   if (mode === 'crash') process.exit(3);
   if (mode === 'throw') throw new Error('thrown in the worker');

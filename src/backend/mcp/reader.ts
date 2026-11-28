@@ -30,8 +30,15 @@ export interface ReaderBackend {
   maskFields(fields: MaskField[], own: Json): Promise<FieldsAnswer>;
   /** An exchange's own URL, headers and trailers, as the worker learns them. */
   part(detail: ExchangeDetail): Json;
-  /** A body, read capped and masked as an agent's job (getBody with `mask`); null if none. */
-  body(detail: ExchangeDetail, side: BodySide): Promise<import('../../shared/api').BodyContent | null>;
+  /**
+   * A body, read capped and masked as an agent's job (getBody with `mask`); null if none. `stamp`
+   * is the session's when the mask worker masked it; none if the worker didn't (it failed).
+   */
+  body(detail: ExchangeDetail, side: BodySide): Promise<MaskedRead | null>;
+  /** The session's stamp now, with every exchange changed so far taught; undefined if it can't be had. */
+  stamp(): Promise<string | undefined>;
+  /** Which stored body this is: it changes if the body is replaced. */
+  bodySerial(id: string, side: BodySide): number | undefined;
   /** A page of a WebSocket's stored messages, as getWebSocketMessages gives them. */
   wsPage(id: string, after: number, limit: number): WebSocketMessages;
   /** A page masked as an agent's job, with the agent's stream key. */
@@ -48,6 +55,12 @@ export interface ReaderBackend {
   teachEvents(detail: ExchangeDetail, view: SseEventsView, fresh: boolean): Promise<void>;
   /** Changes when the mask worker restarts, losing what streams had learned. */
   generation(): number;
+}
+
+/** A body as the mask worker masked it, with the session's stamp then (see ReaderBackend.body). */
+export interface MaskedRead {
+  content: import('../../shared/api').BodyContent;
+  stamp?: string;
 }
 
 /** Why something can't be given: shown to the agent as the tool's error. */
@@ -289,8 +302,11 @@ export class Reader {
   private readonly taught = new Map<string, { index: number; generation: number }>();
   /** For each stream being read, when the reads of it so far are done. */
   private readonly reading = new Map<string, Promise<void>>();
-  /** Masked bodies, so paging through one masks it once. */
-  private readonly bodies = new Map<string, Promise<MaskedBodyText>>();
+  /**
+   * Masked bodies, so paging through one masks it once while nothing it was masked with changes:
+   * the session's values (the stamp), the exchange's own, and the bodies themselves (the key).
+   */
+  private readonly bodies = new Map<string, CachedBody>();
 
   constructor(private readonly backend: ReaderBackend) {}
 
@@ -452,18 +468,7 @@ export class Reader {
 
   /** Part of a body's masked text. */
   async body(id: string, side: BodySide, offset: number, maxChars: number): Promise<BodySlice> {
-    const detail = this.exchange(id);
-    const info = side === 'request' ? detail.requestBody : detail.responseBody;
-    const key = `${id}:${side}:${info?.size ?? 0}`;
-    let pending = this.bodies.get(key);
-    if (!pending) {
-      pending = this.maskBody(detail, side);
-      this.bodies.set(key, pending);
-      // A few at a time: they can be megabytes each.
-      while (this.bodies.size > 4) this.bodies.delete(this.bodies.keys().next().value!);
-      pending.catch(() => this.bodies.delete(key));
-    }
-    const body = await pending;
+    const body = await this.freshBody(id, side);
     if (body.kind !== 'text') return body;
     const note = body.full ? { note: FULL_NOTE } : {};
     const from = Math.max(0, Math.floor(offset));
@@ -646,15 +651,119 @@ export class Reader {
     throw new ReadError('Couldn’t check this stream for secrets: Wirescry is busy. Try again.');
   }
 
-  private async maskBody(detail: ExchangeDetail, side: BodySide): Promise<MaskedBodyText> {
-    let content;
+  /** How many masked bodies are kept. For tests. */
+  get bodiesKept(): number {
+    return this.bodies.size;
+  }
+
+  /**
+   * Forgets agents' masked bodies: one exchange's (it went), or all of them (Clear). A read under
+   * way when they're forgotten never puts its body back.
+   */
+  forget(id?: string): void {
+    if (id === undefined) {
+      this.bodies.clear();
+      return;
+    }
+    for (const [key, entry] of this.bodies) if (entry.id === id) this.bodies.delete(key);
+  }
+
+  /**
+   * A body masked with everything the session knows now (security review 2, F11). A cached one is
+   * used only if the session's stamp is still the one it was masked with, and the exchange's own
+   * values and bodies are unchanged; otherwise it's masked again. Checked after the last wait.
+   */
+  private async freshBody(id: string, side: BodySide): Promise<MaskedBodyText> {
+    let last: { body: MaskedBodyText; stamp?: string } | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const detail = this.exchange(id);
+      const { key, own, request } = this.cacheKey(detail, side);
+      let entry = this.bodies.get(key);
+      // Joining or reusing another read's mask: checked against the stamp once it's done.
+      const joined = entry !== undefined && entry.own === own;
+      if (!joined) entry = this.startMask(key, own, detail, side);
+      const { body, stamp } = (last = await entry!.pending);
+      if (joined && (stamp === undefined || (await this.stampNow()) !== stamp)) {
+        this.drop(key, entry!);
+        continue;
+      }
+      // After the last wait: the exchange's own values or a response's request body may have changed
+      // meanwhile, or it may have gone (Clear). The body itself may have grown: what was read of it
+      // was masked with all there was.
+      const now = this.cacheKey(this.exchange(id), side);
+      if (now.own !== own || now.request !== request) {
+        this.drop(key, entry!);
+        continue;
+      }
+      return body;
+    }
+    // Reads joining masks that couldn't be checked (no body, or one that can't be read or checked):
+    // that answer shows nothing of the body, so it's given rather than an error.
+    if (last && last.stamp === undefined && last.body.kind !== 'text') return last.body;
+    throw new ReadError('That body kept changing while it was read. Try again.');
+  }
+
+  /**
+   * The cache key of one side's body, the exchange's own values it's masked with, and for a
+   * response, which request body (its values are learned first).
+   */
+  private cacheKey(detail: ExchangeDetail, side: BodySide): { key: string; own: string; request: string } {
+    const id = detail.summary.id;
+    const info = side === 'request' ? detail.requestBody : detail.responseBody;
+    const request =
+      side === 'response'
+        ? `${detail.requestBody?.size ?? 0}:${this.backend.bodySerial(id, 'request') ?? ''}`
+        : '';
+    const key = `${id}:${side}:${info?.size ?? 0}:${this.backend.bodySerial(id, side) ?? ''}:${request}`;
+    return { key, own: JSON.stringify(this.backend.part(detail)), request };
+  }
+
+  private startMask(key: string, own: string, detail: ExchangeDetail, side: BodySide): CachedBody {
+    const entry: CachedBody = { id: detail.summary.id, own, pending: this.maskBody(detail, side) };
+    // Replacing: the newest last, so the oldest goes first.
+    this.bodies.delete(key);
+    this.bodies.set(key, entry);
+    // A few at a time: they can be megabytes each.
+    while (this.bodies.size > 4) this.bodies.delete(this.bodies.keys().next().value!);
+    // One that can't be used again isn't kept.
+    entry.pending.then(
+      ({ stamp }) => {
+        if (stamp === undefined) this.drop(key, entry);
+      },
+      () => this.drop(key, entry),
+    );
+    return entry;
+  }
+
+  /** Drops a cached body, unless another read has replaced it already. */
+  private drop(key: string, entry: CachedBody): void {
+    if (this.bodies.get(key) === entry) this.bodies.delete(key);
+  }
+
+  private async stampNow(): Promise<string | undefined> {
     try {
-      content = await this.backend.body(detail, side);
+      return await this.backend.stamp();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async maskBody(
+    detail: ExchangeDetail,
+    side: BodySide,
+  ): Promise<{ body: MaskedBodyText; stamp?: string }> {
+    let read;
+    try {
+      read = await this.backend.body(detail, side);
     } catch (error) {
       if (error instanceof ReadError) throw error;
       throw new ReadError('Couldn’t read that body.');
     }
-    if (!content) return { kind: 'none' };
+    if (!read) return { body: { kind: 'none' } };
+    return { body: this.shownBody(read.content), ...(read.stamp !== undefined ? { stamp: read.stamp } : {}) };
+  }
+
+  private shownBody(content: import('../../shared/api').BodyContent): MaskedBodyText {
     const m = content.masked;
     if (!m) throw new ReadError('Couldn’t check that body for secrets.');
     if ('hidden' in m) return { kind: 'hidden', reason: m.hidden, size: content.size };
@@ -680,6 +789,14 @@ export class Reader {
     if (!detail) throw new ReadError('No such exchange: it may have been cleared, or the id is wrong.');
     return detail;
   }
+}
+
+/** A body masked for agents, and what it was masked with. */
+interface CachedBody {
+  id: string;
+  /** The exchange's own values (JSON), as the worker was given them. */
+  own: string;
+  pending: Promise<{ body: MaskedBodyText; stamp?: string }>;
 }
 
 type MaskedBodyText =

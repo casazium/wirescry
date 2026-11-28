@@ -9,6 +9,7 @@
  *
  * Its imports carry `.ts` and are pure, so Node runs it from source in tests.
  */
+import { randomUUID } from 'node:crypto';
 import { parentPort } from 'node:worker_threads';
 import { KnownValues, OWN_URL_SHARE, REQUEST_BODY_SHARE, SHARED_URL_SHARE } from '../shared/redact-body.ts';
 import { collectKnown } from './har-redact.ts';
@@ -53,7 +54,9 @@ export type MaskJob =
   /** A page of a Server-Sent Events stream's items, in order. */
   | { op: 'events'; own: Json; stream: Stream; items: SseItem[] }
   /** Summary and header fields of one exchange, with its own values and the session's. */
-  | { op: 'fields'; own: Json; fields: MaskField[] };
+  | { op: 'fields'; own: Json; fields: MaskField[] }
+  /** The session's stamp as it is now (see `stamp`), after everything taught before it. */
+  | { op: 'stamp' };
 
 /**
  * Which stream a page is from, so what's learned in one page is hidden in the next. `fresh` when
@@ -77,14 +80,28 @@ export type MaskResponse =
       formatted?: string | null;
       /** A value was turned away for want of room, so one seen earlier may not be hidden. */
       full: boolean;
+      /** The session's stamp when it was masked: the same stamp later means the same values. */
+      stamp: string;
     }
   /** `lost`: nothing was learned from this stream's earlier pages (see streamKnown). */
   | { id: number; ok: true; messages: MaskedMessage[]; full: boolean; lost: boolean }
   | { id: number; ok: true; items: SseItem[]; full: boolean; lost: boolean }
   | { id: number; ok: true; fields: string[]; full: boolean }
+  | { id: number; ok: true; stamp: string }
   | { id: number; ok: false; error: string };
 
 const session = new KnownValues();
+
+/** This worker's own: another worker can reach the same count with other values. */
+const epoch = randomUUID();
+
+/**
+ * Which session values a body was masked with. The session only ever gains values (teach), and
+ * `full` only ever turns on, so an equal stamp means the same values and the same `full`.
+ */
+function stamp(): string {
+  return `${epoch}:${session.size}:${session.full}`;
+}
 
 /** What each stream has learned, over the session's values, for the streams read most recently. */
 const streams = new Map<string, { known: KnownValues }>();
@@ -128,6 +145,7 @@ function handle(message: MaskRequest): MaskResponse {
     }
     return { id: message.id, ok: true, taught: true };
   }
+  if (message.op === 'stamp') return { id: message.id, ok: true, stamp: stamp() };
   if (message.op === 'messages') {
     const { known, lost } = streamKnown(message.stream, message.own);
     const messages = maskMessages(message.messages, known);
@@ -167,7 +185,8 @@ function handle(message: MaskRequest): MaskResponse {
         ? null
         : (maskFormatted(message.formatted, mediaType, result.literals, known) ?? null);
   }
-  if ('hidden' in result) return { id: message.id, ok: true, masked: result, formatted, full: known.full };
+  if ('hidden' in result)
+    return { id: message.id, ok: true, masked: result, formatted, full: known.full, stamp: stamp() };
   const { literals: _literals, ...masked } = result;
   void _literals;
   return {
@@ -176,6 +195,7 @@ function handle(message: MaskRequest): MaskResponse {
     masked,
     ...(formatted !== undefined ? { formatted } : {}),
     full: known.full,
+    stamp: stamp(),
   };
 }
 
