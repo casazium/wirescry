@@ -23,7 +23,7 @@ export function requestViaProxy(
   proxyPort: number,
   url: string,
   ca: string,
-  options: { method?: string; body?: string; headers?: Record<string, string> } = {},
+  options: { method?: string; body?: string | Buffer; headers?: Record<string, string> } = {},
 ): Promise<{ status: number; body: string }> {
   const target = new URL(url);
   return new Promise((resolve, reject) => {
