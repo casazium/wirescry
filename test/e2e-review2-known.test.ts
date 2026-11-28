@@ -1,12 +1,17 @@
 /**
  * Security review 2's fixes for the known-values list end to end, each on a backend of its own:
  * traffic filling the list (F4, PR #228), and a known value cut off at the end of a stored body
- * (F8, PR #226). Real HTTPS traffic through Wirescry's proxy, read as an agent, a HAR and the
- * window read it.
+ * (F8, PRs #226 and #236). Real HTTPS traffic through Wirescry's proxy, read as an agent, a HAR
+ * and the window read it.
  */
+import https from 'node:https';
+import { PassThrough } from 'node:stream';
+import tls from 'node:tls';
 import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { FULL_NOTE } from '../src/backend/mcp/reader';
+import type { ExchangeDetail } from '../src/shared/api';
+import { exchangesIn, tunnelThroughProxy } from './helpers';
 import { startReview2, type Review2 } from './review2-harness';
 
 // Traffic is sent in hooks: slow runners (Windows) need more than the default.
@@ -160,8 +165,94 @@ describe('F8: a known value cut off where the window and agents stop reading (PR
   }, 120_000);
 });
 
-describe('F8: known gaps, kept in view', () => {
-  // A body cut short by a dropped connection isn't treated as cut, so a known value's start at its
-  // end is shown (found writing these tests; the fix is Bob's call).
-  it.todo('hides the start of a known value at the end of a body whose connection dropped');
+describe('F8: a known value cut off where a connection dropped (PR #236)', () => {
+  let w: Review2;
+  const S = 'Dr4Pv9Kx2Hm7Tq5Wn8';
+  const Y = 'Lb6Zc1Fj8Rs3Gu7Ey2';
+  const streams: PassThrough[] = [];
+
+  beforeAll(async () => {
+    w = await startReview2('known-dropped');
+  }, 60_000);
+
+  afterAll(async () => {
+    for (const s of streams) s.destroy();
+    await w?.stop();
+  });
+
+  /**
+   * A response that sends `start` and never ends, read over HTTPS through the proxy by a client that
+   * hangs up once it has the start. Its request names `known` (Authorization), if given.
+   */
+  async function dropped(urlPath: string, start: string, known?: string): Promise<string> {
+    const body = new PassThrough();
+    streams.push(body);
+    body.write(start);
+    // Ahead of the harness's route for every path, which can only answer whole.
+    await w.upstream.forGet(urlPath).asPriority(2).thenStream(200, body, { 'content-type': 'text/plain' });
+    const tunnel = await tunnelThroughProxy(w.backend.proxyPort, `localhost:${w.upstream.port}`);
+    await new Promise<void>((resolve, reject) => {
+      const req = https.request({
+        host: 'localhost',
+        port: w.upstream.port,
+        path: urlPath,
+        headers: known ? { authorization: `Bearer ${known}` } : {},
+        createConnection: () => tls.connect({ socket: tunnel, servername: 'localhost', ca: w.ca }),
+      });
+      req.on('error', () => resolve());
+      req.on('response', (res) => {
+        if (res.statusCode !== 200) reject(new Error(`${urlPath}: ${res.statusCode}`));
+        res.once('data', () => {
+          req.destroy();
+          resolve();
+        });
+      });
+      req.end();
+    });
+    let id: string | undefined;
+    await vi.waitFor(
+      async () => {
+        id = exchangesIn(w.api.messages).find((e) => e.path === urlPath && e.failure)?.id;
+        expect(id).toBeDefined();
+        const detail = await w.api.send<ExchangeDetail>({ command: 'getExchange', exchangeId: id! });
+        expect(detail.responseBody).toMatchObject({ incomplete: true });
+      },
+      { timeout: 10_000 },
+    );
+    return id!;
+  }
+
+  const windowText = async (id: string) => {
+    const masked = (await w.windowBody(id, 'response')).masked;
+    return masked && 'text' in masked ? masked.text : undefined;
+  };
+
+  it('hides the start of a known value at the end of a body whose connection dropped', async () => {
+    const id = await dropped('/f8/dropped', `note ${S.slice(0, 12)}`, S);
+    expect(await windowText(id)).toBe('note [redacted]');
+    const agent = (await w.tool('get_body', { id, side: 'response' })).json!;
+    expect(agent).toMatchObject({ kind: 'text', text: 'note [redacted]' });
+    const { text, har } = await w.exportHar([id]);
+    expect(har.log.entries[0]!.response.content.text).toBe('note [redacted]');
+    expect(text.includes(S.slice(0, 8))).toBe(false);
+  });
+
+  it('keeps the same tail when the body ended as it should', async () => {
+    w.reply('/f8/whole', { body: `note ${S.slice(0, 12)}` });
+    const id = await w.send('/f8/whole', { headers: { authorization: `Bearer ${S}` } });
+    expect(await windowText(id)).toBe(`note ${S.slice(0, 12)}`);
+    const agent = (await w.tool('get_body', { id, side: 'response' })).json!;
+    expect(agent).toMatchObject({ kind: 'text', text: `note ${S.slice(0, 12)}` });
+    const { har } = await w.exportHar([id]);
+    expect(har.log.entries[0]!.response.content.text).toBe(`note ${S.slice(0, 12)}`);
+  });
+
+  it('keeps a dropped body’s tail that starts no known value', async () => {
+    const id = await dropped('/f8/dropped-plain', `note ${Y.slice(0, 12)}`);
+    expect(await windowText(id)).toBe(`note ${Y.slice(0, 12)}`);
+    const agent = (await w.tool('get_body', { id, side: 'response' })).json!;
+    expect(agent).toMatchObject({ kind: 'text', text: `note ${Y.slice(0, 12)}` });
+    const { har } = await w.exportHar([id]);
+    expect(har.log.entries[0]!.response.content.text).toBe(`note ${Y.slice(0, 12)}`);
+  });
 });
