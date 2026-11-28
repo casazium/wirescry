@@ -775,10 +775,10 @@ describe('what the reader keeps', () => {
 
 describe('a cached body is used only while nothing it was masked with changed (F11)', () => {
   type Json = Record<string, unknown>;
-  const content = (text: string) => ({
+  const content = (text: string, truncated = false) => ({
     base64: '',
     size: 5,
-    truncated: false,
+    truncated,
     contentType: 'text/plain',
     masked: { text, ranges: [] },
   });
@@ -793,6 +793,14 @@ describe('a cached body is used only while nothing it was masked with changed (F
       reqSerial: 1,
       respSize: 5,
       respSerial: 1,
+      /** Bytes kept of the response, if fewer than its size. */
+      respStored: undefined as number | undefined,
+      reqStored: undefined as number | undefined,
+      /** The response's connection closed before it ended; the request's, for reqEarly. */
+      respEarly: false,
+      reqEarly: false,
+      /** Read only in part (past the read limit). */
+      truncated: false,
       noStamp: false,
       stampThrows: false,
       gone: false,
@@ -804,6 +812,7 @@ describe('a cached body is used only while nothing it was masked with changed (F
       // What it masks with is taken when the job starts.
       const text = state.text;
       const stamp = state.stamp;
+      const truncated = state.truncated;
       if (gate) await gate;
       const shown = state.hidden
         ? {
@@ -812,7 +821,7 @@ describe('a cached body is used only while nothing it was masked with changed (F
             truncated: false,
             masked: { hidden: 'Couldn’t check this body for secrets.' },
           }
-        : content(text);
+        : content(text, truncated);
       return { content: shown, ...(state.noStamp || stamp === undefined ? {} : { stamp }) };
     });
     const stamp = vi.fn(async () => {
@@ -825,8 +834,16 @@ describe('a cached body is used only while nothing it was masked with changed (F
         : ({
             summary: summary(id),
             requestHeaders: [],
-            requestBody: { size: state.reqSize, stored: state.reqSize },
-            responseBody: { size: state.respSize, stored: state.respSize },
+            requestBody: {
+              size: state.reqSize,
+              stored: state.reqStored ?? state.reqSize,
+              ...(state.reqEarly ? { incomplete: true } : {}),
+            },
+            responseBody: {
+              size: state.respSize,
+              stored: state.respStored ?? state.respSize,
+              ...(state.respEarly ? { incomplete: true } : {}),
+            },
             // The exchange's own values as they are when it's looked up.
             own: state.own,
           } as unknown as ExchangeDetail);
@@ -850,8 +867,80 @@ describe('a cached body is used only while nothing it was masked with changed (F
       gate = undefined;
       release?.();
     };
-    return { state, body, stamp, r, read, hold, open };
+    /** Whether get_body says the body is cut. */
+    const cut = async (id = 'a', side: 'request' | 'response' = 'response') => {
+      const out = await r.body(id, side, 0, 100);
+      expect(out.kind).toBe('text');
+      return out.kind === 'text' && out.cut === true;
+    };
+    return { state, body, stamp, r, read, cut, hold, open };
   }
+
+  it('says a body that ended early, was kept in part or was read in part is cut, and a whole one isn’t', async () => {
+    const { state, cut } = setup();
+    expect(await cut()).toBe(false);
+    expect(await cut('a', 'request')).toBe(false);
+    state.respEarly = true;
+    expect(await cut()).toBe(true);
+    // Only the side that ended early.
+    expect(await cut('a', 'request')).toBe(false);
+    state.reqEarly = true;
+    expect(await cut('a', 'request')).toBe(true);
+    state.respEarly = false;
+    state.respStored = 3;
+    expect(await cut('b')).toBe(true);
+    state.reqEarly = false;
+    state.reqStored = 4;
+    expect(await cut('b', 'request')).toBe(true);
+    // Kept whole: as many bytes as were sent.
+    state.respStored = 5;
+    state.respSerial = 3;
+    expect(await cut('b')).toBe(false);
+    state.respStored = undefined;
+    state.truncated = true;
+    state.respSerial = 2;
+    expect(await cut('b')).toBe(true);
+  });
+
+  it('masks it again once it’s marked as ended early, then reuses that', async () => {
+    const { state, body, cut } = setup();
+    expect(await cut()).toBe(false);
+    expect(await cut()).toBe(false);
+    expect(body).toHaveBeenCalledTimes(1);
+    state.respEarly = true;
+    expect(await cut()).toBe(true);
+    expect(body).toHaveBeenCalledTimes(2);
+    expect(await cut()).toBe(true);
+    expect(body).toHaveBeenCalledTimes(2);
+  });
+
+  it('masks it again when it’s marked as ended early while it’s masked, but not when it only grew', async () => {
+    const { state, body, r, cut, hold, open } = setup();
+    hold();
+    const early = r.body('a', 'response', 0, 100);
+    state.respEarly = true;
+    open();
+    expect(await early).toMatchObject({ kind: 'text', cut: true });
+    expect(body).toHaveBeenCalledTimes(2);
+    // Reads that joined that mask are checked the same way.
+    state.respEarly = false;
+    state.respSerial = 2;
+    hold();
+    const joined = [r.body('a', 'response', 0, 100), r.body('a', 'response', 0, 100)];
+    state.respEarly = true;
+    open();
+    for (const out of await Promise.all(joined)) expect(out).toMatchObject({ kind: 'text', cut: true });
+    expect(body).toHaveBeenCalledTimes(4);
+    // A body that grew while it was masked is given as it was read: what was read was masked whole.
+    state.respEarly = false;
+    hold();
+    const grew = r.body('b', 'response', 0, 100);
+    state.respSize = 50;
+    open();
+    expect(await grew).toMatchObject({ kind: 'text', text: 'one' });
+    expect(body).toHaveBeenCalledTimes(5);
+    expect(await cut('b')).toBe(false);
+  });
 
   it('reuses it while the stamp, the exchange’s own values and the bodies are the same', async () => {
     const { body, stamp, read } = setup();
