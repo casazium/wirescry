@@ -355,3 +355,61 @@ describe('time', () => {
     expectGrowthUnder(run(make(n)), run(make(n * 8)), 20);
   });
 });
+
+describe('JSON cut short, one object per line (security review 2, F8)', () => {
+  // Built at run time so the file itself holds nothing a secret scanner flags.
+  const S = 'Lj6Wq' + '2Nf8Xc4Tv7';
+  const S2 = 'Mk3Ze' + '9Rb5Hy1Gd6';
+  const masked = (text: string, type: string, cut: boolean) =>
+    applySpans(text, redactBody(text, type, undefined, { cut }).spans);
+  const lines = `{"a":1}\n{"session":{"id":"${S}"}}\n{"credentials":["${S2}"]}\n{"note":"cut here`;
+
+  for (const type of ['application/json', 'text/plain']) {
+    it(`hides what each line names, though the body was cut (${type})`, () => {
+      const out = masked(lines, type, true);
+      expect(out.includes(S)).toBe(false);
+      expect(out.includes(S2)).toBe(false);
+      expect(out).toContain('{"a":1}');
+      // As JSON that ended where it should, the same. (Text that's JSON lines but not labeled so
+      // gets the text rules when whole: not changed here.)
+      if (type === 'application/json') {
+        const whole = masked(lines.replace('cut here', 'cut here"}'), type, false);
+        expect(whole.includes(S) || whole.includes(S2)).toBe(false);
+      }
+    });
+  }
+
+  it('still reads one JSON document cut short as far as it goes', () => {
+    const out = masked(
+      `{"password":"${S}","items":[{"token":"${S2}"},{"note":"cut`,
+      'application/json',
+      true,
+    );
+    expect(out.includes(S)).toBe(false);
+    expect(out.includes(S2)).toBe(false);
+  });
+
+  it('reads a cut document laid out over many lines as one, as far as it goes', () => {
+    // On its own line, the value has nothing to say it's a credential: only the document does.
+    const out = masked(`{\n  "credentials": [\n    "${S2}"\n  ],\n  "note": "cut`, 'application/json', true);
+    expect(out.includes(S2)).toBe(false);
+  });
+
+  it.each([
+    ['JSON lines', (n: number) => '{"id":"value-1234"}\n'.repeat(n / 10)],
+    ['a document laid out over lines', (n: number) => '{\n' + '  "k": "value-1234",\n'.repeat(n / 20)],
+  ])('stays linear on %s cut short', { timeout: 60_000 }, (_what, make) => {
+    const run = (text: string) => () =>
+      redactBody(text, 'application/json', new KnownValues(), { cut: true });
+    let n = 2_000;
+    run(make(n))();
+    while (once(run(make(n))) < 10 && make(n).length < 2_000_000) n *= 2;
+    expectGrowthUnder(run(make(n)), run(make(n * 8)), 20);
+  });
+
+  it('keeps lines nothing names', () => {
+    const plain = `{"a":1}\n{"note":"plain words"}\n{"count":3,"next":"cut here`;
+    expect(masked(plain, 'application/json', true)).toBe(plain);
+    expect(masked(plain, 'text/plain', true)).toBe(plain);
+  });
+});

@@ -571,6 +571,47 @@ describe('harEntry', () => {
     ).toBeUndefined();
   });
 
+  it('says a body that ended early ends where it was cut, for redaction, and a whole one not', () => {
+    const meta = () => ({ cut: { request: false, response: false }, base64Frames: [], cutFrames: [] });
+    const early = meta();
+    harEntry(
+      {
+        detail: detail({
+          requestBody: { size: 4, stored: 4, incomplete: true },
+          responseBody: { size: 4, stored: 4, incomplete: true },
+        }),
+        requestBody: body('note'),
+        responseBody: body('note'),
+      },
+      early,
+    );
+    expect(early.cut).toEqual({ request: true, response: true });
+    const whole = meta();
+    harEntry(
+      {
+        detail: detail({ requestBody: { size: 4, stored: 4 }, responseBody: { size: 4, stored: 4 } }),
+        requestBody: body('note'),
+        responseBody: body('note'),
+      },
+      whole,
+    );
+    expect(whole.cut).toEqual({ request: false, response: false });
+    // No body read (none kept): nothing to cut.
+    const none = meta();
+    harEntry(
+      {
+        detail: detail({
+          requestBody: { size: 4, stored: 0, incomplete: true },
+          responseBody: { size: 4, stored: 0, incomplete: true },
+        }),
+        requestBody: null,
+        responseBody: null,
+      },
+      none,
+    );
+    expect(none.cut).toEqual({ request: false, response: false });
+  });
+
   it("lists a form's fields as postData.params, as browsers do", () => {
     const form =
       'grant_type=authorization_code&code=abc%2F123&redirect_uri=https%3A%2F%2Fapp.test%2Fcb&scope=a+b&empty=';
