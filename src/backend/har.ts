@@ -137,6 +137,10 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
   }
   if (detail.requestBody?.incomplete) notes.push('The request body ended early: the connection closed.');
   if (detail.responseBody?.incomplete) notes.push('The response body ended early: the connection closed.');
+  // A body that ended early ends where it was cut, as one past a limit does: redaction hides a
+  // known value's start there (security review 2, F8).
+  if (meta && requestBody && detail.requestBody?.incomplete) meta.cut.request = true;
+  if (meta && responseBody && detail.responseBody?.incomplete) meta.cut.response = true;
 
   const send = span(timing.startTimestamp, timing.bodyReceivedTimestamp);
   const wait = span(timing.bodyReceivedTimestamp, timing.headersSentTimestamp);

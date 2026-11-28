@@ -1,0 +1,379 @@
+/**
+ * A body whose connection closed part way ends where it was cut, so a known value's start at its
+ * end is hidden there, as at the end of a body past a limit (security review 2, F8; PR #226 said
+ * so, but only limits counted). Real traffic through the proxy, read by the window, an agent and a
+ * redacted HAR. Bodies that end where they should, or whose tail starts no known value, are kept.
+ */
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { getLocal, type Mockttp } from 'mockttp';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { startBackend, type RunningBackend } from '../src/backend/backend';
+import type { BodyContent, ExchangeDetail, McpStatus } from '../src/shared/api';
+import {
+  apiClient,
+  exchangesIn,
+  startUpstreamOnPickedPort,
+  systemPickedPort,
+  TOKEN,
+  UI_ORIGIN,
+} from './helpers';
+
+// Fake secrets, built at run time so the file itself holds nothing a secret scanner flags. Their
+// first 8 characters differ: a cut tail is matched by how a known value starts.
+const S = 'Dq4Kx' + '8Vm2Tz6Hn9Lw';
+const Y = 'Pg7Ry' + '3Cs5Bj1Fu8Ne';
+
+describe('a body cut short by a closed connection', () => {
+  let dir: string;
+  let upstream: Mockttp;
+  let upstreamStarted = false;
+  let backend: RunningBackend;
+  let api: Awaited<ReturnType<typeof apiClient>>;
+  let mcp: McpStatus;
+  const streams: PassThrough[] = [];
+
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-cut-dropped-'));
+    upstream = getLocal();
+    await startUpstreamOnPickedPort(upstream);
+    upstreamStarted = true;
+    backend = await startBackend({
+      dataDir: path.join(dir, 'data'),
+      token: TOKEN,
+      allowedOrigins: [UI_ORIGIN],
+    });
+    api = await apiClient(backend.apiPort);
+    mcp = await api.send<McpStatus>({ command: 'setMcp', enabled: true, port: await systemPickedPort() });
+  }, 60_000);
+
+  afterAll(async () => {
+    for (const s of streams) s.destroy();
+    api?.close();
+    await backend?.stop();
+    if (upstreamStarted) await upstream.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * A response that sends `start` and never ends, read through the proxy by a client that hangs up
+   * once it has the start. Its request names `known` (Authorization), if given.
+   */
+  async function dropped(urlPath: string, start: string, known?: string): Promise<string> {
+    const body = new PassThrough();
+    streams.push(body);
+    body.write(start);
+    await upstream.forGet(urlPath).thenStream(200, body, { 'content-type': 'text/plain' });
+    await new Promise<void>((resolve) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: backend.proxyPort,
+        path: `http://localhost:${upstream.port}${urlPath}`,
+        headers: known ? { authorization: `Bearer ${known}` } : {},
+      });
+      req.on('error', () => resolve());
+      req.on('response', (res) =>
+        res.once('data', () => {
+          req.destroy();
+          resolve();
+        }),
+      );
+      req.end();
+    });
+    return idOf(urlPath, true);
+  }
+
+  /** A response that ends as it should. */
+  async function whole(urlPath: string, text: string, known?: string): Promise<string> {
+    await upstream.forGet(urlPath).thenReply(200, text, { 'content-type': 'text/plain' });
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: backend.proxyPort,
+          path: `http://localhost:${upstream.port}${urlPath}`,
+          headers: known ? { authorization: `Bearer ${known}` } : {},
+        },
+        (res) => {
+          res.resume();
+          res.on('end', resolve);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    return idOf(urlPath, false);
+  }
+
+  async function idOf(urlPath: string, broken: boolean): Promise<string> {
+    let id: string | undefined;
+    await vi.waitFor(
+      async () => {
+        const e = exchangesIn(api.messages).find(
+          (x) => x.path === urlPath && x.responseSize !== undefined && (!broken || x.failure),
+        );
+        expect(e).toBeDefined();
+        id = e!.id;
+        if (broken) {
+          const detail = await api.send<ExchangeDetail>({ command: 'getExchange', exchangeId: id });
+          expect(detail.responseBody).toMatchObject({ incomplete: true });
+        }
+      },
+      { timeout: 10_000 },
+    );
+    return id!;
+  }
+
+  const windowText = async (id: string) => {
+    const body = await api.send<BodyContent>({
+      command: 'getBody',
+      exchangeId: id,
+      side: 'response',
+      mask: true,
+    });
+    return body.masked && 'text' in body.masked ? body.masked.text : undefined;
+  };
+
+  let nextId = 1;
+  const agentText = async (id: string) => {
+    const res = await fetch(mcp.url, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${mcp.token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'get_body',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: nextId++,
+        method: 'tools/call',
+        params: {
+          name: 'get_body',
+          arguments: { id, side: 'response' },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
+    });
+    const json = (await res.json()) as { result: { content: Array<{ text: string }> } };
+    const text = json.result.content[0]!.text;
+    return (JSON.parse(text.slice(text.indexOf('\n') + 1)) as { text?: string }).text;
+  };
+
+  const harText = async (ids: string[]) => {
+    const file = path.join(dir, `export-${nextId++}.har`);
+    await backend.exportHar(file, ids, { redact: true });
+    const text = await readFile(file, 'utf8');
+    const entries = (
+      JSON.parse(text) as { log: { entries: Array<{ response: { content: { text?: string } } }> } }
+    ).log.entries;
+    return { text, bodies: entries.map((e) => e.response.content.text) };
+  };
+
+  it('hides a known value’s start at its end, in the window, from an agent and in a HAR', async () => {
+    const id = await dropped('/dropped', `note ${S.slice(0, 12)}`, S);
+    expect(await windowText(id)).toBe('note [redacted]');
+    expect(await agentText(id)).toBe('note [redacted]');
+    const { text, bodies } = await harText([id]);
+    expect(bodies[0]).toBe('note [redacted]');
+    expect(text.includes(S.slice(0, 8))).toBe(false);
+  });
+
+  it('reads JSON lines cut short line by line, hiding what each names', async () => {
+    const T = 'Zr5Nx' + '1Kq7Wb3Hm9';
+    const body = new PassThrough();
+    streams.push(body);
+    body.write(`{"a":1}\n{"session":{"id":"${T}"}}\n{"note":"plain words","more":"`);
+    await upstream.forGet('/lines').thenStream(200, body, { 'content-type': 'application/json' });
+    await new Promise<void>((resolve) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: backend.proxyPort,
+        path: `http://localhost:${upstream.port}/lines`,
+      });
+      req.on('error', () => resolve());
+      req.on('response', (res) =>
+        res.once('data', () => {
+          req.destroy();
+          resolve();
+        }),
+      );
+      req.end();
+    });
+    const id = await idOf('/lines', true);
+    const expected = '{"a":1}\n{"session":{"id":"[redacted]"}}\n{"note":"plain words","more":"';
+    expect(await windowText(id)).toBe(expected);
+    expect(await agentText(id)).toBe(expected);
+    expect((await harText([id])).bodies[0]).toBe(expected);
+  });
+
+  it('hides it where the server broke off part way', async () => {
+    const server = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.write(
+          `HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 100\r\n\r\nnote ${S.slice(0, 12)}`,
+        );
+        setTimeout(() => socket.destroy(), 100);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    try {
+      await new Promise<void>((resolve) => {
+        const req = http.request({
+          host: '127.0.0.1',
+          port: backend.proxyPort,
+          path: `http://localhost:${port}/broke-off`,
+          headers: { authorization: `Bearer ${S}` },
+        });
+        req.on('error', () => resolve());
+        req.on('response', (res) => {
+          res.resume();
+          res.on('error', () => resolve());
+          res.on('close', () => resolve());
+        });
+        req.end();
+      });
+      const id = await idOf('/broke-off', true);
+      expect(await windowText(id)).toBe('note [redacted]');
+      expect(await agentText(id)).toBe('note [redacted]');
+      expect((await harText([id])).bodies[0]).toBe('note [redacted]');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('keeps a cut tail that starts no known value', async () => {
+    const id = await dropped('/dropped-plain', `note ${Y.slice(0, 12)}`, S);
+    expect(await windowText(id)).toBe(`note ${Y.slice(0, 12)}`);
+    expect(await agentText(id)).toBe(`note ${Y.slice(0, 12)}`);
+    expect((await harText([id])).bodies[0]).toBe(`note ${Y.slice(0, 12)}`);
+  });
+
+  it('keeps a known value’s start at the end of a body that ended as it should', async () => {
+    const id = await whole('/whole', `note ${S.slice(0, 12)}`, S);
+    expect(await windowText(id)).toBe(`note ${S.slice(0, 12)}`);
+    expect(await agentText(id)).toBe(`note ${S.slice(0, 12)}`);
+    expect((await harText([id])).bodies[0]).toBe(`note ${S.slice(0, 12)}`);
+  });
+});
+
+describe('a body kept only in part', () => {
+  let dir: string;
+  let upstream: Mockttp;
+  let upstreamStarted = false;
+  let backend: RunningBackend;
+  let api: Awaited<ReturnType<typeof apiClient>>;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-cut-kept-'));
+    upstream = getLocal();
+    await startUpstreamOnPickedPort(upstream);
+    upstreamStarted = true;
+    // Bodies past 17 bytes are stored cut, as one past the store's limit is.
+    backend = await startBackend({
+      dataDir: path.join(dir, 'data'),
+      token: TOKEN,
+      allowedOrigins: [UI_ORIGIN],
+      maxBodySize: 17,
+    });
+    api = await apiClient(backend.apiPort);
+  }, 60_000);
+
+  afterAll(async () => {
+    api?.close();
+    await backend?.stop();
+    if (upstreamStarted) await upstream.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  async function shown(urlPath: string, text: string): Promise<string | undefined> {
+    await upstream.forGet(urlPath).thenReply(200, text, { 'content-type': 'text/plain' });
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: backend.proxyPort,
+          path: `http://localhost:${upstream.port}${urlPath}`,
+          headers: { authorization: `Bearer ${S}` },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', resolve);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    let id: string | undefined;
+    await vi.waitFor(
+      () => {
+        id = exchangesIn(api.messages).find((x) => x.path === urlPath && x.responseSize !== undefined)?.id;
+        expect(id).toBeDefined();
+      },
+      { timeout: 10_000 },
+    );
+    const body = await api.send<BodyContent>({
+      command: 'getBody',
+      exchangeId: id!,
+      side: 'response',
+      mask: true,
+    });
+    return body.masked && 'text' in body.masked ? body.masked.text : undefined;
+  }
+
+  it('hides a known value’s start where the stored part ends, in the window', async () => {
+    expect(await shown('/kept-part', `note ${S} and more`)).toBe('note [redacted]');
+  });
+
+  it('hides it at the end of a request body kept only in part, in the window', async () => {
+    await upstream.forPost('/sent-part').thenReply(200, 'ok');
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: backend.proxyPort,
+          method: 'POST',
+          path: `http://localhost:${upstream.port}/sent-part`,
+          headers: { authorization: `Bearer ${S}`, 'content-type': 'text/plain' },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', resolve);
+        },
+      );
+      req.on('error', reject);
+      req.end(`note ${S} and more`);
+    });
+    let id: string | undefined;
+    await vi.waitFor(
+      () => {
+        id = exchangesIn(api.messages).find(
+          (x) => x.path === '/sent-part' && x.responseSize !== undefined,
+        )?.id;
+        expect(id).toBeDefined();
+      },
+      { timeout: 10_000 },
+    );
+    const body = await api.send<BodyContent>({
+      command: 'getBody',
+      exchangeId: id!,
+      side: 'request',
+      mask: true,
+    });
+    expect(body.masked).toMatchObject({ text: 'note [redacted]' });
+  });
+
+  it('keeps a stored part whose end starts no known value', async () => {
+    expect(await shown('/kept-plain', `note ${Y} and more`)).toBe(`note ${Y.slice(0, 12)}`);
+  });
+});

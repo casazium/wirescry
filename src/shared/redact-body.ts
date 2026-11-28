@@ -2168,7 +2168,8 @@ function kindSpans(
   switch (kind) {
     case 'json':
       // JSON as a whole, else line by line (JSON objects one after another), else text.
-      return prefixedJsonSpans(text, known, cut) ?? lineSpans(text, known, () => 0);
+      if (cut) return cutJsonSpans(text, known);
+      return prefixedJsonSpans(text, known) ?? lineSpans(text, known, () => 0);
     case 'ndjson':
       return lineSpans(text, known, () => 0);
     case 'sse':
@@ -2241,11 +2242,26 @@ function kindSpans(
       return [];
     default:
       // Text that is JSON, sent without saying so; else text.
-      return (
-        (/^\uFEFF?\s*[[{)fw]/.test(text) ? prefixedJsonSpans(text, known, cut) : undefined) ??
-        plainSpans(text, known, true)
-      );
+      if (/^\uFEFF?\s*[[{)fw]/.test(text)) {
+        if (cut) return cutJsonSpans(text, known);
+        const json = prefixedJsonSpans(text, known);
+        if (json) return json;
+      }
+      return plainSpans(text, known, true);
   }
+}
+
+/**
+ * JSON cut short (a limit, or a connection that closed): a whole document if it is one; else each
+ * line as JSON or text, as for JSON objects one after another, and the document read as far as it
+ * goes. The walk alone would give everything after a first line only the text rules (F8).
+ */
+function cutJsonSpans(text: string, known: KnownValues | undefined): Span[] {
+  const whole = prefixedJsonSpans(text, known);
+  if (whole) return whole;
+  const spans = lineSpans(text, known, () => 0);
+  for (const span of prefixedJsonSpans(text, known, true) ?? []) spans.push(span);
+  return spans;
 }
 
 /** Whether a compressor's header starts at `i`: gzip, zstd, or zlib. */

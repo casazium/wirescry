@@ -908,6 +908,14 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     /** For an agent (MCP): its own queue group, never dropped for the window's. */
     agent = false,
   ): Promise<MaskAnswer> => {
+    /**
+     * Whether what's read of a body ends where it was cut: read only in part, kept only in part, or
+     * ended early because its connection closed. A known value's start is hidden there (F8).
+     */
+    const endsCut = (which: BodySide, read: BodyContent): boolean => {
+      const info = which === 'request' ? exchange.requestBody : exchange.responseBody;
+      return read.truncated || info?.incomplete === true || (info !== undefined && info.stored < info.size);
+    };
     let request: { bytes: Uint8Array; mediaType: string; cut: boolean } | undefined;
     if (side === 'response') {
       try {
@@ -929,7 +937,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
       body: {
         bytes: Buffer.from(content.base64, 'base64'),
         mediaType: content.contentType ?? '',
-        cut: content.truncated,
+        cut: endsCut(side, content),
       },
       ...(formatted !== undefined ? { formatted } : {}),
     });
