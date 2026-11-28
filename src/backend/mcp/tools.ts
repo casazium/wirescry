@@ -297,7 +297,7 @@ export function createServer(
     'get_body',
     {
       title: 'Get a request or response body',
-      description: `A captured body as text, a part at a time (offset, maxChars). Bodies that aren’t text give their size only.${SAYS}`,
+      description: `A captured body as text, a part at a time (offset, maxChars). Bodies that aren’t text give their size only. A text body marked cut is only its start: it was too large, or its connection closed before it ended.${SAYS}`,
       inputSchema: bodyInput,
       annotations: READ_ONLY,
     },

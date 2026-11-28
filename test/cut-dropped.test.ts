@@ -139,7 +139,8 @@ describe('a body cut short by a closed connection', () => {
   };
 
   let nextId = 1;
-  const agentText = async (id: string) => {
+  /** get_body's answer for a response, as an agent gets it. */
+  const agentBody = async (id: string) => {
     const res = await fetch(mcp.url, {
       method: 'POST',
       headers: {
@@ -166,8 +167,9 @@ describe('a body cut short by a closed connection', () => {
     });
     const json = (await res.json()) as { result: { content: Array<{ text: string }> } };
     const text = json.result.content[0]!.text;
-    return (JSON.parse(text.slice(text.indexOf('\n') + 1)) as { text?: string }).text;
+    return JSON.parse(text.slice(text.indexOf('\n') + 1)) as { text?: string; cut?: boolean };
   };
+  const agentText = async (id: string) => (await agentBody(id)).text;
 
   const harText = async (ids: string[]) => {
     const file = path.join(dir, `export-${nextId++}.har`);
@@ -182,7 +184,8 @@ describe('a body cut short by a closed connection', () => {
   it('hides a known value’s start at its end, in the window, from an agent and in a HAR', async () => {
     const id = await dropped('/dropped', `note ${S.slice(0, 12)}`, S);
     expect(await windowText(id)).toBe('note [redacted]');
-    expect(await agentText(id)).toBe('note [redacted]');
+    // The agent is told it's cut.
+    expect(await agentBody(id)).toMatchObject({ text: 'note [redacted]', cut: true });
     const { text, bodies } = await harText([id]);
     expect(bodies[0]).toBe('note [redacted]');
     expect(text.includes(S.slice(0, 8))).toBe(false);
@@ -245,7 +248,7 @@ describe('a body cut short by a closed connection', () => {
       });
       const id = await idOf('/broke-off', true);
       expect(await windowText(id)).toBe('note [redacted]');
-      expect(await agentText(id)).toBe('note [redacted]');
+      expect(await agentBody(id)).toMatchObject({ text: 'note [redacted]', cut: true });
       expect((await harText([id])).bodies[0]).toBe('note [redacted]');
     } finally {
       server.close();
@@ -255,14 +258,17 @@ describe('a body cut short by a closed connection', () => {
   it('keeps a cut tail that starts no known value', async () => {
     const id = await dropped('/dropped-plain', `note ${Y.slice(0, 12)}`, S);
     expect(await windowText(id)).toBe(`note ${Y.slice(0, 12)}`);
-    expect(await agentText(id)).toBe(`note ${Y.slice(0, 12)}`);
+    // Kept, but still cut.
+    expect(await agentBody(id)).toMatchObject({ text: `note ${Y.slice(0, 12)}`, cut: true });
     expect((await harText([id])).bodies[0]).toBe(`note ${Y.slice(0, 12)}`);
   });
 
   it('keeps a known value’s start at the end of a body that ended as it should', async () => {
     const id = await whole('/whole', `note ${S.slice(0, 12)}`, S);
     expect(await windowText(id)).toBe(`note ${S.slice(0, 12)}`);
-    expect(await agentText(id)).toBe(`note ${S.slice(0, 12)}`);
+    const agent = await agentBody(id);
+    expect(agent.text).toBe(`note ${S.slice(0, 12)}`);
+    expect(agent).not.toHaveProperty('cut');
     expect((await harText([id])).bodies[0]).toBe(`note ${S.slice(0, 12)}`);
   });
 });

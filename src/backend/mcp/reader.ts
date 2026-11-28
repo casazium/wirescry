@@ -677,7 +677,7 @@ export class Reader {
     let last: { body: MaskedBodyText; stamp?: string } | undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       const detail = this.exchange(id);
-      const { key, own, request } = this.cacheKey(detail, side);
+      const { key, own, request, early } = this.cacheKey(detail, side);
       let entry = this.bodies.get(key);
       // Joining or reusing another read's mask: checked against the stamp once it's done.
       const joined = entry !== undefined && entry.own === own;
@@ -688,10 +688,11 @@ export class Reader {
         continue;
       }
       // After the last wait: the exchange's own values or a response's request body may have changed
-      // meanwhile, or it may have gone (Clear). The body itself may have grown: what was read of it
-      // was masked with all there was.
+      // meanwhile, the body may have been marked as ended early (so masked as cut), or it may have
+      // gone (Clear). The body itself may have grown: what was read of it was masked with all there
+      // was.
       const now = this.cacheKey(this.exchange(id), side);
-      if (now.own !== own || now.request !== request) {
+      if (now.own !== own || now.request !== request || now.early !== early) {
         this.drop(key, entry!);
         continue;
       }
@@ -707,15 +708,21 @@ export class Reader {
    * The cache key of one side's body, the exchange's own values it's masked with, and for a
    * response, which request body (its values are learned first).
    */
-  private cacheKey(detail: ExchangeDetail, side: BodySide): { key: string; own: string; request: string } {
+  private cacheKey(
+    detail: ExchangeDetail,
+    side: BodySide,
+  ): { key: string; own: string; request: string; early: boolean } {
     const id = detail.summary.id;
     const info = side === 'request' ? detail.requestBody : detail.responseBody;
     const request =
       side === 'response'
         ? `${detail.requestBody?.size ?? 0}:${this.backend.bodySerial(id, 'request') ?? ''}`
         : '';
-    const key = `${id}:${side}:${info?.size ?? 0}:${this.backend.bodySerial(id, side) ?? ''}:${request}`;
-    return { key, own: JSON.stringify(this.backend.part(detail)), request };
+    // Whether its connection closed before it ended, which makes it masked as cut: over HTTP/2 a
+    // body can be recorded whole, then marked as ended early a moment later.
+    const early = info?.incomplete === true;
+    const key = `${id}:${side}:${info?.size ?? 0}:${early ? 'early' : ''}:${this.backend.bodySerial(id, side) ?? ''}:${request}`;
+    return { key, own: JSON.stringify(this.backend.part(detail)), request, early };
   }
 
   private startMask(key: string, own: string, detail: ExchangeDetail, side: BodySide): CachedBody {
@@ -752,6 +759,11 @@ export class Reader {
     detail: ExchangeDetail,
     side: BodySide,
   ): Promise<{ body: MaskedBodyText; stamp?: string }> {
+    // Whether it's cut short, besides being read only in part: kept only in part, or its connection
+    // closed before it ended. From the detail the body is masked with. If it's marked as ended early
+    // meanwhile, freshBody masks it again.
+    const info = side === 'request' ? detail.requestBody : detail.responseBody;
+    const cutShort = info !== undefined && (info.incomplete === true || info.stored < info.size);
     let read;
     try {
       read = await this.backend.body(detail, side);
@@ -760,10 +772,13 @@ export class Reader {
       throw new ReadError('Couldn’t read that body.');
     }
     if (!read) return { body: { kind: 'none' } };
-    return { body: this.shownBody(read.content), ...(read.stamp !== undefined ? { stamp: read.stamp } : {}) };
+    return {
+      body: this.shownBody(read.content, cutShort),
+      ...(read.stamp !== undefined ? { stamp: read.stamp } : {}),
+    };
   }
 
-  private shownBody(content: import('../../shared/api').BodyContent): MaskedBodyText {
+  private shownBody(content: import('../../shared/api').BodyContent, cutShort: boolean): MaskedBodyText {
     const m = content.masked;
     if (!m) throw new ReadError('Couldn’t check that body for secrets.');
     if ('hidden' in m) return { kind: 'hidden', reason: m.hidden, size: content.size };
@@ -778,7 +793,7 @@ export class Reader {
       kind: 'text',
       text: m.text.replace(/^\uFEFF/, ''),
       size: content.size,
-      cut: content.truncated,
+      cut: content.truncated || cutShort,
       ...(content.contentType ? { contentType: content.contentType } : {}),
       ...(m.full ? { full: true as const } : {}),
     };
@@ -816,7 +831,7 @@ export type BodySlice =
       offset: number;
       text: string;
       more?: true;
-      /** Wirescry kept only the start of this body. */
+      /** Only the start of this body is here: it was too large, or its connection closed before it ended. */
       cut?: true;
       /** FULL_NOTE, if Wirescry's list of values seen was full. */
       note?: string;
