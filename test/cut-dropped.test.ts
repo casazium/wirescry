@@ -383,3 +383,133 @@ describe('a body kept only in part', () => {
     expect(await shown('/kept-plain', `note ${Y} and more`)).toBe(`note ${Y.slice(0, 12)}`);
   });
 });
+
+describe('a request body cut short, learned before its response is masked', () => {
+  // A request body's values are learned before its response is masked, so a response echoing them
+  // has them hidden. A body cut short is read as cut there too: a character cut in half at its end
+  // is left off, rather than the whole body being unreadable.
+  const P = 'Rk5Wd' + '2Xn8Gb4Js7';
+  // Text that starts like JSON, of a type that isn't text: read as JSON if it decodes.
+  const HEAD = `{"password":"${P}","note":"`;
+  let dir: string;
+  let upstream: Mockttp;
+  let upstreamStarted = false;
+  let backend: RunningBackend;
+  let api: Awaited<ReturnType<typeof apiClient>>;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-cut-learn-'));
+    upstream = getLocal();
+    await startUpstreamOnPickedPort(upstream);
+    upstreamStarted = true;
+    // Kept to the value and the first byte of a two-byte character after it.
+    backend = await startBackend({
+      dataDir: path.join(dir, 'data'),
+      token: TOKEN,
+      allowedOrigins: [UI_ORIGIN],
+      maxBodySize: Buffer.byteLength(HEAD) + 1,
+    });
+    api = await apiClient(backend.apiPort);
+  }, 60_000);
+
+  afterAll(async () => {
+    api?.close();
+    await backend?.stop();
+    if (upstreamStarted) await upstream.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** The response, as the window shows it, to a POST of `body` answered with `reply`. */
+  async function echoed(
+    urlPath: string,
+    body: string | Buffer,
+    contentType: string,
+    reply = `you sent ${P}`,
+  ): Promise<string | undefined> {
+    await upstream.forPost(urlPath).thenReply(200, reply, { 'content-type': 'text/plain' });
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: backend.proxyPort,
+          method: 'POST',
+          path: `http://localhost:${upstream.port}${urlPath}`,
+          headers: { 'content-type': contentType },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', resolve);
+        },
+      );
+      req.on('error', reject);
+      req.end(body);
+    });
+    let id: string | undefined;
+    await vi.waitFor(
+      () => {
+        id = exchangesIn(api.messages).find((x) => x.path === urlPath && x.responseSize !== undefined)?.id;
+        expect(id).toBeDefined();
+      },
+      { timeout: 10_000 },
+    );
+    const shown = await api.send<BodyContent>({
+      command: 'getBody',
+      exchangeId: id!,
+      side: 'response',
+      mask: true,
+    });
+    return shown.masked && 'text' in shown.masked ? shown.masked.text : undefined;
+  }
+
+  it('learns a value from a request body kept whole (the control)', async () => {
+    expect(await echoed('/learn-whole', `{"password":"${P}"}`, 'application/x-custom')).toBe(
+      'you sent [redacted]',
+    );
+  });
+
+  it('learns it from a request body kept only in part, cut inside a character', async () => {
+    expect(await echoed('/learn-cut', `${HEAD}\u00e9 and more"}`, 'application/x-custom')).toBe(
+      'you sent [redacted]',
+    );
+  });
+
+  it('learns a value with a character past ASCII, from a JSON body kept only in part', async () => {
+    // As many bytes as P, so the cut falls in the same place.
+    const value = 'Mx4Tp\u00e47Hc2Wn9L';
+    expect(Buffer.byteLength(value)).toBe(Buffer.byteLength(P));
+    expect(
+      await echoed(
+        '/learn-json',
+        `{"password":"${value}","note":"\u00e9 and more"}`,
+        'application/json',
+        `you sent ${value}`,
+      ),
+    ).toBe('you sent [redacted]');
+  });
+
+  // A known limit, not a choice: a whole body that isn't UTF-8 is hidden whole when masked itself,
+  // and nothing in it is learned. Pinned so only a body cut short drops a broken end.
+  it('learns nothing from a whole request body ending in half a character', async () => {
+    // Kept whole (the limit is one byte past the value), so not cut: its broken end isn't left off.
+    const whole = Buffer.concat([Buffer.from(`{"password":"${P}"}`), Buffer.from([0xc3])]);
+    expect(whole.length).toBeLessThanOrEqual(Buffer.byteLength(HEAD) + 1);
+    expect(await echoed('/learn-broken', whole, 'application/x-custom')).toBe(`you sent ${P}`);
+  });
+
+  it('doesn’t learn a value cut off at a request body’s end', async () => {
+    const other = 'Hm3Qv' + '9Tc1Ly6Bd2';
+    // Kept to the first 10 characters of the value.
+    const body = `{"note":"${'x'.repeat(20)}${other}"}`;
+    expect(body.slice(0, Buffer.byteLength(HEAD) + 1).endsWith(other.slice(0, 10))).toBe(true);
+    expect(await echoed('/learn-part', body, 'application/x-custom', `you sent ${other}`)).toBe(
+      `you sent ${other}`,
+    );
+  });
+
+  it('shows a value no request body held', async () => {
+    const other = 'Wc8Nz' + '1Pf5Kq3Dv7';
+    expect(
+      await echoed('/learn-none', '{"note":"nothing"}', 'application/x-custom', `you sent ${other}`),
+    ).toBe(`you sent ${other}`);
+  });
+});

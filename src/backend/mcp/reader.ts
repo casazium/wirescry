@@ -15,6 +15,7 @@ import type {
 import { compileQuery, MAX_QUERY_LENGTH, tokenize } from '../../shared/query';
 import { visible } from '../../shared/visible';
 import { isEventStream, type SseItem } from '../../shared/sse';
+import { cutShort } from '../body-content';
 import type { MaskField } from '../mask-body';
 import type { EventsAnswer, FieldsAnswer, MessagesAnswer } from '../masker';
 import { collectResult, ResultError } from './plugin-result';
@@ -714,9 +715,10 @@ export class Reader {
   ): { key: string; own: string; request: string; early: boolean } {
     const id = detail.summary.id;
     const info = side === 'request' ? detail.requestBody : detail.responseBody;
+    // A response's request body: its values are learned first, as cut if it ended early.
     const request =
       side === 'response'
-        ? `${detail.requestBody?.size ?? 0}:${this.backend.bodySerial(id, 'request') ?? ''}`
+        ? `${detail.requestBody?.size ?? 0}:${detail.requestBody?.incomplete === true ? 'early' : ''}:${this.backend.bodySerial(id, 'request') ?? ''}`
         : '';
     // Whether its connection closed before it ended, which makes it masked as cut: over HTTP/2 a
     // body can be recorded whole, then marked as ended early a moment later.
@@ -763,7 +765,7 @@ export class Reader {
     // closed before it ended. From the detail the body is masked with. If it's marked as ended early
     // meanwhile, freshBody masks it again.
     const info = side === 'request' ? detail.requestBody : detail.responseBody;
-    const cutShort = info !== undefined && (info.incomplete === true || info.stored < info.size);
+    const short = cutShort(info);
     let read;
     try {
       read = await this.backend.body(detail, side);
@@ -773,12 +775,12 @@ export class Reader {
     }
     if (!read) return { body: { kind: 'none' } };
     return {
-      body: this.shownBody(read.content, cutShort),
+      body: this.shownBody(read.content, short),
       ...(read.stamp !== undefined ? { stamp: read.stamp } : {}),
     };
   }
 
-  private shownBody(content: import('../../shared/api').BodyContent, cutShort: boolean): MaskedBodyText {
+  private shownBody(content: import('../../shared/api').BodyContent, short: boolean): MaskedBodyText {
     const m = content.masked;
     if (!m) throw new ReadError('Couldn’t check that body for secrets.');
     if ('hidden' in m) return { kind: 'hidden', reason: m.hidden, size: content.size };
@@ -793,7 +795,7 @@ export class Reader {
       kind: 'text',
       text: m.text.replace(/^\uFEFF/, ''),
       size: content.size,
-      cut: content.truncated || cutShort,
+      cut: content.truncated || short,
       ...(content.contentType ? { contentType: content.contentType } : {}),
       ...(m.full ? { full: true as const } : {}),
     };

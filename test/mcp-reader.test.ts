@@ -987,6 +987,27 @@ describe('a cached body is used only while nothing it was masked with changed (F
     expect(body).toHaveBeenCalledTimes(4);
   });
 
+  it('masks a response again when its request body is marked as ended early, before or while it’s masked', async () => {
+    const { state, body, read, hold, open } = setup();
+    await read();
+    await read();
+    expect(body).toHaveBeenCalledTimes(1);
+    // Its values are learned as cut now.
+    state.reqEarly = true;
+    await read();
+    expect(body).toHaveBeenCalledTimes(2);
+    await read();
+    expect(body).toHaveBeenCalledTimes(2);
+    state.reqEarly = false;
+    state.reqSerial = 2;
+    hold();
+    const reading = read();
+    state.reqEarly = true;
+    open();
+    await reading;
+    expect(body).toHaveBeenCalledTimes(4);
+  });
+
   it('keeps a request body when only the response changed', async () => {
     const { state, body, read } = setup();
     await read('a', 'request');
