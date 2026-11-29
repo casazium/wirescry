@@ -356,6 +356,115 @@ describe('time', () => {
   });
 });
 
+describe('lines read together as text', () => {
+  const S = 'Gw5Ks' + '1Pz8Rd3Hn6';
+  const masked = (text: string, type: string, cut = false) =>
+    applySpans(text, redactBody(text, type, undefined, { cut }).spans);
+
+  it('hides a short number under a secret name when another line follows', () => {
+    expect(masked('"password": 1234\nnext line', 'application/x-ndjson')).toBe(
+      '"password": "[redacted]"\nnext line',
+    );
+    expect(masked('data: "pin": 1234\n\ndata: x', 'text/event-stream')).toBe(
+      'data: "pin": "[redacted]"\n\ndata: x',
+    );
+    expect(masked('{\n  "a": {\n    "pin": 1234\n        }', 'application/json')).toContain(
+      '"pin": "[redacted]"',
+    );
+    // As in text, now that a line break ends the number.
+    expect(masked('"password": 1234\nnext line', 'text/plain')).toBe('"password": "[redacted]"\nnext line');
+  });
+
+  it('keeps a number under an ordinary name, and one followed by more words on its line', () => {
+    expect(masked('"count": 1234\nnext line', 'application/x-ndjson')).toBe('"count": 1234\nnext line');
+    expect(masked('"password": 1234 more words\nnext', 'application/x-ndjson')).toBe(
+      '"password": 1234 more words\nnext',
+    );
+  });
+
+  it('reads JSON lines only as JSON in NDJSON, and as text too in a body labeled text', () => {
+    // A short token is a JSON value, not a secret; text rules hide it under its name.
+    const body = '{"a":1}\n{"token":"Hello"}';
+    expect(masked(body, 'application/x-ndjson')).toBe(body);
+    expect(masked(body, 'text/plain')).toBe('{"a":1}\n{"token":"[redacted]"}');
+  });
+
+  it('reads a private key across the lines between JSON lines', () => {
+    const key = `-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAAS${S}\n-----END PRIVATE KEY-----`;
+    const out = masked(`{"a":1}\n${key}\n{"b":2}`, 'application/x-ndjson');
+    expect(out.includes(S)).toBe(false);
+    expect(out.startsWith('{"a":1}\n')).toBe(true);
+    expect(out.endsWith('\n{"b":2}')).toBe(true);
+  });
+
+  it.each([
+    ['short lines', 'a\n', 30],
+    ['JSON and text lines in turn', '{}\na\n', 50],
+    ['JSON lines with blank lines between', '{}\n\n', 30],
+  ])('reads %s about as fast as one text body', { timeout: 120_000 }, (_what, unit, limit) => {
+    // One text pass, not one for each line or run of lines: 200,000 short lines took seconds.
+    const text = unit.repeat(200_000);
+    // As plain text that doesn't start like JSON: one pass of the text rules.
+    const once = 'x' + text;
+    for (const type of ['application/x-ndjson', 'text/event-stream', 'text/plain', 'application/json']) {
+      expectGrowthUnder(
+        () => redactBody(once, 'text/plain', new KnownValues()),
+        () => redactBody(text, type, new KnownValues(), { cut: type === 'application/json' }),
+        limit,
+      );
+    }
+  });
+
+  it('reads a private key with no end across the lines after it, JSON lines included', () => {
+    // It only hides more: a key's end isn't known, so the text after it is hidden to the end.
+    const body = `-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAAS${S}\n{"a":1}\nserver started\n{"b":2}\nmore words. end`;
+    const out = masked(body, 'application/x-ndjson');
+    expect(out.includes(S)).toBe(false);
+    expect(out.includes('server started')).toBe(false);
+  });
+
+  it('ends a number at a line break in scripts too, under a secret name only', () => {
+    expect(masked('var cfg = {\n  "password": 123456\n}', 'application/javascript')).toContain(
+      '"password": "[redacted]"',
+    );
+    expect(masked('var cfg = {\n  "count": 123456\n}', 'application/javascript')).toContain(
+      '"count": 123456',
+    );
+    expect(masked("'password': 1234\nok", 'text/plain')).toBe("'password': [redacted]\nok");
+  });
+});
+
+describe('JSON written one object per line, labeled text, whole', () => {
+  const S = 'Pv4Hs' + '8Kd1Wm6Qx3';
+  const S2 = 'Tb7Nc' + '2Jf5Ra9Le4';
+  const masked = (text: string, type: string, cut: boolean) =>
+    applySpans(text, redactBody(text, type, undefined, { cut }).spans);
+  const lines = `{"session":{"id":"${S}"}}\n{"credentials":["${S2}"]}\n{"note":"plain words"}`;
+
+  it('hides what each line names only by its place', () => {
+    const out = masked(lines, 'text/plain', false);
+    expect(out).toBe(
+      '{"session":{"id":"[redacted]"}}\n{"credentials":["[redacted]"]}\n{"note":"plain words"}',
+    );
+  });
+
+  it('reads a line that isn’t JSON as text, and other text as before', () => {
+    // A line that isn't JSON keeps the text rules, across the lines around it.
+    const mixed = `{"a":1}\npassword=${S}\n{"b":2}`;
+    expect(masked(mixed, 'text/plain', false)).toBe('{"a":1}\npassword=[redacted]\n{"b":2}');
+    // One document, and text that doesn't start like JSON, are read as before.
+    expect(masked(`{"session":{"id":"${S}"}}`, 'text/plain', false)).toBe('{"session":{"id":"[redacted]"}}');
+    expect(masked(`note\n{"session":{"id":"${S}"}}`, 'text/plain', false)).toBe(
+      `note\n{"session":{"id":"${S}"}}`,
+    );
+  });
+
+  it('keeps lines nothing names', () => {
+    const plain = `{"a":1}\n{"note":"plain words"}\n{"count":3}`;
+    expect(masked(plain, 'text/plain', false)).toBe(plain);
+  });
+});
+
 describe('JSON cut short, one object per line (security review 2, F8)', () => {
   // Built at run time so the file itself holds nothing a secret scanner flags.
   const S = 'Lj6Wq' + '2Nf8Xc4Tv7';
