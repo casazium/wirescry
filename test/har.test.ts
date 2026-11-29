@@ -7,7 +7,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import { loadOrCreateCA } from '../src/backend/ca';
 import { harEntry, harFrame, MAX_HAR_IMPORT_BYTES, parseHar, REDACTED_LOG_COMMENT } from '../src/backend/har';
-import type { BodyContent, ExchangeDetail, ServerMessage, WebSocketMessages } from '../src/shared/api';
+import type {
+  BodyInfo,
+  BodyContent,
+  ExchangeDetail,
+  ServerMessage,
+  WebSocketMessages,
+} from '../src/shared/api';
 import { describeBlocked } from '../src/shared/failure';
 import {
   apiClient,
@@ -610,6 +616,95 @@ describe('harEntry', () => {
       none,
     );
     expect(none.cut).toEqual({ request: false, response: false });
+  });
+
+  it('writes which bodies end where they were cut, for an import to read back', () => {
+    const entry = (request: BodyInfo, response: BodyInfo, bodies = true) =>
+      harEntry({
+        detail: detail({ requestBody: request, responseBody: response }),
+        requestBody: bodies ? body('note') : null,
+        responseBody: bodies ? body('note') : null,
+      })._wirescryCut;
+    const whole = { size: 4, stored: 4 };
+    // Kept only in part, ended early, or said so by an imported file.
+    expect(entry({ size: 9, stored: 4 }, whole)).toEqual({ request: true });
+    expect(entry(whole, { ...whole, incomplete: true })).toEqual({ response: true });
+    expect(entry({ ...whole, cut: true }, { ...whole, cut: true })).toEqual({
+      request: true,
+      response: true,
+    });
+    // Whole, or no body written: nothing.
+    expect(entry(whole, whole)).toBeUndefined();
+    expect(
+      entry({ size: 9, stored: 0, incomplete: true }, { size: 9, stored: 0, incomplete: true }, false),
+    ).toBeUndefined();
+  });
+
+  it('reads back which bodies end where they were cut, and nothing else', async () => {
+    const e = (mark: unknown, bodies = true) => ({
+      startedDateTime: '2026-11-28T00:00:00.000Z',
+      time: 1,
+      request: {
+        method: 'POST',
+        url: 'https://example.com/',
+        httpVersion: 'HTTP/1.1',
+        headers: [],
+        ...(bodies ? { postData: { mimeType: 'text/plain', text: 'note' } } : {}),
+      },
+      response: {
+        status: 200,
+        statusText: 'OK',
+        httpVersion: 'HTTP/1.1',
+        headers: [],
+        content: { size: 4, mimeType: 'text/plain', ...(bodies ? { text: 'note' } : {}) },
+      },
+      timings: { send: 0, wait: 0, receive: 0 },
+      ...(mark === undefined ? {} : { _wirescryCut: mark }),
+    });
+    const read = async (mark: unknown, bodies = true) => {
+      const x = (await parseHar(JSON.stringify({ log: { version: '1.2', entries: [e(mark, bodies)] } }), 10))
+        .exchanges[0]!;
+      return { request: x.requestCut, response: x.responseCut };
+    };
+    expect(await read({ request: true, response: true })).toEqual({ request: true, response: true });
+    expect(await read({ response: true })).toEqual({ request: undefined, response: true });
+    for (const junk of [undefined, 'yes', ['request'], { request: 'true', response: 1 }])
+      expect(await read(junk)).toEqual({ request: undefined, response: undefined });
+    // No body to be cut.
+    expect(await read({ request: true, response: true }, false)).toEqual({
+      request: undefined,
+      response: undefined,
+    });
+  });
+
+  it('reads a response that failed part way, as older exports say, as cut too', async () => {
+    const failed = (partial: unknown, text?: string) => ({
+      log: {
+        version: '1.2',
+        entries: [
+          {
+            startedDateTime: '2026-11-28T00:00:00.000Z',
+            time: 1,
+            request: { method: 'GET', url: 'https://example.com/', httpVersion: 'HTTP/1.1', headers: [] },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              headers: [],
+              content: { size: 4, mimeType: 'text/plain', ...(text ? { text } : {}) },
+            },
+            timings: { send: 0, wait: 0, receive: 0 },
+            _wirescryFailure: { kind: 'other', code: 'ECONNRESET', message: 'closed', partial },
+          },
+        ],
+      },
+    });
+    const cut = async (partial: unknown, text?: string) =>
+      (await parseHar(JSON.stringify(failed(partial, text)), 10)).exchanges[0]!.responseCut;
+    expect(await cut(true, 'note')).toBe(true);
+    expect(await cut(false, 'note')).toBeUndefined();
+    expect(await cut('yes', 'note')).toBeUndefined();
+    expect(await cut(true)).toBeUndefined();
   });
 
   it("lists a form's fields as postData.params, as browsers do", () => {

@@ -761,8 +761,8 @@ export class Reader {
     detail: ExchangeDetail,
     side: BodySide,
   ): Promise<{ body: MaskedBodyText; stamp?: string }> {
-    // Whether it's cut short, besides being read only in part: kept only in part, or its connection
-    // closed before it ended. From the detail the body is masked with. If it's marked as ended early
+    // Whether it's cut short, besides being read only in part: kept only in part, its connection
+    // closed before it ended, or an imported file says so. From the detail the body is masked with. If it's marked as ended early
     // meanwhile, freshBody masks it again.
     const info = side === 'request' ? detail.requestBody : detail.responseBody;
     const short = cutShort(info);

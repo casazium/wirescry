@@ -126,6 +126,25 @@ describe('a body’s notes', () => {
     expect(screen.getByText('The connection closed before the whole body arrived.')).toBeTruthy();
   });
 
+  it('says when the file it was imported from says only its start was kept', async () => {
+    const note = 'The file this was imported from says only the start of this body was kept.';
+    await show(
+      backend({ responseBody: { size: 5, stored: 5, cut: true }, bodies: { response: text('hello') } }),
+    );
+    expect(screen.getByText(note)).toBeTruthy();
+  });
+
+  it('says nothing of an import when the closed-connection note already says it was cut', async () => {
+    const note = 'The file this was imported from says only the start of this body was kept.';
+    await show(
+      backend({
+        responseBody: { size: 5, stored: 5, incomplete: true, cut: true },
+        bodies: { response: text('hello') },
+      }),
+    );
+    expect(screen.queryByText(note)).toBeNull();
+  });
+
   it('says how much of a large body Wirescry kept', async () => {
     await show(
       backend({

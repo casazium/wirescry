@@ -148,6 +148,11 @@ export interface BodyInfo {
   stored: number;
   /** True if the connection closed before the whole body arrived. */
   incomplete?: boolean;
+  /**
+   * True if an imported HAR file says only the start of this body was kept (cut by a limit, or it
+   * ended early), so its end is treated as cut.
+   */
+  cut?: boolean;
 }
 
 /** Everything about one exchange except the bodies, which are fetched separately. */
