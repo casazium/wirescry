@@ -294,7 +294,7 @@ export function maskSseItems(
 
 /** An item that couldn't be checked: its text replaced, saying so. */
 export function failedItem(item: SseItem): SseItem {
-  if (item.kind === 'comment') return { ...item, text: EVENT_FAILED };
+  if (item.kind === 'comment') return { ...item, text: EVENT_FAILED, unchecked: true };
   if (item.kind === 'retry') return item;
   const { cut: _cut, ...rest } = item;
   void _cut;
@@ -303,6 +303,7 @@ export function failedItem(item: SseItem): SseItem {
     type: '[redacted]',
     data: EVENT_FAILED,
     ...(item.id !== undefined ? { id: '[redacted]' } : {}),
+    unchecked: true,
   };
 }
 

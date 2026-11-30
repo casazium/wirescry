@@ -539,7 +539,11 @@ describe('maskSseItems', () => {
       if (text === 'broken') throw new Error('broke');
       return maskString(text, k, cut);
     });
-    expect(out).toEqual([items[0], { kind: 'event', index: 2, type: '[redacted]', data: EVENT_FAILED }]);
+    // Marked, so the window can ask for it again rather than keep the note.
+    expect(out).toEqual([
+      items[0],
+      { kind: 'event', index: 2, type: '[redacted]', data: EVENT_FAILED, unchecked: true },
+    ]);
   });
 
   it('masks cut data to its end, and leaves ordinary events alone', () => {

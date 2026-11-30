@@ -4,7 +4,7 @@
  * message or item the answer doesn't account for, as expected, isn't shown.
  */
 import type { SseEventsView, WebSocketMessages } from '../shared/api';
-import { failedItem } from './mask-body';
+import { failedItem, MESSAGE_FAILED } from './mask-body';
 import type { EventsAnswer, MessagesAnswer } from './masker';
 
 type Message = WebSocketMessages['messages'][number];
@@ -12,6 +12,12 @@ type Message = WebSocketMessages['messages'][number];
 export const MESSAGE_NOT_CHECKED = 'Couldn’t check this message for secrets.';
 
 const hide = (m: Message, why: string): Message => ({ ...m, base64: '', masked: { hidden: why } });
+/** Hidden because checking it failed, not for what's in it: asking again may show it. */
+const hideForNow = (m: Message, why: string): Message => ({
+  ...m,
+  base64: '',
+  masked: { hidden: why, again: true },
+});
 
 /** A page of messages as shown: each of ours, with the answer for it in the same place. */
 export function assembleMessages(
@@ -24,12 +30,16 @@ export function assembleMessages(
   return {
     ...page,
     messages: page.messages.map((m, i) => {
-      if (!ok) return hide(m, why);
+      if (!ok) return hideForNow(m, why);
       const one = answer.messages[i];
-      if (!one) return hide(m, MESSAGE_NOT_CHECKED);
-      if ('hidden' in one) return hide(m, typeof one.hidden === 'string' ? one.hidden : MESSAGE_NOT_CHECKED);
+      if (!one) return hideForNow(m, MESSAGE_NOT_CHECKED);
+      if ('hidden' in one) {
+        if (typeof one.hidden !== 'string') return hideForNow(m, MESSAGE_NOT_CHECKED);
+        // The worker couldn't mask it (it threw): not for what's in it.
+        return one.hidden === MESSAGE_FAILED ? hideForNow(m, one.hidden) : hide(m, one.hidden);
+      }
       if (!(one.bytes instanceof Uint8Array) || !Array.isArray(one.ranges))
-        return hide(m, MESSAGE_NOT_CHECKED);
+        return hideForNow(m, MESSAGE_NOT_CHECKED);
       return {
         ...m,
         base64: Buffer.from(one.bytes).toString('base64'),

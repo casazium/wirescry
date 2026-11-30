@@ -227,8 +227,11 @@ export interface BodyContent {
  * session's URLs and headers, hidden. Best effort, as export is.
  */
 export type MaskedBody =
-  /** Not shown at all: `base64` is empty. */
-  | { hidden: string }
+  /**
+   * Not shown at all: `base64` is empty. `again`: it couldn't be checked this time (a failure or a
+   * time-out, not what's in it), so asking again may show it.
+   */
+  | { hidden: string; again?: true }
   | {
       /** The body as UTF-8 text with each secret replaced by `[redacted]`; absent if it isn't. */
       text?: string;
@@ -274,9 +277,15 @@ export interface SseEventsView {
   /** This look stopped at its limits before the end of what has arrived: ask again for the rest. */
   more?: true;
   /** Why reading stopped, if it did. */
-  problem?: string; /** Masked (View › Hide Secrets): Wirescry's list of values seen is full, so one may not be hidden. */
+  problem?: string;
+  /** Masked (View › Hide Secrets): Wirescry's list of values seen is full, so one may not be hidden. */
   full?: true;
+  /** Asked for by `indices`: those no longer kept, which can't be checked again. */
+  gone?: number[];
 }
+
+/** At most this many entries asked for by `indices` at once. */
+export const MAX_INDICES = 500;
 
 /** A BodyRange for the UI, its bytes as base64. */
 export type BodyRangeContent = Omit<BodyRange, 'bytes'> & { base64: string };
@@ -673,14 +682,30 @@ export type ClientCommand =
   | { id: number; command: 'launchTerminal'; terminalId: string }
   /**
    * WebSocket messages with index greater than `after` (default: from the start). With `mask`,
-   * masked for View › Hide Secrets.
+   * masked for View › Hide Secrets. With `indices` (and `mask`, without `after`) just those, masked
+   * again with what the stream knows now; see `MAX_INDICES`.
    */
-  | { id: number; command: 'getWebSocketMessages'; exchangeId: string; after?: number; mask?: boolean }
+  | {
+      id: number;
+      command: 'getWebSocketMessages';
+      exchangeId: string;
+      after?: number;
+      indices?: number[];
+      mask?: boolean;
+    }
   /**
    * An event stream's items after `after` (an index), as SseEventsView, or null if it isn't one.
-   * With `mask`, masked for View › Hide Secrets.
+   * With `mask`, masked for View › Hide Secrets. With `indices` in place of `after` (and `mask`)
+   * just those items, masked again with what the stream knows now.
    */
-  | { id: number; command: 'getSseEvents'; exchangeId: string; after: number; mask?: boolean }
+  | {
+      id: number;
+      command: 'getSseEvents';
+      exchangeId: string;
+      after?: number;
+      indices?: number[];
+      mask?: boolean;
+    }
   /** A call from a plugin's UI to its backend half. */
   | { id: number; command: 'plugin'; plugin: string; name: string; args?: unknown }
   | { id: number; command: 'getExchange'; exchangeId: string }

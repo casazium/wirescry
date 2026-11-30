@@ -78,6 +78,27 @@ export class WebSocketStore {
     return { messages, dropped: connection.dropped, total: connection.next };
   }
 
+  /**
+   * The messages with these indices that are still kept, in order, with their content. Messages
+   * go only from the start, so one below `dropped` is gone for good.
+   */
+  pick(
+    exchangeId: string,
+    indices: readonly number[],
+  ): { messages: Array<WebSocketMessage & { base64: string }>; dropped: number; total: number } {
+    const connection = this.connections.get(exchangeId);
+    if (!connection) return { messages: [], dropped: 0, total: 0 };
+    const messages: Array<WebSocketMessage & { base64: string }> = [];
+    for (const index of indices) {
+      // Kept messages are numbered on from `dropped`, one after another.
+      const stored = connection.messages[index - connection.dropped];
+      if (stored?.index !== index) continue;
+      const { content, ...m } = stored;
+      messages.push({ ...m, base64: content.toString('base64') });
+    }
+    return { messages, dropped: connection.dropped, total: connection.next };
+  }
+
   count(exchangeId: string): number {
     return this.connections.get(exchangeId)?.next ?? 0;
   }

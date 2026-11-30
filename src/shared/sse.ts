@@ -22,8 +22,10 @@ export type SseItem =
       id?: string;
       /** True if `data` was cut to MAX_SSE_DATA characters. */
       cut?: true;
+      /** Masked: it couldn't be checked for secrets this time, so its text says so instead. */
+      unchecked?: true;
     }
-  | { kind: 'comment'; index: number; text: string }
+  | { kind: 'comment'; index: number; text: string; unchecked?: true }
   | { kind: 'retry'; index: number; ms: number };
 
 /** Characters of an event's data kept; the rest is counted, not kept. */

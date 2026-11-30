@@ -1,8 +1,12 @@
 import { memo, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { SseEventsView as View } from '../../shared/api';
+import { REDACTED } from '../../shared/redact';
 import type { SseItem } from '../../shared/sse';
 import type { Command } from './api-client';
+import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
+import type { EntryText } from './stream-remask';
+import { useStreamRemask } from './useStreamRemask';
 
 /** Items kept in view: the newest. */
 const MAX_SHOWN = 2000;
@@ -22,6 +26,35 @@ interface Props {
   send(command: Command): Promise<unknown>;
 }
 
+/** What of a masked item is shown, for looking a new value up in (stream-remask.ts). */
+function itemText(item: SseItem): EntryText {
+  if (item.kind === 'retry' || item.unchecked) return { kind: 'none' };
+  if (item.kind === 'comment') return { kind: 'text', text: item.text, cut: false };
+  // Its data last, so a cut end is the text's end.
+  return { kind: 'text', text: `${item.type}\n${item.id ?? ''}\n${item.data}`, cut: item.cut === true };
+}
+
+/** An item's texts, each as it's shown. */
+function textsOf(item: SseItem): string[] {
+  if (item.kind === 'retry') return [];
+  if (item.kind === 'comment') return [item.text];
+  return [item.type, item.id ?? '', item.data];
+}
+
+/**
+ * Whether an answer asked for again hides less than the item shown: a piece of one of its texts
+ * left showing (between two `[redacted]`) that isn't one piece of what's shown, so it shows text
+ * that was hidden. It happens when the worker lost what the stream's earlier items taught and
+ * couldn't be taught them all again (only the newest are kept).
+ */
+function hidesLess(shown: SseItem, answer: SseItem): boolean {
+  const before = textsOf(shown);
+  return textsOf(answer).some((text, i) => {
+    const pieces = (before[i] ?? '').split(REDACTED);
+    return text.split(REDACTED).some((piece) => !pieces.some((p) => p.includes(piece)));
+  });
+}
+
 /** A Server-Sent Events stream's events, as they arrive and after it ends. Mount one per exchange (key it by id). */
 export function SseEventsView({ exchangeId, responding, received, size, send }: Props): React.JSX.Element {
   // Read once: the view is mounted afresh when the switch changes (DetailPane keys it).
@@ -30,6 +63,14 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
   const [shown, setShown] = useState<{ view: View; items: SseItem[] } | undefined>();
   const [error, setError] = useState<string>();
   const poll = useRef<() => void>(() => undefined);
+  // Items asked for again by index (useStreamRemask), in turn with the looks.
+  const again = useRef<(indices: number[], asked: Asked) => Promise<boolean>>(() => Promise.resolve(false));
+  const remasking = useStreamRemask({
+    hideSecrets,
+    masking,
+    again: (indices, asked) => again.current(indices, asked),
+  });
+  const { remask, revision, askedNow, changed } = remasking;
   const listRef = useRef<HTMLOListElement>(null);
   // Follow new items, as long as the list is scrolled to its end (it starts there).
   const atEnd = useRef(true);
@@ -37,12 +78,24 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
   useEffect(() => {
     let active = true;
     let busy = false;
-    let again = false;
+    let more = false;
     let serial: number | undefined;
     let items: SseItem[] = [];
     let last: View | undefined;
     let restarted = false;
+    // One look or ask at a time, each after the one before.
+    let lock: Promise<void> = Promise.resolve();
+    const inTurn = <T,>(run: () => Promise<T>): Promise<T> => {
+      const next = lock.then(run);
+      lock = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    };
     const read = async (): Promise<void> => {
+      // The values known as it's sent: what its items are masked with, at most.
+      const asked = remask ? askedNow() : undefined;
       const view = (await send({
         command: 'getSseEvents',
         exchangeId,
@@ -55,6 +108,7 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
         restarted = true;
         serial = view.serial;
         items = [];
+        remask?.clear();
         return read();
       }
       restarted = false;
@@ -68,28 +122,89 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
         view.problem === last.problem;
       last = view;
       if (!same) {
-        items = [...items, ...view.items].slice(-MAX_SHOWN);
+        const all = [...items, ...view.items];
+        items = all.slice(-MAX_SHOWN);
+        if (remask && asked) {
+          remask.drop(all.slice(0, all.length - items.length).map((item) => item.index));
+          const first = items[0]?.index ?? 0;
+          for (const item of view.items)
+            if (item.index >= first) remask.put(item.index, itemText(item), asked);
+          // One may be held: asked for again.
+          changed();
+        }
         setShown({ view, items });
         setError(undefined);
       }
       // Stopped at its limits before the end of what has arrived: read on now.
-      if (view.more) again = true;
+      if (view.more) more = true;
     };
+    // Items shown asked for again, masked with what's known now; replaces only those still shown.
+    again.current = (indices, asked) =>
+      inTurn(async () => {
+        if (!active || !remask) return false;
+        let view: View | null;
+        try {
+          view = (await send({ command: 'getSseEvents', exchangeId, indices, mask: true })) as View | null;
+        } catch {
+          // Still held; asked for again later.
+          remask.failed(indices);
+          return false;
+        }
+        if (!active) return false;
+        if (!view || !last) {
+          remask.failed(indices);
+          return false;
+        }
+        if (view.serial !== serial) {
+          // Another body's items: start over from it.
+          items = [];
+          remask.clear();
+          setShown({ view: last, items });
+          changed();
+          poll.current();
+          return true;
+        }
+        const gone = new Set(view.gone ?? []);
+        const answers = new Map(
+          view.items
+            .filter((item) => item.kind === 'retry' || !item.unchecked)
+            .map((item) => [item.index, item]),
+        );
+        items = items.flatMap((item) => {
+          if (gone.has(item.index)) return [];
+          const answer = answers.get(item.index);
+          if (!answer) return [item];
+          // Hides less than what's shown: what's shown stays, held as left.
+          if (hidesLess(item, answer)) {
+            remask.keepLeft(item.index);
+            return [item];
+          }
+          remask.put(item.index, itemText(answer), asked, true);
+          return [answer];
+        });
+        remask.drop(gone);
+        remask.failed(indices.filter((i) => !gone.has(i) && !answers.has(i)));
+        // The list being full is news to keep.
+        if (view.full) last = { ...last, full: true };
+        setShown({ view: last, items });
+        changed();
+        return answers.size > 0 || gone.size > 0;
+      });
     poll.current = () => {
       if (!active) return;
       // One look at a time; one asked for meanwhile runs after it.
       if (busy) {
-        again = true;
+        more = true;
         return;
       }
       busy = true;
-      read()
+      inTurn(read)
         // Masked when shown, with the values known then.
         .catch((e: Error) => active && setError(e.message))
         .finally(() => {
           busy = false;
-          if (again) {
-            again = false;
+          if (more) {
+            more = false;
             poll.current();
           }
         });
@@ -97,7 +212,7 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
     return () => {
       active = false;
     };
-  }, [exchangeId, send, hideSecrets]);
+  }, [exchangeId, send, hideSecrets, remask, askedNow, changed]);
 
   // The first look, then again whenever more arrived or it ended.
   useEffect(() => poll.current(), [received, size]);
@@ -110,6 +225,13 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
 
   const view = shown?.view;
   const items = shown?.items ?? [];
+  // Why an item isn't shown for now: held back while a value learned since it was masked may show
+  // in it, or while the window doesn't have every value (as headers and bodies are).
+  void revision;
+  const heldAs = (item: SseItem): 'checking' | 'left' | 'unchecked' | undefined => {
+    if (!remask || item.kind === 'retry' || item.unchecked) return undefined;
+    return masking.covered ? remask.heldAs(item.index) : 'checking';
+  };
   const count = view?.total ?? 0;
   const newest = items.at(-1)?.index;
   const serial = view?.serial;
@@ -124,7 +246,8 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
   }, [newest, serial]);
   const headingId = useId();
-  const earlier = (items[0]?.index ?? 1) - 1;
+  // Those not in the list: dropped to keep memory down, or gone when asked for again.
+  const earlier = Math.max(0, count - items.length, (items[0]?.index ?? 1) - 1);
   return (
     <section className="sse" aria-labelledby={headingId}>
       <h2 id={headingId}>Events</h2>
@@ -159,7 +282,7 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
         }}
       >
         {items.map((item) => (
-          <Item key={item.index} item={item} />
+          <Item key={item.index} item={item} held={heldAs(item)} />
         ))}
       </ol>
       {view && items.length === 0 && !view.problem && (
@@ -174,8 +297,31 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
 }
 
 /** One item, drawn again only if it changes. */
-const Item = memo(function Item({ item }: { item: SseItem }): React.JSX.Element {
+const Item = memo(function Item({
+  item,
+  held,
+}: {
+  item: SseItem;
+  /** With Hide Secrets on: not shown for now (see SseEventsView's heldAs). */
+  held?: 'checking' | 'left' | 'unchecked';
+}): React.JSX.Element {
   const [all, setAll] = useState(false);
+  if (held) {
+    return (
+      <li className="sse-event" data-testid="sse-held">
+        {held === 'unchecked' ? (
+          <p className="note">Couldn’t check this item for secrets.</p>
+        ) : held === 'left' ? (
+          <p className="note">
+            This item holds a value Wirescry knows but couldn’t hide in it. Turn off View › Hide Secrets to
+            see it.
+          </p>
+        ) : (
+          <p className="muted">Hiding secrets…</p>
+        )}
+      </li>
+    );
+  }
   if (item.kind === 'comment') {
     return (
       <li className="sse-comment muted" data-testid="sse-comment">
