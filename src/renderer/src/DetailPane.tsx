@@ -126,6 +126,9 @@ function Body({
           Wirescry kept the first {formatBytes(info.stored)} of this {formatBytes(info.size)} body.
         </p>
       )}
+      {info?.cut && !info.incomplete && info.stored >= info.size && (
+        <p className="note">The file this was imported from says only the start of this body was kept.</p>
+      )}
     </>
   );
   if (unavailable) return <p className="note">{unavailable}</p>;

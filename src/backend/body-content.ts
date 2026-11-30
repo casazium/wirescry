@@ -9,11 +9,12 @@ import type { BodyContent, BodyInfo, Header } from '../shared/api';
 export const MAX_BODY_TO_UI = 5 * 1024 * 1024;
 
 /**
- * Whether a body was cut short where it was recorded: kept only in part, or its connection closed
- * before it ended. A known value's start at the end of what's kept is hidden (F8).
+ * Whether a body was cut short where it was recorded: kept only in part, its connection closed
+ * before it ended, or an imported file says only its start was kept. A known value's start at the
+ * end of what's kept is hidden (F8).
  */
 export function cutShort(info: BodyInfo | undefined): boolean {
-  return info !== undefined && (info.incomplete === true || info.stored < info.size);
+  return info !== undefined && (info.incomplete === true || info.cut === true || info.stored < info.size);
 }
 
 /** Whether what's read of a body ends where it was cut: read only in part, or cut short. */

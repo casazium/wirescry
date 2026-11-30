@@ -18,6 +18,8 @@ describe('cutShort', () => {
     ['kept in part', { size: 10, stored: 9 }, true],
     ['kept in part and ended early', { size: 10, stored: 4, incomplete: true }, true],
     ['nothing kept of it', { size: 10, stored: 0 }, true],
+    ['said cut by an imported file', { ...whole, cut: true }, true],
+    ['said not cut', { ...whole, cut: false }, false],
   ])('%s: %s', (_name, info, cut) => {
     expect(cutShort(info)).toBe(cut);
   });

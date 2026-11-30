@@ -1536,8 +1536,24 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
         ...(item.requestTrailers ? { requestTrailers: item.requestTrailers } : {}),
         ...(item.responseTrailers ? { responseTrailers: item.responseTrailers } : {}),
         timing: item.timing,
-        ...(requestBody ? { requestBody: { size: requestBody.size, stored: requestBody.stored } } : {}),
-        ...(responseBody ? { responseBody: { size: responseBody.size, stored: responseBody.stored } } : {}),
+        ...(requestBody
+          ? {
+              requestBody: {
+                size: requestBody.size,
+                stored: requestBody.stored,
+                ...(item.requestCut ? { cut: true } : {}),
+              },
+            }
+          : {}),
+        ...(responseBody
+          ? {
+              responseBody: {
+                size: responseBody.size,
+                stored: responseBody.stored,
+                ...(item.responseCut ? { cut: true } : {}),
+              },
+            }
+          : {}),
         importedFrom,
       };
       // Oldest first, as `removed` above counts: the file's own entries are never the ones dropped.

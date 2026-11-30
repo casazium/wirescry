@@ -4,7 +4,7 @@
  * so, but only limits counted). Real traffic through the proxy, read by the window, an agent and a
  * redacted HAR. Bodies that end where they should, or whose tail starts no known value, are kept.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -261,6 +261,91 @@ describe('a body cut short by a closed connection', () => {
     // Kept, but still cut.
     expect(await agentBody(id)).toMatchObject({ text: `note ${Y.slice(0, 12)}`, cut: true });
     expect((await harText([id])).bodies[0]).toBe(`note ${Y.slice(0, 12)}`);
+  });
+
+  it('keeps a dropped body cut when its HAR is imported again, and not one with the mark taken out', async () => {
+    const id = await dropped('/dropped-again', `note ${S.slice(0, 12)}`, S);
+    const file = path.join(dir, 'dropped-again.har');
+    await backend.exportHar(file, [id], { redact: false });
+    const har = JSON.parse(await readFile(file, 'utf8')) as {
+      log: { entries: Array<Record<string, unknown>> };
+    };
+    expect(har.log.entries[0]!._wirescryCut).toEqual({ response: true });
+    // Its own file, and the same file without the mark (as from another tool).
+    const unmarked = path.join(dir, 'dropped-again-unmarked.har');
+    delete har.log.entries[0]!._wirescryCut;
+    delete har.log.entries[0]!._wirescryFailure;
+    await writeFile(unmarked, JSON.stringify(har));
+    const before = new Set(
+      exchangesIn(api.messages)
+        .filter((e) => e.imported)
+        .map((e) => e.id),
+    );
+    const importedFrom = async (f: string) => {
+      await backend.importHar(f);
+      let found: string | undefined;
+      await vi.waitFor(() => {
+        found = exchangesIn(api.messages).find((e) => e.imported && !before.has(e.id))?.id;
+        expect(found).toBeDefined();
+      });
+      before.add(found!);
+      return found!;
+    };
+    const again = await importedFrom(file);
+    expect(await windowText(again)).toBe('note [redacted]');
+    expect(await agentText(again)).toBe('note [redacted]');
+    // And exported again, redacted.
+    expect((await harText([again])).bodies[0]).toBe('note [redacted]');
+    const plain = await importedFrom(unmarked);
+    expect(await windowText(plain)).toBe(`note ${S.slice(0, 12)}`);
+  });
+
+  it('reads a request body an imported file says was cut as cut', async () => {
+    const file = path.join(dir, 'request-cut.har');
+    const har = (mark: boolean) => ({
+      log: {
+        version: '1.2',
+        entries: [
+          {
+            startedDateTime: '2026-11-28T00:00:00.000Z',
+            time: 1,
+            request: {
+              method: 'POST',
+              url: `https://example.com/sent-cut-${mark}`,
+              httpVersion: 'HTTP/1.1',
+              headers: [{ name: 'authorization', value: `Bearer ${S}` }],
+              postData: { mimeType: 'text/plain', text: `note ${S.slice(0, 12)}` },
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              headers: [],
+              content: { size: 0, mimeType: '' },
+            },
+            timings: { send: 0, wait: 0, receive: 0 },
+            ...(mark ? { _wirescryCut: { request: true } } : {}),
+          },
+        ],
+      },
+    });
+    for (const mark of [true, false]) {
+      await writeFile(file, JSON.stringify(har(mark)));
+      await backend.importHar(file);
+      let id: string | undefined;
+      await vi.waitFor(() => {
+        id = exchangesIn(api.messages).find((e) => e.imported && e.path === `/sent-cut-${mark}`)?.id;
+        expect(id).toBeDefined();
+      });
+      const body = await api.send<BodyContent>({
+        command: 'getBody',
+        exchangeId: id!,
+        side: 'request',
+        mask: true,
+      });
+      const text = body.masked && 'text' in body.masked ? body.masked.text : undefined;
+      expect(text).toBe(mark ? 'note [redacted]' : `note ${S.slice(0, 12)}`);
+    }
   });
 
   it('keeps a known value’s start at the end of a body that ended as it should', async () => {

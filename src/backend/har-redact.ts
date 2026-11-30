@@ -643,6 +643,14 @@ function redactWith(
   if (entry._error !== undefined) out._error = sweep('error', entry._error);
   if (failure) out._wirescryFailure = failure;
   if (entry._wirescryRule !== undefined) out._wirescryRule = sweep('rule', entry._wirescryRule);
+  // Which bodies end where they were cut: true or nothing, never anything else from the entry.
+  if (isObject(entry._wirescryCut)) {
+    const sides = {
+      ...(entry._wirescryCut.request === true ? { request: true } : {}),
+      ...(entry._wirescryCut.response === true ? { response: true } : {}),
+    };
+    if (Object.keys(sides).length > 0) out._wirescryCut = sides;
+  }
   // A device's label and Wirescry's own ID for it: kept, less any known value in them.
   if (isObject(entry._wirescrySource)) {
     const { kind, id, label } = entry._wirescrySource;

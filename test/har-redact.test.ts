@@ -836,3 +836,24 @@ describe('a body cut short inside a UTF-8 character (security review 2, F8)', ()
     }
   });
 });
+
+describe('which bodies were cut, in a redacted file', () => {
+  it('keeps the mark, true or nothing, and nothing else from it', () => {
+    const marked = (mark: unknown) => {
+      const meta: HarEntryMeta = {
+        cut: { request: false, response: false },
+        base64Frames: [],
+        cutFrames: [],
+      };
+      const entry = {
+        ...harEntry({ detail: detail(), requestBody: null, responseBody: null }, meta),
+        _wirescryCut: mark,
+      };
+      return (redactHarEntry(entry as Json, meta, new KnownValues()).entry as Json)._wirescryCut;
+    };
+    expect(marked({ request: true, response: true })).toEqual({ request: true, response: true });
+    expect(marked({ request: true, response: 'yes', note: PASSWORD })).toEqual({ request: true });
+    expect(marked({ request: false })).toBeUndefined();
+    expect(marked(PASSWORD)).toBeUndefined();
+  });
+});
