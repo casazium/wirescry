@@ -54,6 +54,8 @@ const maskedPage: WebSocketMessages = {
       masked: { text: 'hi [redacted]', ranges: [[3, 3 + SECRET.length]] },
     },
   ],
+  // The stream taught nothing (the window asks with learnedSince).
+  learned: { id: 'set-1', from: 0, values: [], size: 0, covered: 0 },
   dropped: 0,
   total: 1,
 };

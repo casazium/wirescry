@@ -7,7 +7,12 @@
 import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import type { SseEventsView as View, WebSocketMessages } from '../../src/shared/api';
+import type {
+  LearnedSince,
+  SseEventsView as View,
+  StreamLearned,
+  WebSocketMessages,
+} from '../../src/shared/api';
 import type { SseItem } from '../../src/shared/sse';
 import { KnownSecrets, SecretsHidden, type Masking } from '../../src/renderer/src/secrets';
 import { SseEventsView } from '../../src/renderer/src/SseEventsView';
@@ -66,15 +71,26 @@ interface Sent {
   after?: number;
   indices?: number[];
   mask?: boolean;
+  learnedSince?: LearnedSince;
 }
 
 interface Backend {
   send: Mock<(command: Sent) => Promise<unknown>>;
-  /** What the backend's mask worker knows. */
+  /** What the backend's mask worker knows from other exchanges. */
   knows: string[];
+  /** What the stream itself taught the worker, by position, in the set `id`. */
+  stream: { id: string; values: string[] };
+  /** Values listed per answer, at most (the backend's cap). */
+  listCap?: number;
+  /** Everything the worker masks with. */
+  all(): string[];
+  /** The stream's values past what a masked ask says the window has. */
+  learnedFor(c: Sent): { learned?: StreamLearned };
   /** Answers wait for `release` while set. */
   hold: boolean;
   release(): void;
+  /** Asks by index (only) wait for `release` while set. */
+  holdAsks?: boolean;
   /** Asks by index fail while set: `reject`, or each answered as not checked this time. */
   fail?: 'reject' | 'unchecked';
   /** The `indices` of each ask by index. */
@@ -87,6 +103,15 @@ function backend(): Backend {
   const waiting: Array<() => void> = [];
   const state: Backend = {
     knows: [],
+    stream: { id: 'set-1', values: [] },
+    all: () => [...state.knows, ...state.stream.values],
+    learnedFor: (c) => {
+      if (c.mask !== true || !c.learnedSince) return {};
+      const { id, values } = state.stream;
+      const from = c.learnedSince.id === id ? c.learnedSince.since : 0;
+      const listed = values.slice(from, from + (state.listCap ?? Infinity));
+      return { learned: { id, from, values: listed, size: values.length, covered: values.length } };
+    },
     hold: false,
     release: () => {
       for (const go of waiting.splice(0)) go();
@@ -129,18 +154,19 @@ function socket(messages: Socket['messages']): Socket {
       size: m.size ?? m.text.length,
     };
     if (!masked) return { ...meta, base64: b64(m.text) };
-    if (m.utf16) return { ...meta, base64: b64(mask(m.text, b.knows)), masked: { ranges: [] } };
+    if (m.utf16) return { ...meta, base64: b64(mask(m.text, b.all())), masked: { ranges: [] } };
     if (m.binary) {
-      if (b.knows.some((v) => m.text.includes(v)))
+      if (b.all().some((v) => m.text.includes(v)))
         return { ...meta, base64: '', masked: { hidden: 'Holds one.' } };
       return { ...meta, base64: b64(m.text), masked: { ranges: [], binary: true } };
     }
-    const text = mask(m.text, b.knows);
-    return { ...meta, base64: b64(text), masked: { text, ranges: rangesOf(m.text, b.knows) } };
+    const text = mask(m.text, b.all());
+    return { ...meta, base64: b64(text), masked: { text, ranges: rangesOf(m.text, b.all()) } };
   };
   b.send.mockImplementation(async (c) => {
     if (c.command !== 'getWebSocketMessages') throw new Error(`unexpected ${c.command}`);
     if (c.indices) {
+      if (b.holdAsks) await b.wait();
       if (b.fail === 'reject') {
         await answered(b, () => undefined);
         throw new Error(`failed: ${TOKEN}`);
@@ -155,6 +181,7 @@ function socket(messages: Socket['messages']): Socket {
           ),
         dropped: b.dropped,
         total: b.messages.length,
+        ...b.learnedFor(c),
       }));
     }
     return answered(b, () => ({
@@ -164,6 +191,7 @@ function socket(messages: Socket['messages']): Socket {
         .map((i) => one(i, c.mask === true)),
       dropped: b.dropped,
       total: b.messages.length,
+      ...b.learnedFor(c),
     }));
   });
   return b;
@@ -644,7 +672,7 @@ function stream(items: Stream['items']): Stream {
   const b = Object.assign(backend(), { items, serial: 1, gone: 0 }) as Stream;
   const one = (index: number, masked: boolean): SseItem => {
     const it = b.items[index - 1]!;
-    const data = masked ? mask(it.data, b.knows) : it.data;
+    const data = masked ? mask(it.data, b.all()) : it.data;
     if (it.comment) return { kind: 'comment', index, text: data };
     return {
       kind: 'event',
@@ -658,6 +686,7 @@ function stream(items: Stream['items']): Stream {
     if (c.command !== 'getSseEvents') throw new Error(`unexpected ${c.command}`);
     const base = { serial: b.serial, total: b.items.length, receiving: false };
     if (c.indices) {
+      if (b.holdAsks) await b.wait();
       if (b.fail === 'reject') {
         await answered(b, () => undefined);
         throw new Error(`failed: ${TOKEN}`);
@@ -679,6 +708,7 @@ function stream(items: Stream['items']): Stream {
               : one(i, true),
           ),
           ...(gone.length > 0 ? { gone } : {}),
+          ...b.learnedFor(c),
         };
       });
     }
@@ -688,6 +718,7 @@ function stream(items: Stream['items']): Stream {
         .map((_, i) => i + 1)
         .filter((i) => i > (c.after ?? 0))
         .map((i) => one(i, c.mask === true)),
+      ...b.learnedFor(c),
     }));
   });
   return b;
@@ -761,6 +792,9 @@ describe('event stream items masked again', () => {
     expect(b.asks()).toEqual([[1]]);
     expect(shownItems()).toEqual(['new one', 'new two']);
     expect(everything()).not.toContain(TOKEN);
+    // The stream's values start over too: the look from the start sends nothing of the old set.
+    expect(b.send.mock.calls.at(-1)![0]).toMatchObject({ after: 0, learnedSince: { since: 0 } });
+    expect(b.send.mock.calls.at(-1)![0].learnedSince).not.toHaveProperty('id');
   });
 
   it('asks by index only after a look that’s out has landed, in turn', async () => {
@@ -889,5 +923,186 @@ describe('event stream items masked again', () => {
     expect(shownItems()).toEqual(['one']);
     await later(10_000);
     expect(b.asks()).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- values the stream taught
+
+/** Every learnedSince sent, in order. */
+const sinces = (b: Backend): Array<LearnedSince | undefined> =>
+  b.send.mock.calls.map(([c]) => c.learnedSince);
+
+describe('values the stream itself taught', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('holds a message shown before a later one taught a value in it, then shows it masked', async () => {
+    const b = socket([{ text: `hello ${TOKEN}` }, { text: 'plain' }]);
+    const m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    expect(previews()).toEqual([`hello ${TOKEN}`, 'plain']);
+    // A later message teaches the token: the window knows nothing of it itself.
+    b.holdAsks = true;
+    b.messages.push({ text: JSON.stringify({ token: TOKEN }) });
+    b.stream.values.push(TOKEN);
+    view.rerender(wsView(b, true, m));
+    await settle();
+    expect(previews()).toEqual(['Hiding secrets…', 'plain', '{"token":"[redacted]"}']);
+    expect(everything()).not.toContain(TOKEN);
+    expect(b.asks()).toEqual([[0]]);
+    b.holdAsks = false;
+    b.release();
+    await settle();
+    expect(previews()).toEqual(['hello [redacted]', 'plain', '{"token":"[redacted]"}']);
+    expect(everything()).not.toContain(TOKEN);
+    expect(b.asks()).toEqual([[0]]);
+    expect(sinces(b)).toEqual([{ since: 0 }, { id: 'set-1', since: 0 }, { id: 'set-1', since: 1 }]);
+  });
+
+  it('asks for nothing when a later page teaches a value no message shows', async () => {
+    const b = socket([{ text: 'hello' }, { text: 'plain' }]);
+    const m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    b.messages.push({ text: JSON.stringify({ token: TOKEN }) });
+    b.stream.values.push(TOKEN);
+    view.rerender(wsView(b, true, m));
+    await settle();
+    await later(10_000);
+    expect(b.asks()).toEqual([]);
+    expect(previews()).toEqual(['hello', 'plain', '{"token":"[redacted]"}']);
+  });
+
+  it('sends nothing of the stream’s values with Hide Secrets off', async () => {
+    const b = socket([{ text: `hello ${TOKEN}` }]);
+    render(wsView(b, false, start()));
+    await settle();
+    expect(b.send.mock.calls.length).toBeGreaterThan(0);
+    for (const [c] of b.send.mock.calls) {
+      expect(c).not.toHaveProperty('learnedSince');
+      expect(c).not.toHaveProperty('mask');
+    }
+  });
+
+  it('holds and masks a message again when the stream’s set is made again with a value it lacked', async () => {
+    const b = socket([{ text: `hello ${TOKEN}` }, { text: 'plain' }]);
+    const m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    // The backend lost the stream and taught it again, now with the token at the start.
+    b.stream = { id: 'set-2', values: [TOKEN] };
+    b.messages.push({ text: 'more' });
+    view.rerender(wsView(b, true, m));
+    await settle();
+    expect(previews()).toEqual(['hello [redacted]', 'plain', 'more']);
+    expect(b.asks()).toEqual([[0]]);
+    expect(sinces(b).at(-1)).toEqual({ id: 'set-2', since: 1 });
+  });
+
+  it('holds what a list cut short can’t check, shows it once asked for again, then stops asking', async () => {
+    const b = socket([{ text: `hello ${TOKEN}` }, { text: `hi ${OTHER}` }, { text: 'plain' }]);
+    const m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    b.listCap = 1;
+    b.messages.push({ text: JSON.stringify({ a: OTHER, token: TOKEN }) });
+    b.stream.values.push('Qw8Zx1Yb6nRt5Lp3', OTHER, TOKEN);
+    view.rerender(wsView(b, true, m));
+    await settle();
+    await later(30_000);
+    expect(previews()).toEqual([
+      'hello [redacted]',
+      'hi [redacted]',
+      'plain',
+      expect.stringContaining('[redacted]'),
+    ]);
+    expect(everything()).not.toContain(TOKEN);
+    expect(everything()).not.toContain(OTHER);
+    // Each held one asked for once: its answer was masked with all three, so it's shown, and the
+    // window needn't catch up further until a later page or ask brings more.
+    expect(b.asks()).toEqual([[0, 1, 2]]);
+    await later(60_000);
+    expect(b.asks()).toEqual([[0, 1, 2]]);
+    expect(sinces(b).at(-1)).toEqual({ id: 'set-1', since: 1 });
+  });
+
+  it('takes the set an ask again was answered with: taught again meanwhile, its message is shown', async () => {
+    const b = socket([{ text: `hello ${TOKEN}` }, { text: 'plain' }]);
+    let m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    // The window learns the token; meanwhile the backend lost the stream and made its set again.
+    b.knows = [TOKEN];
+    b.stream = { id: 'set-2', values: [] };
+    m = grow(m, [TOKEN]);
+    view.rerender(wsView(b, true, m));
+    await settle();
+    await later(30_000);
+    expect(previews()).toEqual(['hello [redacted]', 'plain']);
+    expect(b.asks()).toEqual([[0]]);
+  });
+
+  it('takes the set an item’s ask again was answered with, too', async () => {
+    const b = stream([{ data: `hello ${TOKEN}` }, { data: 'plain' }]);
+    let m = start();
+    const view = render(sseView(b, m));
+    await settle();
+    b.knows = [TOKEN];
+    b.stream = { id: 'set-2', values: [] };
+    m = grow(m, [TOKEN]);
+    view.rerender(sseView(b, m));
+    await settle();
+    await later(30_000);
+    expect(shownItems()).toEqual(['hello [redacted]', 'plain']);
+    expect(b.asks()).toEqual([[1]]);
+  });
+
+  it('holds an item shown before a later one taught a value in it, then shows it masked', async () => {
+    const b = stream([{ data: `hello ${TOKEN}` }, { data: 'plain' }]);
+    const m = start();
+    const view = render(sseView(b, m));
+    await settle();
+    expect(shownItems()).toEqual([`hello ${TOKEN}`, 'plain']);
+    b.holdAsks = true;
+    b.items.push({ data: JSON.stringify({ token: TOKEN }) });
+    b.stream.values.push(TOKEN);
+    view.rerender(sseView(b, m));
+    await settle();
+    expect(shownItems()).toEqual(['Hiding secrets…', 'plain', '{"token":"[redacted]"}']);
+    expect(everything()).not.toContain(TOKEN);
+    b.holdAsks = false;
+    b.release();
+    await settle();
+    expect(shownItems()).toEqual(['hello [redacted]', 'plain', '{"token":"[redacted]"}']);
+    expect(b.asks()).toEqual([[1]]);
+    expect(sinces(b).at(-1)).toEqual({ id: 'set-1', since: 1 });
+  });
+
+  it('starts the stream’s values over with another body', async () => {
+    const b = stream([{ data: 'one' }]);
+    const m = start();
+    const view = render(sseView(b, m));
+    await settle();
+    b.items.push({ data: JSON.stringify({ token: TOKEN }) });
+    b.stream.values.push(TOKEN);
+    view.rerender(sseView(b, m));
+    await settle();
+    expect(sinces(b).at(-1)).toEqual({ id: 'set-1', since: 0 });
+    const before = b.send.mock.calls.length;
+    // Replaced: another body, another set.
+    b.serial = 2;
+    b.stream = { id: 'set-7', values: [] };
+    b.items = [{ data: 'new one' }, { data: 'new two' }, { data: `new ${TOKEN}` }];
+    view.rerender(sseView(b, m));
+    await settle();
+    const after = sinces(b).slice(before);
+    // The look that found the new body, then the look over from the start, sending nothing of the old.
+    expect(after).toEqual([{ id: 'set-1', since: 1 }, { since: 0 }]);
+    expect(shownItems()).toEqual(['new one', 'new two', `new ${TOKEN}`]);
   });
 });

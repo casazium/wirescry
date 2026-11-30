@@ -13,7 +13,9 @@ import {
   valueLeft,
   valueRuns,
   type EntryText,
+  type StreamCovered,
 } from '../src/renderer/src/stream-remask';
+import type { StreamLearned } from '../src/shared/api';
 import { KnownValues } from '../src/shared/redact-body';
 
 // Fake tokens, made at run time so the file holds nothing a secret scanner flags.
@@ -31,11 +33,19 @@ const grow = (m: Masking, values: string[]): Masking => {
   return { ...m, version: m.version + 1 };
 };
 const text = (t: string, cut = false): EntryText => ({ kind: 'text', text: t, cut });
+/** The stream set every entry here was masked with: one that taught nothing. */
+const S: StreamCovered = { id: 's', covered: 0 };
+/** A view's StreamRemask, its stream's set known (learn). */
+const remaskOf = (m: Masking, now?: () => number): StreamRemask => {
+  const r = new StreamRemask(m, now);
+  r.learn({ id: 's', from: 0, values: [], size: 0, covered: 0 });
+  return r;
+};
 /** Whether a value, learned after an entry was masked, holds it back. */
 const holds = (entry: EntryText, value: string): boolean => {
   const m = masking();
-  const r = new StreamRemask(m);
-  r.put(0, entry, askedNow(m));
+  const r = remaskOf(m);
+  r.put(0, entry, askedNow(m), S);
   r.advance(grow(m, [value]));
   return r.heldAs(0) === 'checking';
 };
@@ -119,11 +129,11 @@ describe('valueLeft', () => {
 describe('StreamRemask', () => {
   it('holds only the entries a new value shows in, and keeps them held until asked for again', () => {
     let m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const asked = askedNow(m);
-    r.put(1, text(`a ${TOKEN}`), asked);
-    r.put(2, text('plain'), asked);
-    r.put(3, { kind: 'none' }, asked);
+    r.put(1, text(`a ${TOKEN}`), asked, S);
+    r.put(2, text('plain'), asked, S);
+    r.put(3, { kind: 'none' }, asked, S);
     m = grow(m, [TOKEN]);
     expect(r.advance(m)).toBe(true);
     expect([1, 2, 3].map((i) => r.heldAs(i))).toEqual(['checking', undefined, undefined]);
@@ -132,16 +142,16 @@ describe('StreamRemask', () => {
     expect(r.advance(grow(m, [OTHER]))).toBe(false);
     expect(r.heldAs(1)).toBe('checking');
     // Its answer, masked with the token, lands: shown again.
-    r.put(1, text('a [redacted]'), askedNow(m), true);
+    r.put(1, text('a [redacted]'), askedNow(m), S, true);
     expect(r.heldAs(1)).toBeUndefined();
     expect(r.due(500)).toEqual([]);
   });
 
   it('looks each value up once: an entry held is not looked up again, nor one already checked', () => {
     let m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const asked = askedNow(m);
-    r.put(1, text(`a ${TOKEN}`), asked);
+    r.put(1, text(`a ${TOKEN}`), asked, S);
     m = grow(m, [TOKEN]);
     r.advance(m);
     // The same values again: nothing to do.
@@ -151,36 +161,36 @@ describe('StreamRemask', () => {
 
   it('looks an entry masked before the mark up for the values between, once it lands', () => {
     let m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const before = askedNow(m);
     m = grow(m, [TOKEN]);
     r.advance(m);
     // Asked for before the token was known, landing after: held.
-    r.put(5, text(`late ${TOKEN}`), before);
-    r.put(6, text('late plain'), before);
+    r.put(5, text(`late ${TOKEN}`), before, S);
+    r.put(6, text('late plain'), before, S);
     expect(r.heldAs(5)).toBe('checking');
     expect(r.heldAs(6)).toBeUndefined();
     // Asked for after: not looked up for it.
-    r.put(7, text(`odd ${TOKEN}`), askedNow(m));
+    r.put(7, text(`odd ${TOKEN}`), askedNow(m), S);
     expect(r.heldAs(7)).toBeUndefined();
   });
 
   it('looks an entry landing behind more than a page of new values up for all of them', () => {
     let m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const before = askedNow(m);
     // Over 1 MB of new values: listed a page at a time.
     const many = Array.from({ length: 3_000 }, (_, i) => `v${i}${'Qw8Zx1Yb6nRt'.repeat(30)}`);
     m = grow(m, many);
     r.advance(m);
-    r.put(1, text('plain'), before);
-    r.put(2, text(`has the last ${many.at(-1)}`), before);
+    r.put(1, text('plain'), before, S);
+    r.put(2, text(`has the last ${many.at(-1)}`), before, S);
     expect([r.heldAs(1), r.heldAs(2)]).toEqual([undefined, 'checking']);
   });
 
   it('doesn’t look a held entry up again for later values', () => {
     let m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     let reads = 0;
     const counted: EntryText = {
       kind: 'text',
@@ -190,7 +200,7 @@ describe('StreamRemask', () => {
         return `a ${TOKEN}`;
       },
     };
-    r.put(1, counted, askedNow(m));
+    r.put(1, counted, askedNow(m), S);
     m = grow(m, [TOKEN]);
     r.advance(m);
     expect(r.heldAs(1)).toBe('checking');
@@ -202,22 +212,22 @@ describe('StreamRemask', () => {
 
   it('holds an entry masked with another set, and holds everything when it can’t list what’s new', () => {
     const m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const other = masking([TOKEN]);
-    r.put(1, text('plain'), askedNow(other));
+    r.put(1, text('plain'), askedNow(other), S);
     expect(r.heldAs(1)).toBe('checking');
-    r.put(2, { kind: 'none' }, askedNow(other));
+    r.put(2, { kind: 'none' }, askedNow(other), S);
     expect(r.heldAs(2)).toBeUndefined();
   });
 
   it('on a new set, looks up only what the old one lacked or hadn’t looked up', () => {
     let m = masking([TOKEN]);
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const asked = askedNow(m);
-    r.put(1, text(`has the old ${TOKEN}`), asked);
-    r.put(2, text(`has the new ${OTHER}`), asked);
-    r.put(3, text(`has the unchecked ${THIRD}`), asked);
-    r.put(4, text('plain'), asked);
+    r.put(1, text(`has the old ${TOKEN}`), asked, S);
+    r.put(2, text(`has the new ${OTHER}`), asked, S);
+    r.put(3, text(`has the unchecked ${THIRD}`), asked, S);
+    r.put(4, text('plain'), asked, S);
     // The old set learns THIRD, not yet looked up; then a rebuild brings a new set with the token and OTHER.
     m.known.add(THIRD);
     m = { known: masking([TOKEN, OTHER]).known, version: 9, covered: true, full: false };
@@ -227,9 +237,9 @@ describe('StreamRemask', () => {
 
   it('looks every entry up for more than a page of new values, and a rebuilt set over a page', () => {
     let m = masking();
-    const r = new StreamRemask(m);
-    r.put(1, text('plain'), askedNow(m));
-    r.put(2, text(`x ${TOKEN}`), askedNow(m));
+    const r = remaskOf(m);
+    r.put(1, text('plain'), askedNow(m), S);
+    r.put(2, text(`x ${TOKEN}`), askedNow(m), S);
     const many = Array.from({ length: 3_000 }, (_, i) => `v${i}${'Qw8Zx1Yb6nRt'.repeat(30)}`);
     m = grow(m, many);
     r.advance(m);
@@ -244,11 +254,11 @@ describe('StreamRemask', () => {
     let m = masking();
     // Each look at the clock moves it 3 ms, as each lookup takes time.
     let clock = 0;
-    const r = new StreamRemask(m, () => (clock += 3));
+    const r = remaskOf(m, () => (clock += 3));
     const asked = askedNow(m);
     // Enough text that one value's lookups are over the budget.
     const big = 'w'.repeat(Math.ceil(LOOKUP_BUDGET / 40));
-    for (let i = 0; i < 50; i++) r.put(i, text(i === 7 ? `${big} ${TOKEN}` : big), asked);
+    for (let i = 0; i < 50; i++) r.put(i, text(i === 7 ? `${big} ${TOKEN}` : big), asked, S);
     m = grow(m, [TOKEN]);
     expect(r.advance(m)).toBe(true);
     expect(r.working).toBe(true);
@@ -269,9 +279,9 @@ describe('StreamRemask', () => {
 
   it('asks for at most `max` held entries, lowest first, and forgets dropped ones', () => {
     let m = masking();
-    const r = new StreamRemask(m);
+    const r = remaskOf(m);
     const asked = askedNow(m);
-    for (const i of [9, 3, 5, 1]) r.put(i, text(`x ${TOKEN}`), asked);
+    for (const i of [9, 3, 5, 1]) r.put(i, text(`x ${TOKEN}`), asked, S);
     m = grow(m, [TOKEN]);
     r.advance(m);
     expect(r.due(2)).toEqual([1, 3]);
@@ -284,23 +294,23 @@ describe('StreamRemask', () => {
 
   it('shows an entry as not checked after MAX_TRIES failed asks in a row, and an answer clears it', () => {
     let m = masking();
-    const r = new StreamRemask(m);
-    r.put(1, text(`a ${TOKEN}`), askedNow(m));
-    r.put(2, text(`b ${TOKEN}`), askedNow(m));
+    const r = remaskOf(m);
+    r.put(1, text(`a ${TOKEN}`), askedNow(m), S);
+    r.put(2, text(`b ${TOKEN}`), askedNow(m), S);
     m = grow(m, [TOKEN]);
     r.advance(m);
     for (let i = 1; i < MAX_TRIES; i++) r.failed([1, 2]);
     expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', 'checking']);
     // Entry 2 is answered: its count starts again.
-    r.put(2, text('b [redacted]'), askedNow(m), true);
+    r.put(2, text('b [redacted]'), askedNow(m), S, true);
     r.failed([1, 2]);
     expect([r.heldAs(1), r.heldAs(2)]).toEqual(['unchecked', undefined]);
     expect(r.due(500)).toEqual([]);
     // A later answer shows it again.
-    r.put(1, text('a [redacted]'), askedNow(m), true);
+    r.put(1, text('a [redacted]'), askedNow(m), S, true);
     expect(r.heldAs(1)).toBeUndefined();
     // Entry 2, held again by a later value, counts its failures from none.
-    r.put(2, text(`b ${OTHER}`), askedNow(m), true);
+    r.put(2, text(`b ${OTHER}`), askedNow(m), S, true);
     m = grow(m, [OTHER]);
     r.advance(m);
     r.failed([2]);
@@ -309,8 +319,8 @@ describe('StreamRemask', () => {
 
   it('keeps an entry whose answer hid less as left, not asked for again', () => {
     let m = masking();
-    const r = new StreamRemask(m);
-    r.put(1, text(`a ${TOKEN}`), askedNow(m));
+    const r = remaskOf(m);
+    r.put(1, text(`a ${TOKEN}`), askedNow(m), S);
     m = grow(m, [TOKEN]);
     r.advance(m);
     r.keepLeft(1);
@@ -320,18 +330,275 @@ describe('StreamRemask', () => {
 
   it('marks an entry asked for again that still holds a known value, until an answer without it', () => {
     let m = masking();
-    const r = new StreamRemask(m);
-    r.put(1, text(`a ${TOKEN}`), askedNow(m));
+    const r = remaskOf(m);
+    r.put(1, text(`a ${TOKEN}`), askedNow(m), S);
     m = grow(m, [TOKEN]);
     r.advance(m);
     // The backend didn't know it: the answer still has it.
-    r.put(1, text(`a ${TOKEN}`), askedNow(m), true);
+    r.put(1, text(`a ${TOKEN}`), askedNow(m), S, true);
     expect(r.heldAs(1)).toBe('left');
     expect(r.due(500)).toEqual([]);
-    r.put(1, text('a [redacted]'), askedNow(m), true);
+    r.put(1, text('a [redacted]'), askedNow(m), S, true);
     expect(r.heldAs(1)).toBeUndefined();
     // Not checked for one that wasn't asked for again.
-    r.put(2, text(`b ${TOKEN}`), askedNow(m));
+    r.put(2, text(`b ${TOKEN}`), askedNow(m), S);
     expect(r.heldAs(2)).toBeUndefined();
+  });
+});
+
+describe('values the stream itself taught', () => {
+  /** An answer's list of the stream's values. */
+  const L = (id: string, from: number, values: string[], size = from + values.length): StreamLearned => ({
+    id,
+    from,
+    values,
+    size,
+    covered: size,
+  });
+  const at = (id: string, covered: number): StreamCovered => ({ id, covered });
+  /** A view on set `id`, which has taught `values`. */
+  const viewOn = (id: string, values: string[] = []) => {
+    const m = masking();
+    const r = new StreamRemask(m);
+    r.learn(L(id, 0, values));
+    return { m, r, asked: askedNow(m) };
+  };
+
+  it('holds only an entry shown before a later page taught a value in it, not the page’s own', () => {
+    const { r, asked } = viewOn('A');
+    r.put(1, text(`hello ${TOKEN}`), asked, at('A', 0));
+    r.put(2, text('plain'), asked, at('A', 0));
+    r.put(3, { kind: 'none' }, asked, at('A', 0));
+    expect(r.learn(L('A', 0, [TOKEN]))).toBe(true);
+    r.put(4, text('{"token":"[redacted]"}'), asked, at('A', 1));
+    expect([1, 2, 3, 4].map((i) => r.heldAs(i))).toEqual(['checking', undefined, undefined, undefined]);
+    expect(r.due(10)).toEqual([1]);
+    expect(r.learnAsk()).toEqual({ id: 'A', since: 1 });
+    // Asked for again: masked with it, shown.
+    r.put(1, text('hello [redacted]'), asked, at('A', 1), true);
+    expect(r.heldAs(1)).toBeUndefined();
+  });
+
+  it('holds nothing for a value in no entry, and never looks a value up twice', () => {
+    const { r, asked } = viewOn('A');
+    let reads = 0;
+    const counted: EntryText = {
+      kind: 'text',
+      cut: false,
+      get text() {
+        reads++;
+        return 'plain words';
+      },
+    };
+    r.put(1, counted, asked, at('A', 0));
+    r.learn(L('A', 0, [TOKEN]));
+    expect(r.heldAs(1)).toBeUndefined();
+    expect(r.due(10)).toEqual([]);
+    const after = reads;
+    // The same list again (another answer sent from the same place): nothing new to look up.
+    expect(r.learn(L('A', 0, [TOKEN]))).toBe(false);
+    expect(reads).toBe(after);
+    expect(r.learnAsk()).toEqual({ id: 'A', since: 1 });
+    r.learn(L('A', 1, [OTHER]));
+    expect(reads).toBeGreaterThan(after);
+    const twice = reads;
+    r.learn(L('A', 1, [OTHER]));
+    expect(reads).toBe(twice);
+  });
+
+  it('places values by where they start: a gap or an overlap adds only what’s new', () => {
+    const { r } = viewOn('A', [TOKEN]);
+    expect(r.learn(L('A', 3, [THIRD]))).toBe(false);
+    expect(r.learnAsk()).toEqual({ id: 'A', since: 1 });
+    r.learn(L('A', 0, [TOKEN, OTHER]));
+    expect(r.learnAsk()).toEqual({ id: 'A', since: 2 });
+  });
+
+  it('looks an entry up for a value the new set learns later, whatever the old set’s size (B1)', () => {
+    const { r, asked } = viewOn('A', ['Aa1Bb2Cc3Dd4', 'Ee5Ff6Gg7Hh8', 'Ii9Jj0Kk1Ll2']);
+    r.put(1, text(`hello ${TOKEN}`), asked, at('A', 3));
+    r.put(2, text('plain'), asked, at('A', 3));
+    // Taught again with less: a smaller set, under a new id.
+    r.learn(L('B', 0, ['Mm3Nn4Oo5Pp6', 'Qq7Rr8Ss9Tt0']));
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual([undefined, undefined]);
+    // Its position 2: below the old set's size.
+    r.learn(L('B', 2, [TOKEN]));
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', undefined]);
+  });
+
+  it('holds every earlier entry when a new set’s list is cut, and they come back shown once caught up', () => {
+    const { r, asked } = viewOn('A', [OTHER]);
+    r.put(1, text('plain'), asked, at('A', 1));
+    r.put(2, text('words'), asked, at('A', 1));
+    r.learn(L('B', 0, [OTHER], 3));
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', 'checking']);
+    expect(r.learnAsk()).toEqual({ id: 'B', since: 1 });
+    // The ask again catches up, and its answers were masked with all of them.
+    r.learn(L('B', 1, [TOKEN, THIRD]));
+    r.put(1, text('plain'), asked, at('B', 3), true);
+    r.put(2, text('words'), asked, at('B', 3), true);
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual([undefined, undefined]);
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('holds an entry that arrives behind, and shows it once the window has every value', () => {
+    const { r, asked } = viewOn('A');
+    r.learn(L('A', 0, [OTHER], 2));
+    r.put(1, text('plain'), asked, at('A', 1));
+    expect(r.heldAs(1)).toBe('checking');
+    r.learn(L('A', 1, [TOKEN]));
+    r.put(1, text('plain'), asked, at('A', 2), true);
+    expect(r.heldAs(1)).toBeUndefined();
+  });
+
+  it('looks up values a new set has that the one being left lacked, not those seen before (B2)', () => {
+    const { r, asked } = viewOn('A', [TOKEN]);
+    r.put(1, text('plain'), asked, at('A', 1));
+    // Lost, taught again without the token.
+    r.learn(L('B', 0, []));
+    r.put(2, text(`hello ${TOKEN}`), asked, at('B', 0));
+    // Seen before but not in this set: it can't be hidden by asking again, so noted as left.
+    expect(r.heldAs(2)).toBe('left');
+    // Lost again, taught everything kept: the token is back. Looked up, though seen before.
+    r.learn(L('C', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('checking');
+    expect(r.heldAs(1)).toBeUndefined();
+  });
+
+  it('is sound when an answer from a set already left arrives late, from the start', () => {
+    const { r, asked } = viewOn('B', [TOKEN]);
+    r.put(1, text('plain'), asked, at('B', 1));
+    r.learn(L('A', 0, []));
+    r.put(2, text(`hi ${TOKEN}`), asked, at('A', 0));
+    expect(r.heldAs(2)).toBe('left');
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('checking');
+    expect(r.heldAs(1)).toBeUndefined();
+  });
+
+  it('ignores a set it left that answers from partway, holding its entries', () => {
+    const { r, asked } = viewOn('A', [TOKEN]);
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.learn(L('A', 1, [OTHER]))).toBe(false);
+    expect(r.learnAsk()).toEqual({ id: 'B', since: 1 });
+    r.put(1, text('plain'), asked, at('A', 2));
+    expect(r.heldAs(1)).toBe('checking');
+  });
+
+  it('looks up an entry masked before part of its answer’s list was learned', () => {
+    const { r, asked } = viewOn('A', [OTHER, TOKEN]);
+    r.put(1, text(`hi ${TOKEN}`), asked, at('A', 1));
+    r.put(2, text('plain'), asked, at('A', 1));
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', undefined]);
+  });
+
+  it('looks the stream’s values up whatever the window’s check decides, and in an entry waiting its turn (S3)', () => {
+    let m = masking();
+    const r = new StreamRemask(m);
+    r.learn(L('A', 0, []));
+    const asked = askedNow(m);
+    const big = 'w'.repeat(Math.ceil(LOOKUP_BUDGET / 40));
+    // Enough entries that the window's one value is over the budget.
+    const texts = (i: number): string => (i === 1 ? `${big} ${OTHER}` : i === 3 ? `${big} ${TOKEN}` : big);
+    for (let i = 1; i <= 50; i++) r.put(i, text(texts(i)), asked, at('A', 0));
+    // The window learns a value: too many lookups, so all wait their turn.
+    m = grow(m, [TOKEN]);
+    r.advance(m);
+    expect(r.working).toBe(true);
+    // Meanwhile the stream teaches another: added to what each waits for, not in place of it.
+    r.learn(L('A', 0, [OTHER]));
+    while (r.working) r.work();
+    expect([r.heldAs(1), r.heldAs(2), r.heldAs(3)]).toEqual(['checking', undefined, 'checking']);
+  });
+
+  it('looks the stream’s values up in slices when there are too many lookups at once', () => {
+    const { r, asked } = viewOn('A');
+    const big = 'w'.repeat(Math.ceil(LOOKUP_BUDGET / 40));
+    for (let i = 1; i <= 50; i++) r.put(i, text(i === 4 ? `${big} ${TOKEN}` : big), asked, at('A', 0));
+    r.learn(L('A', 0, [TOKEN]));
+    expect(r.working).toBe(true);
+    expect(r.heldAs(2)).toBe('checking');
+    while (r.working) r.work();
+    expect([r.heldAs(2), r.heldAs(4)]).toEqual([undefined, 'checking']);
+  });
+
+  it('looks an entry up for both the stream’s values and the window’s when each is too many at once', () => {
+    let m = masking();
+    const r = new StreamRemask(m);
+    r.learn(L('A', 0, [OTHER]));
+    const before = askedNow(m);
+    m = grow(m, [TOKEN]);
+    r.advance(m);
+    // One entry with more text than the budget, masked before either value.
+    const big = 'w'.repeat(LOOKUP_BUDGET + 10);
+    r.put(1, text(`${big} ${OTHER}`), before, at('A', 0));
+    expect(r.working).toBe(true);
+    while (r.working) r.work();
+    expect(r.heldAs(1)).toBe('checking');
+  });
+
+  it('holds an entry from an answer without word of its set, then after a few gives up as not checked (S4)', () => {
+    const { r, asked } = viewOn('A');
+    for (let i = 1; i < MAX_TRIES; i++) {
+      r.put(1, text('plain'), asked, undefined, true);
+      expect(r.heldAs(1)).toBe('checking');
+    }
+    r.put(1, text('plain'), asked, undefined, true);
+    expect(r.heldAs(1)).toBe('unchecked');
+    expect(r.due(10)).toEqual([]);
+    // A hidden entry needs no word.
+    r.put(2, { kind: 'none' }, asked, undefined);
+    expect(r.heldAs(2)).toBeUndefined();
+  });
+
+  it('holds every entry with text when it doesn’t know the set yet, and starts over on clear', () => {
+    const m = masking();
+    const r = new StreamRemask(m);
+    expect(r.learnAsk()).toEqual({ since: 0 });
+    r.put(1, text('plain'), askedNow(m), at('A', 0));
+    expect(r.heldAs(1)).toBe('checking');
+    r.learn(L('A', 0, [TOKEN]));
+    expect(r.learnAsk()).toEqual({ id: 'A', since: 1 });
+    r.clear();
+    expect(r.learnAsk()).toEqual({ since: 0 });
+    // Seen values go with it: no longer a reason to note an entry as left.
+    r.learn(L('B', 0, []));
+    r.put(2, text(`hi ${TOKEN}`), askedNow(m), at('B', 0));
+    expect(r.heldAs(2)).toBeUndefined();
+  });
+
+  it('doesn’t ask again for an entry kept as left across a new set until the set has news', () => {
+    const { r, asked } = viewOn('A', [TOKEN]);
+    r.put(5, text(`has ${TOKEN}`), asked, at('A', 0));
+    expect(r.heldAs(5)).toBe('checking');
+    // Lost and made again while it was asked for; the answer hid less.
+    r.learn(L('B', 0, []));
+    r.keepLeft(5);
+    for (let i = 0; i < 5; i++) r.learn(L('B', 0, []));
+    expect(r.due(10)).toEqual([]);
+    expect(r.heldAs(5)).toBe('left');
+    // The set has the value again: asked for once more.
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.due(10)).toEqual([5]);
+  });
+
+  it('doesn’t ask again for an entry given up as not checked until the set has news', () => {
+    const { r, asked } = viewOn('A');
+    for (let i = 0; i < MAX_TRIES; i++) r.put(1, text('plain'), asked, undefined, true);
+    expect(r.heldAs(1)).toBe('unchecked');
+    for (let i = 0; i < 5; i++) r.learn(L('A', 0, []));
+    expect(r.due(10)).toEqual([]);
+    r.learn(L('A', 0, [TOKEN]));
+    expect(r.due(10)).toEqual([1]);
+  });
+
+  it('notes an entry with a seen value the set lacks as left, however long or joined (S1)', () => {
+    const { r, asked } = viewOn('A', [TOKEN]);
+    r.learn(L('B', 0, []));
+    const long = 'x'.repeat(200 * 1024);
+    r.put(1, text(`${long} ${TOKEN}`), asked, at('B', 0), true);
+    r.put(2, text(`[redacted]${TOKEN}`), asked, at('B', 0), true);
+    r.put(3, text('plain'), asked, at('B', 0), true);
+    expect([r.heldAs(1), r.heldAs(2), r.heldAs(3)]).toEqual(['left', 'left', undefined]);
   });
 });

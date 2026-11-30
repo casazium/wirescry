@@ -26,7 +26,7 @@ import type {
   SseEventsView,
   WebSocketMessages,
 } from '../shared/api';
-import { MAX_INDICES } from '../shared/api';
+import { MAX_INDICES, type LearnedSince } from '../shared/api';
 import { startApiServer, type CommandContext } from './api';
 import {
   harEntry,
@@ -83,10 +83,37 @@ function checkIndices(command: { indices?: unknown; after?: unknown; mask?: unkn
   return indices as number[];
 }
 
-/** Earlier messages or events taught again, at most, when the mask worker lost a stream's. */
-const MAX_REPLAYED = 2_000;
-/** Messages taught to the worker per job when a stream is taught again from the start. */
+/** Messages or events taught to the worker per job when a stream is taught again from the start. */
 const TAUGHT_PER_JOB = 500;
+
+/**
+ * A window's `learnedSince`: with `mask`, a plain object with `since` a whole number, 0 or more, and
+ * `id`, if any, a string of 1 to 100 characters. Undefined if not given.
+ */
+function checkLearnedSince(command: { learnedSince?: unknown; mask?: unknown }): LearnedSince | undefined {
+  const given = command.learnedSince;
+  if (given === undefined) return undefined;
+  if (command.mask !== true) throw new Error('learnedSince is only for masked entries');
+  if (given === null || typeof given !== 'object' || Array.isArray(given)) {
+    throw new Error('learnedSince must be an object');
+  }
+  const { id, since } = given as { id?: unknown; since?: unknown };
+  if (typeof since !== 'number' || !Number.isSafeInteger(since) || since < 0) {
+    throw new Error('learnedSince.since must be a whole number, 0 or more');
+  }
+  if (id === undefined) return { since };
+  if (typeof id !== 'string' || id.length === 0 || id.length > 100) {
+    throw new Error('learnedSince.id must be a string of 1 to 100 characters');
+  }
+  return { id, since };
+}
+
+/**
+ * Whose job a stream page is: an agent's (MCP), or the window's, which alone may ask for the
+ * stream's values (`learnedSince`).
+ */
+type StreamAsker = { agent: true } | { agent: false; learnedSince?: LearnedSince };
+const AGENT: StreamAsker = { agent: true };
 import { redactBody } from '../shared/redact-body';
 import { HybridBodyStore } from './body-store';
 import { detectBrowsers, launchChromium } from './browsers';
@@ -1021,10 +1048,10 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     exchange: ExchangeDetail,
     messages: WebSocketMessages['messages'],
     fromStart: boolean,
-    agent: boolean,
+    asker: StreamAsker,
   ): Promise<MessagesAnswer> => {
     const id = exchange.summary.id;
-    const prefix = agent ? AGENT_GROUP : '';
+    const prefix = asker.agent ? AGENT_GROUP : '';
     return masker.maskMessages(`${prefix}${id}`, {
       own: maskPart(exchange),
       stream: { key: `${prefix}ws:${id}`, fresh: fromStart },
@@ -1032,6 +1059,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
         const bytes = Buffer.from(m.base64, 'base64');
         return { bytes, binary: m.isBinary, cut: bytes.length < m.size };
       }),
+      ...(!asker.agent && asker.learnedSince ? { learnedSince: asker.learnedSince } : {}),
     });
   };
 
@@ -1041,44 +1069,74 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     view: SseEventsView,
     items: SseItem[],
     fromStart: boolean,
-    agent: boolean,
+    asker: StreamAsker,
   ): Promise<EventsAnswer> => {
     const id = exchange.summary.id;
-    const prefix = agent ? AGENT_GROUP : '';
+    const prefix = asker.agent ? AGENT_GROUP : '';
     return masker.maskEvents(`${prefix}${id}`, {
       own: maskPart(exchange),
       stream: { key: `${prefix}sse:${id}:${view.serial}`, fresh: fromStart },
       items,
+      ...(!asker.agent && asker.learnedSince ? { learnedSince: asker.learnedSince } : {}),
     });
   };
 
   /**
-   * A page of WebSocket messages as the window shows them while Hide Secrets is on. Fails closed.
-   * If the worker lost what the stream's earlier pages taught (it restarted), they're taught again.
+   * Every message kept, taught to the worker from the oldest, a page at a time, for the window: a
+   * value any of them taught must be hidden in the ones shown. Whether all were (not if a job failed
+   * or the worker lost the stream partway, as when it restarts).
+   */
+  const teachAllMessages = async (exchange: ExchangeDetail): Promise<boolean> => {
+    const id = exchange.summary.id;
+    for (let after = -1, fresh = true; ; fresh = false) {
+      const kept = websockets.get(id, after, TAUGHT_PER_JOB).messages;
+      if (kept.length === 0) return true;
+      const taught = await messagesJob(exchange, kept, fresh, { agent: false });
+      if ('failed' in taught || (!fresh && taught.lost)) return false;
+      after = kept.at(-1)!.index;
+    }
+  };
+
+  /**
+   * Every item kept of this body, read through to the end (eventsByIndex has usually just done so),
+   * taught to the worker from the oldest, as teachAllMessages. False if the body was replaced.
+   */
+  const teachAllEvents = async (exchange: ExchangeDetail, view: SseEventsView): Promise<boolean> => {
+    const id = exchange.summary.id;
+    let kept = await sse.read(id, 0);
+    while (kept?.more && kept.serial === view.serial) kept = await sse.read(id, 0);
+    if (!kept || kept.serial !== view.serial) return false;
+    for (let at = 0; at < kept.items.length; at += TAUGHT_PER_JOB) {
+      const items = kept.items.slice(at, at + TAUGHT_PER_JOB);
+      const taught = await eventsJob(exchange, view, items, at === 0, { agent: false });
+      if ('failed' in taught || (at > 0 && taught.lost)) return false;
+    }
+    return true;
+  };
+
+  /**
+   * A page of WebSocket messages as the window shows them while Hide Secrets is on, or as an agent
+   * reads them. Fails closed. If the worker lost what the stream's earlier pages taught (it
+   * restarted, say), the window's are taught again: every message kept. (An empty page runs no job,
+   * so it carries no `learned`: it shows nothing a value could be in.)
    */
   const maskedMessages = async (
     exchange: ExchangeDetail,
     page: WebSocketMessages,
     fresh: boolean,
-    agent = false,
+    asker: StreamAsker,
   ): Promise<WebSocketMessages> => {
     if (page.messages.length === 0) return page;
-    const id = exchange.summary.id;
-    const run = (messages: WebSocketMessages['messages'], fromStart: boolean) =>
-      messagesJob(exchange, messages, fromStart, agent);
+    const run = (fromStart: boolean) => messagesJob(exchange, page.messages, fromStart, asker);
     let answer: MessagesAnswer | undefined;
     try {
-      answer = await run(page.messages, fresh);
+      answer = await run(fresh);
       if (!('failed' in answer) && answer.lost) {
-        // An agent's reader teaches the whole stream again itself (reader.ts): exact, not the last 2,000.
-        if (agent) throw new StreamLost();
-        const first = page.messages[0]!.index;
-        const earlier = websockets
-          .get(id, -1, Number.MAX_SAFE_INTEGER)
-          .messages.filter((m) => m.index < first)
-          .slice(-MAX_REPLAYED);
-        const again = await run([...earlier, ...page.messages], true);
-        answer = 'failed' in again ? again : { ...again, messages: again.messages.slice(earlier.length) };
+        // An agent's reader teaches the whole stream again itself (reader.ts).
+        if (asker.agent) throw new StreamLost();
+        answer = (await teachAllMessages(exchange)) ? await run(false) : undefined;
+        // Lost again: not all taught, so none shown.
+        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
       }
     } catch (error) {
       if (error instanceof Superseded || error instanceof StreamLost) throw error;
@@ -1092,25 +1150,19 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     exchange: ExchangeDetail,
     view: SseEventsView,
     fresh: boolean,
-    agent = false,
+    asker: StreamAsker,
   ): Promise<SseEventsView> => {
+    // No items, no job, no `learned` (as maskedMessages).
     if (view.items.length === 0) return assembleEvents(view, undefined, sweepText);
-    const id = exchange.summary.id;
-    const run = (items: SseItem[], fromStart: boolean) => eventsJob(exchange, view, items, fromStart, agent);
+    const run = (fromStart: boolean) => eventsJob(exchange, view, view.items, fromStart, asker);
     let answer: EventsAnswer | undefined;
     try {
-      answer = await run(view.items, fresh);
+      answer = await run(fresh);
       if (!('failed' in answer) && answer.lost) {
-        // An agent's reader teaches the whole stream again itself (reader.ts): exact, not the last 2,000.
-        if (agent) throw new StreamLost();
-        const first = view.items[0]!.index;
-        const kept = await sse.read(id, 0);
-        const earlier =
-          kept && kept.serial === view.serial
-            ? kept.items.filter((item) => item.index < first).slice(-MAX_REPLAYED)
-            : [];
-        const again = await run([...earlier, ...view.items], true);
-        answer = 'failed' in again ? again : { ...again, items: again.items.slice(earlier.length) };
+        // An agent's reader teaches the whole stream again itself (reader.ts).
+        if (asker.agent) throw new StreamLost();
+        answer = (await teachAllEvents(exchange, view)) ? await run(false) : undefined;
+        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
       }
     } catch (error) {
       if (error instanceof Superseded || error instanceof StreamLost) throw error;
@@ -1130,25 +1182,16 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
   const maskedMessagesAgain = async (
     exchange: ExchangeDetail,
     page: WebSocketMessages,
+    learnedSince: LearnedSince | undefined,
   ): Promise<WebSocketMessages> => {
     if (page.messages.length === 0) return page;
-    const id = exchange.summary.id;
+    const run = () => messagesJob(exchange, page.messages, false, { agent: false, learnedSince });
     let answer: MessagesAnswer | undefined;
     try {
-      answer = await messagesJob(exchange, page.messages, false, false);
+      answer = await run();
       if (!('failed' in answer) && answer.lost) {
-        let taught: MessagesAnswer | undefined;
-        for (let after = -1, fresh = true; ; fresh = false) {
-          const kept = websockets.get(id, after, TAUGHT_PER_JOB).messages;
-          if (kept.length === 0) break;
-          taught = await messagesJob(exchange, kept, fresh, false);
-          // Failed, or lost partway (the worker restarted): not all taught, so none shown.
-          if ('failed' in taught || (!fresh && taught.lost)) break;
-          after = kept.at(-1)!.index;
-        }
-        if (taught && 'failed' in taught) answer = taught;
-        else if (taught && !taught.lost) answer = await messagesJob(exchange, page.messages, false, false);
-        else answer = undefined;
+        // Failed, or lost partway (the worker restarted): not all taught, so none shown.
+        answer = (await teachAllMessages(exchange)) ? await run() : undefined;
         if (answer && !('failed' in answer) && answer.lost) answer = undefined;
       }
     } catch (error) {
@@ -1159,24 +1202,19 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
   };
 
   /** Items shown in the window, masked again: as maskedMessagesAgain, for an event stream. */
-  const maskedEventsAgain = async (exchange: ExchangeDetail, view: SseEventsView): Promise<SseEventsView> => {
+  const maskedEventsAgain = async (
+    exchange: ExchangeDetail,
+    view: SseEventsView,
+    learnedSince: LearnedSince | undefined,
+  ): Promise<SseEventsView> => {
     if (view.items.length === 0) return assembleEvents(view, undefined, sweepText);
-    const id = exchange.summary.id;
-    const run = (items: SseItem[], fromStart: boolean) => eventsJob(exchange, view, items, fromStart, false);
+    const run = () => eventsJob(exchange, view, view.items, false, { agent: false, learnedSince });
     let answer: EventsAnswer | undefined;
     try {
-      answer = await run(view.items, false);
+      answer = await run();
       if (!('failed' in answer) && answer.lost) {
-        // Everything kept, read through to the end (eventsByIndex has usually just done so).
-        let kept = await sse.read(id, 0);
-        while (kept?.more && kept.serial === view.serial) kept = await sse.read(id, 0);
-        if (!kept || kept.serial !== view.serial) {
-          answer = undefined;
-        } else {
-          const taught = await run(kept.items.slice(-MAX_REPLAYED), true);
-          answer = 'failed' in taught ? taught : await run(view.items, false);
-          if (!('failed' in answer) && answer.lost) answer = undefined;
-        }
+        answer = (await teachAllEvents(exchange, view)) ? await run() : undefined;
+        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
       }
     } catch (error) {
       if (error instanceof Superseded) throw error;
@@ -1231,14 +1269,14 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     stamp: () => masker.stamp(`${AGENT_GROUP}stamp`),
     bodySerial: (id, side) => bodies.state(id, side)?.serial,
     wsPage: (id, after, limit) => websockets.get(id, after, limit),
-    maskMessages: (exchange, page, fresh) => maskedMessages(exchange, page, fresh, true),
+    maskMessages: (exchange, page, fresh) => maskedMessages(exchange, page, fresh, AGENT),
     teachMessages: async (exchange, page, fresh) => {
-      if (page.messages.length > 0) checkTaught(await messagesJob(exchange, page.messages, fresh, true));
+      if (page.messages.length > 0) checkTaught(await messagesJob(exchange, page.messages, fresh, AGENT));
     },
     sseRead: (id, after) => sse.read(id, after),
-    maskEvents: (exchange, view, fresh) => maskedEvents(exchange, view, fresh, true),
+    maskEvents: (exchange, view, fresh) => maskedEvents(exchange, view, fresh, AGENT),
     teachEvents: async (exchange, view, fresh) => {
-      if (view.items.length > 0) checkTaught(await eventsJob(exchange, view, view.items, fresh, true));
+      if (view.items.length > 0) checkTaught(await eventsJob(exchange, view, view.items, fresh, AGENT));
     },
     generation: () => masker.generation,
   });
@@ -2090,11 +2128,12 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
       case 'getSseEvents': {
         const exchange = store.get(command.exchangeId);
         if (!exchange) throw new Error('Exchange not found');
+        const learnedSince = checkLearnedSince(command);
         if (command.indices !== undefined) {
           const indices = checkIndices(command);
           const view = await eventsByIndex(command.exchangeId, indices);
           if (!view) return null;
-          return maskedEventsAgain(exchange, view);
+          return maskedEventsAgain(exchange, view, learnedSince);
         }
         const after = command.after;
         if (after === undefined || !Number.isSafeInteger(after) || after < 0) {
@@ -2103,19 +2142,21 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
         const view = await sse.read(command.exchangeId, after);
         if (command.mask !== true || !view) return view;
         // Read from the start: the stream's learned values start afresh too.
-        return maskedEvents(exchange, view, after === 0);
+        return maskedEvents(exchange, view, after === 0, { agent: false, learnedSince });
       }
       case 'getWebSocketMessages': {
         const exchange = store.get(command.exchangeId);
         if (!exchange) throw new Error('Exchange not found');
+        const learnedSince = checkLearnedSince(command);
         if (command.indices !== undefined) {
           const indices = checkIndices(command);
           // One below `dropped` is gone for good: messages go only from the start.
-          return maskedMessagesAgain(exchange, websockets.pick(command.exchangeId, indices));
+          return maskedMessagesAgain(exchange, websockets.pick(command.exchangeId, indices), learnedSince);
         }
         const result: WebSocketMessages = websockets.get(command.exchangeId, command.after);
         if (command.mask !== true) return result;
-        return maskedMessages(exchange, result, command.after === undefined || command.after < 0);
+        const fresh = command.after === undefined || command.after < 0;
+        return maskedMessages(exchange, result, fresh, { agent: false, learnedSince });
       }
       case 'formatBody': {
         const { exchangeId, side } = command;

@@ -102,6 +102,49 @@ describe('assembleMessages', () => {
   });
 });
 
+describe('the stream’s values for the window', () => {
+  const learned = { id: 'e:1', from: 0, values: [SECRET], size: 1, covered: 1 };
+  const items = [
+    { kind: 'event' as const, index: 1, type: 'm', data: 'x [redacted]' },
+    { kind: 'comment' as const, index: 2, text: '[redacted]' },
+  ];
+  const view: SseEventsView = {
+    serial: 1,
+    total: 2,
+    receiving: false,
+    items: [
+      { kind: 'event', index: 1, type: 'm', data: `x ${SECRET}` },
+      { kind: 'comment', index: 2, text: SECRET },
+    ],
+  };
+
+  it('carries them with an answer it takes', () => {
+    const answer = {
+      messages: [ok('a ****', 'a [redacted]'), ok('plain', 'plain')],
+      full: false,
+      lost: false,
+    };
+    expect(assembleMessages(page, { ...answer, learned }).learned).toEqual(learned);
+    expect(assembleMessages(page, answer)).not.toHaveProperty('learned');
+    expect(assembleEvents(view, { items, full: false, lost: false, learned }, (s) => s).learned).toEqual(
+      learned,
+    );
+    expect(assembleEvents(view, { items, full: false, lost: false }, (s) => s)).not.toHaveProperty('learned');
+  });
+
+  it('drops them with an answer it can’t take: those entries weren’t masked with them', () => {
+    const short = assembleMessages(page, {
+      messages: [ok('a ****', 'a [redacted]')],
+      full: false,
+      lost: false,
+      learned,
+    });
+    expect(short).not.toHaveProperty('learned');
+    const events = assembleEvents(view, { items: [items[0]!], full: false, lost: false, learned }, (s) => s);
+    expect(events).not.toHaveProperty('learned');
+  });
+});
+
 describe('assembleEvents', () => {
   const view: SseEventsView = {
     serial: 1,

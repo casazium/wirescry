@@ -211,6 +211,8 @@ beforeEach(() => {
             ],
             dropped: 0,
             total: 2,
+            // The stream taught nothing (the window asks with learnedSince).
+            learned: { id: 'set-1', from: 0, values: [], size: 0, covered: 0 },
           }
         : {
             messages: [
@@ -226,6 +228,7 @@ beforeEach(() => {
         serial: 1,
         total: 2,
         receiving: false,
+        ...(command.mask ? { learned: { id: 'set-1', from: 0, values: [], size: 0, covered: 0 } } : {}),
         items: command.mask
           ? [
               { kind: 'event', index: 1, type: 'login', data: '{"access_token":"[redacted]"}' },

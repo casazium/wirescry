@@ -29,6 +29,8 @@ export function assembleMessages(
   const full = answer && !('failed' in answer) && answer.full;
   return {
     ...page,
+    // The stream's values, for the window, only with an answer used (never an agent's: it doesn't ask).
+    ...(ok && answer.learned ? { learned: answer.learned } : {}),
     messages: page.messages.map((m, i) => {
       if (!ok) return hideForNow(m, why);
       const one = answer.messages[i];
@@ -72,5 +74,12 @@ export function assembleEvents(
       (item, i) => item?.index === view.items[i]!.index && item.kind === view.items[i]!.kind,
     );
   if (!ok) return { ...view, items: view.items.map(failedItem), ...problem };
-  return { ...view, items: answer.items, ...problem, ...(answer.full ? { full: true as const } : {}) };
+  return {
+    ...view,
+    items: answer.items,
+    ...problem,
+    ...(answer.full ? { full: true as const } : {}),
+    // As assembleMessages.
+    ...(answer.learned ? { learned: answer.learned } : {}),
+  };
 }

@@ -1,11 +1,11 @@
 import { memo, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { SseEventsView as View } from '../../shared/api';
+import type { SseEventsView as View, StreamLearned } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
 import type { SseItem } from '../../shared/sse';
 import type { Command } from './api-client';
 import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
-import type { EntryText } from './stream-remask';
+import type { EntryText, StreamCovered } from './stream-remask';
 import { useStreamRemask } from './useStreamRemask';
 
 /** Items kept in view: the newest. */
@@ -24,6 +24,11 @@ interface Props {
   /** The finished body's size; a change means it has ended (look once more). */
   size: number | undefined;
   send(command: Command): Promise<unknown>;
+}
+
+/** Which of the stream's values an answer's items were masked with (stream-remask.ts). */
+function coveredBy(learned: StreamLearned | undefined): StreamCovered | undefined {
+  return learned && { id: learned.id, covered: learned.covered };
 }
 
 /** What of a masked item is shown, for looking a new value up in (stream-remask.ts). */
@@ -96,13 +101,18 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
     const read = async (): Promise<void> => {
       // The values known as it's sent: what its items are masked with, at most.
       const asked = remask ? askedNow() : undefined;
-      const view = (await send({
+      // Read as it's sent, after any start over (below).
+      const learnedSince = remask?.learnAsk();
+      const answer = (await send({
         command: 'getSseEvents',
         exchangeId,
         after: items.at(-1)?.index ?? 0,
         ...(hideSecrets ? { mask: true } : {}),
+        ...(learnedSince ? { learnedSince } : {}),
       })) as View | null;
-      if (!active || !view) return;
+      if (!active || !answer) return;
+      // The stream's values aren't kept with the view: only taken, below.
+      const { learned, ...view } = answer;
       if (serial !== undefined && view.serial !== serial && items.length > 0 && !restarted) {
         // The body was replaced: what's shown belongs to the old one (start over once per look).
         restarted = true;
@@ -126,9 +136,12 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
         items = all.slice(-MAX_SHOWN);
         if (remask && asked) {
           remask.drop(all.slice(0, all.length - items.length).map((item) => item.index));
+          // What the stream taught, before the new items are put: they were masked with it.
+          remask.learn(learned);
+          const stream = coveredBy(learned);
           const first = items[0]?.index ?? 0;
           for (const item of view.items)
-            if (item.index >= first) remask.put(item.index, itemText(item), asked);
+            if (item.index >= first) remask.put(item.index, itemText(item), asked, stream);
           // One may be held: asked for again.
           changed();
         }
@@ -144,7 +157,13 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
         if (!active || !remask) return false;
         let view: View | null;
         try {
-          view = (await send({ command: 'getSseEvents', exchangeId, indices, mask: true })) as View | null;
+          view = (await send({
+            command: 'getSseEvents',
+            exchangeId,
+            indices,
+            mask: true,
+            learnedSince: remask.learnAsk(),
+          })) as View | null;
         } catch {
           // Still held; asked for again later.
           remask.failed(indices);
@@ -164,6 +183,9 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
           poll.current();
           return true;
         }
+        // What the stream taught, before the answers are put: they were masked with it.
+        remask.learn(view.learned);
+        const stream = coveredBy(view.learned);
         const gone = new Set(view.gone ?? []);
         const answers = new Map(
           view.items
@@ -179,7 +201,7 @@ export function SseEventsView({ exchangeId, responding, received, size, send }: 
             remask.keepLeft(item.index);
             return [item];
           }
-          remask.put(item.index, itemText(answer), asked, true);
+          remask.put(item.index, itemText(answer), asked, stream, true);
           return [answer];
         });
         remask.drop(gone);

@@ -204,6 +204,8 @@ export interface WebSocketMessages {
   dropped: number;
   /** Messages seen on this connection. */
   total: number;
+  /** Asked for with `learnedSince`: the stream's values past it. */
+  learned?: StreamLearned;
 }
 
 export interface BodyContent {
@@ -282,10 +284,39 @@ export interface SseEventsView {
   full?: true;
   /** Asked for by `indices`: those no longer kept, which can't be checked again. */
   gone?: number[];
+  /** Asked for with `learnedSince`: the stream's values past it. */
+  learned?: StreamLearned;
 }
 
 /** At most this many entries asked for by `indices` at once. */
 export const MAX_INDICES = 500;
+
+/**
+ * What of a stream's own values the window has: those of the set `id` up to position `since`. The
+ * answer lists the values past them (`StreamLearned`).
+ */
+export interface LearnedSince {
+  id?: string;
+  since: number;
+}
+
+/**
+ * A stream's own values (those its exchange and its pages taught), by position in the order the
+ * backend learned them, so the window can hide a value a later page taught in what it shows from
+ * earlier pages too. `id` names the set: a new one (the backend's masking restarted, or the stream
+ * was taught again) has other positions. Only for the window, never for an agent.
+ */
+export interface StreamLearned {
+  id: string;
+  /** The position of `values[0]`: `since` for the same set, else 0. */
+  from: number;
+  /** Up to about 256 KB of them: if they end before `size`, ask again for the rest. */
+  values: string[];
+  /** How many values the set has now. */
+  size: number;
+  /** How many it had when these entries were masked. */
+  covered: number;
+}
 
 /** A BodyRange for the UI, its bytes as base64. */
 export type BodyRangeContent = Omit<BodyRange, 'bytes'> & { base64: string };
@@ -683,7 +714,8 @@ export type ClientCommand =
   /**
    * WebSocket messages with index greater than `after` (default: from the start). With `mask`,
    * masked for View › Hide Secrets. With `indices` (and `mask`, without `after`) just those, masked
-   * again with what the stream knows now; see `MAX_INDICES`.
+   * again with what the stream knows now; see `MAX_INDICES`. With `learnedSince` (and `mask`), the
+   * answer lists the stream's values past it (`learned`).
    */
   | {
       id: number;
@@ -692,11 +724,13 @@ export type ClientCommand =
       after?: number;
       indices?: number[];
       mask?: boolean;
+      learnedSince?: LearnedSince;
     }
   /**
    * An event stream's items after `after` (an index), as SseEventsView, or null if it isn't one.
    * With `mask`, masked for View › Hide Secrets. With `indices` in place of `after` (and `mask`)
-   * just those items, masked again with what the stream knows now.
+   * just those items, masked again with what the stream knows now. With `learnedSince` (and
+   * `mask`), the answer lists the stream's values past it (`learned`).
    */
   | {
       id: number;
@@ -705,6 +739,7 @@ export type ClientCommand =
       after?: number;
       indices?: number[];
       mask?: boolean;
+      learnedSince?: LearnedSince;
     }
   /** A call from a plugin's UI to its backend half. */
   | { id: number; command: 'plugin'; plugin: string; name: string; args?: unknown }
