@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { BodyContent, FormattedBody } from '../../shared/api';
 import { exchangeType } from '../../shared/exchange-type';
 import { base64ToBytes, bytesToText, formatBytes, hexDump, looksLikeText } from './bytes';
@@ -110,17 +110,36 @@ function FormattedCode({
 /** Shows a body formatted for its type, as text, or as hex, with Copy and Save. */
 export function BodyView({
   content,
+  held,
   format,
   onSave,
 }: {
   content: BodyContent;
+  /**
+   * With Hide Secrets on: held back, as it may show a value learned since it was masked
+   * (`checking`), or one Wirescry couldn't hide in it (`left`). The chosen view is kept for after.
+   */
+  held?: 'checking' | 'left';
   format: () => Promise<FormattedBody>;
   /** Saves the whole body to a file; resolves with what to tell the user. Absent when it can't be saved. */
   onSave?: () => Promise<string | undefined>;
 }): React.JSX.Element {
   const [status, setStatus] = useState<string>();
-  // Code the backend formatted, once it has.
-  const [formattedCode, setFormattedCode] = useState<string>();
+  // Code the backend formatted, with the body it was formatted from: Copy uses it only for that
+  // body, so an answer for one masked before more values were known can't be copied.
+  const [formatted, setFormatted] = useState<{ from: BodyContent; text: string | undefined }>();
+  const formattedCode = formatted?.from === content ? formatted.text : undefined;
+  const onFormatted = useCallback(
+    (text: string | undefined) => setFormatted({ from: content, text }),
+    [content],
+  );
+  // A new body (masked again with more values) is formatted afresh.
+  const [formattedFor, setFormattedFor] = useState(content);
+  const [formatting, setFormatting] = useState(0);
+  if (formattedFor !== content) {
+    setFormattedFor(content);
+    setFormatting((n) => n + 1);
+  }
   const say = (text: string | undefined): void => {
     setStatus(text);
     if (text) setTimeout(() => setStatus((current) => (current === text ? undefined : current)), 4000);
@@ -218,6 +237,39 @@ export function BodyView({
     );
   }
 
+  if (held) {
+    return (
+      <div className="body-view">
+        <div className="body-meta">
+          <span className="body-type">{content.contentType ?? 'No content type'}</span>
+          <span className="body-size">{formatBytes(content.size)}</span>
+          <span className="spacer" />
+          {status && (
+            <span className="muted" role="status">
+              {status}
+            </span>
+          )}
+          <button type="button" className="secondary small" disabled>
+            Copy
+          </button>
+          {onSave && (
+            <button type="button" className="secondary small" onClick={() => void save()}>
+              Save…
+            </button>
+          )}
+        </div>
+        {held === 'left' ? (
+          <p className="note">
+            This body holds a value Wirescry knows but couldn’t hide in it. Turn off View › Hide Secrets to
+            see it.
+          </p>
+        ) : (
+          <p className="muted">Hiding secrets…</p>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="body-view">
       <div className="body-meta">
@@ -291,7 +343,7 @@ export function BodyView({
       {mode === 'formatted' && pretty !== undefined && <pre className="code">{pretty}</pre>}
       {mode === 'formatted' && fields && <FormFields fields={fields} />}
       {mode === 'formatted' && kind === 'code' && text !== undefined && (
-        <FormattedCode format={formatOnce} text={text} onFormatted={setFormattedCode} />
+        <FormattedCode key={formatting} format={formatOnce} text={text} onFormatted={onFormatted} />
       )}
       {mode === 'text' && <pre className="code">{text}</pre>}
       {mode === 'hex' && <pre className="code hex">{hexDump(bytes, undefined, ranges)}</pre>}

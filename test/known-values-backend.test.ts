@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
-import type { ExchangeDetail, KnownPage, KnownPush, ServerMessage } from '../src/shared/api';
+import type { BodyContent, ExchangeDetail, KnownPage, KnownPush, ServerMessage } from '../src/shared/api';
 import { apiClient, exchangesIn, httpViaProxy, TOKEN, UI_ORIGIN } from './helpers';
 
 // Fake tokens, made at run time so the file holds nothing a secret scanner flags.
@@ -28,6 +28,13 @@ beforeAll(async () => {
     // Echoes the bearer token in a header of its own, as the earlier probe did.
     const auth = req.headers.authorization ?? '';
     res.setHeader('x-echo', `you sent ${auth.replace(/^Bearer /, '')}`);
+    // A body that holds what the query names, for the window to mask again.
+    const url = new URL(req.url ?? '/', 'http://x');
+    if (url.pathname.startsWith('/body/')) {
+      res.setHeader('content-type', 'text/plain');
+      res.end(`note ${url.searchParams.get('v') ?? ''} end`);
+      return;
+    }
     res.end('ok');
   });
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
@@ -146,6 +153,45 @@ describe('known values for the window', () => {
       expect(detail.responseHeaders).toContainEqual(['x-echo', `you sent ${token(200)}`]);
       const after = pushes(api.messages).flatMap((p) => p.values);
       expect([...before, ...after]).toContain(token(200));
+    } finally {
+      api.close();
+    }
+  });
+
+  it('masks a body asked for once a push arrives with the value that push taught', async () => {
+    const api = await apiClient(backend.apiPort);
+    try {
+      const { epoch } = await api.send<{ epoch: string }>({ command: 'watchKnownValues', on: true });
+      await caughtUp(api, epoch);
+      const secret = token(300);
+      await httpViaProxy(backend.proxyPort, `${base}/body/holds?v=${secret}`);
+      await httpViaProxy(backend.proxyPort, `${base}/body/plain?v=nothing-here`);
+      let holds: string | undefined;
+      let plain: string | undefined;
+      await expect
+        .poll(() => {
+          holds = exchangesIn(api.messages).find((e) => e.path.startsWith('/body/holds'))?.id;
+          plain = exchangesIn(api.messages).find((e) => e.path.startsWith('/body/plain'))?.id;
+          return holds && plain;
+        })
+        .toBeTruthy();
+      const body = (id: string) =>
+        api.send<BodyContent>({ command: 'getBody', exchangeId: id, side: 'response', mask: true });
+      const text = (content: BodyContent) =>
+        content.masked && 'text' in content.masked ? content.masked.text : undefined;
+      // Nothing has named it yet: shown, as the window shows it.
+      expect(text(await body(holds!))).toBe(`note ${secret} end`);
+      const plainBefore = await body(plain!);
+
+      // A later request names it; the body is asked for as soon as the push says so.
+      const seen = api.messages.length;
+      await httpViaProxy(backend.proxyPort, `${base}/later`, { authorization: `Bearer ${secret}` });
+      await expect
+        .poll(() => pushes(api.messages.slice(seen)).some((p) => p.values.includes(secret)))
+        .toBe(true);
+      expect(text(await body(holds!))).toBe('note [redacted] end');
+      // A body without it comes back the same, so the window keeps the one it shows.
+      expect(await body(plain!)).toEqual(plainBefore);
     } finally {
       api.close();
     }

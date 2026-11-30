@@ -1,6 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  BodyContent,
   BodyInfo,
   BodySide,
   ExchangeDetail,
@@ -35,6 +34,7 @@ import { WebSocketMessagesView } from './WebSocketMessagesView';
 import { SseEventsView } from './SseEventsView';
 import { isEventStream } from '../../shared/sse';
 import { DETAIL_PANE_ID } from './Splitter';
+import { useBody, type BodyState, type Held } from './useBody';
 
 /** A plugin's action on this exchange, such as Pro's "Mock…". */
 export interface ExchangeActionButton {
@@ -69,8 +69,6 @@ export interface DetailSection {
   masksSecrets?: boolean;
 }
 
-type BodyState = { content: BodyContent | null } | { error: string };
-
 function HeaderTable({ headers, grpc }: { headers: Header[]; grpc?: boolean }): React.JSX.Element {
   return (
     <table className="headers">
@@ -104,12 +102,15 @@ function HeaderTable({ headers, grpc }: { headers: Header[]; grpc?: boolean }): 
 
 function Body({
   state,
+  held,
   info,
   format,
   onSave,
   unavailable,
 }: {
   state: BodyState | undefined;
+  /** With Hide Secrets on: why it's held back now, if it is. */
+  held?: Held;
   info: BodyInfo | undefined;
   format: () => Promise<FormattedBody>;
   onSave?: () => Promise<string | undefined>;
@@ -144,6 +145,7 @@ function Body({
       <BodyView
         key={hideSecrets ? 'masked' : 'real'}
         content={state.content}
+        held={held}
         format={format}
         onSave={onSave}
       />
@@ -183,7 +185,6 @@ export function DetailPane({
   // The URL and header values while they can't be checked: not yet, or not at all (a restart).
   const withheld = !hideSecrets ? undefined : stale ? STALE : masking.covered ? undefined : HIDING;
   const urlShown = withheld ?? shown.url;
-  const [bodies, setBodies] = useState<Record<string, BodyState>>({});
   const [copied, setCopied] = useState<string>();
   // Where keyboard focus goes after following a redirect: the link itself goes away.
   const overviewHeading = useRef<HTMLHeadingElement>(null);
@@ -239,43 +240,30 @@ export function DetailPane({
   // The server never answered, so the response shown is the error reply Wirescry sent.
   const byWirescry = !!summary.failure && !summary.failure.partial && summary.status !== undefined;
 
-  // Loaded bodies, keyed by exchange, side, size and whether masked, so a changed body is fetched
-  // again, and a body is never shown as it was while Hide Secrets is on.
+  // Stream views are keyed by it, so nothing fetched one way is shown the other.
   const mode = hideSecrets ? 'masked' : 'real';
-  const bodyKey = (side: BodySide, size: number | undefined): string =>
-    `${summary.id}:${side}:${size}:${mode}`;
-  useEffect(() => {
-    let active = true;
-    const load = (side: BodySide, size: number | undefined): void => {
-      if (!size || stale) return;
-      const key = `${summary.id}:${side}:${size}:${mode}`;
-      // Keep only this exchange's bodies, as now shown; they can be megabytes each.
-      const keepCurrent = (b: Record<string, BodyState>): Record<string, BodyState> =>
-        Object.fromEntries(
-          Object.entries(b).filter(([k]) => k.startsWith(`${summary.id}:`) && k.endsWith(`:${mode}`)),
-        );
-      send({
-        command: 'getBody',
-        exchangeId: summary.id,
-        side,
-        ...(mode === 'masked' ? { mask: true } : {}),
-      }).then(
-        (value) =>
-          active &&
-          setBodies((b) => ({ ...keepCurrent(b), [key]: { content: value as BodyContent | null } })),
-        // Masked when shown (Body), with the values known then.
-        (error: Error) =>
-          active && setBodies((b) => ({ ...keepCurrent(b), [key]: { error: error.message } })),
-      );
-    };
-    load('request', requestSize);
-    load('response', responseSize);
-    return () => {
-      active = false;
-    };
-  }, [send, summary.id, requestSize, responseSize, stale, mode]);
-  const requestBody = bodies[bodyKey('request', requestSize)];
-  const responseBody = bodies[bodyKey('response', responseSize)];
+  // Each side's body: fetched again when its exchange, size or the switch changes, and with the
+  // switch on, when the window learns more values (useBody).
+  const requestBody = useBody({
+    send,
+    exchangeId: summary.id,
+    side: 'request',
+    size: requestSize,
+    info: detail?.requestBody,
+    stale,
+    hideSecrets,
+    masking,
+  });
+  const responseBody = useBody({
+    send,
+    exchangeId: summary.id,
+    side: 'response',
+    size: responseSize,
+    info: detail?.responseBody,
+    stale,
+    hideSecrets,
+    masking,
+  });
 
   const copy = async (label: string, text: string): Promise<void> => {
     try {
@@ -366,7 +354,8 @@ export function DetailPane({
         <details open>
           <summary>Response body{byWirescry && ' (sent by Wirescry)'}</summary>
           <Body
-            state={responseBody}
+            state={responseBody.state}
+            held={responseBody.held}
             info={detail?.responseBody}
             format={() => formatBody('response')}
             onSave={saveBody('response')}
@@ -652,7 +641,8 @@ export function DetailPane({
           <details open>
             <summary>Request body</summary>
             <Body
-              state={requestBody}
+              state={requestBody.state}
+              held={requestBody.held}
               info={detail?.requestBody}
               format={() => formatBody('request')}
               onSave={saveBody('request')}
