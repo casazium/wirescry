@@ -104,7 +104,11 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
         ? { params: formFields(body.text).map(({ name, value }) => ({ name, value })) }
         : {}),
     };
-    if (requestBody.truncated || detail.requestBody.stored < detail.requestBody.size) {
+    if (
+      requestBody.truncated ||
+      detail.requestBody.stored < detail.requestBody.size ||
+      detail.requestBody.cut === true
+    ) {
       cut.push('request body');
       if (meta) meta.cut.request = true;
     }
@@ -117,7 +121,8 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
     const kept = responseBody.decodedSize ?? Buffer.from(responseBody.base64, 'base64').length;
     const wasCut =
       responseBody.truncated ||
-      (detail.responseBody !== undefined && detail.responseBody.stored < detail.responseBody.size);
+      (detail.responseBody !== undefined &&
+        (detail.responseBody.stored < detail.responseBody.size || detail.responseBody.cut === true));
     // Only part of a body was kept: its full decoded size is known only when it wasn't encoded.
     const size = wasCut && !responseBody.encoding ? Math.max(kept, responseBody.size) : kept;
     content = {
@@ -141,6 +146,16 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
   // known value's start there (security review 2, F8).
   if (meta && requestBody && detail.requestBody?.incomplete) meta.cut.request = true;
   if (meta && responseBody && detail.responseBody?.incomplete) meta.cut.response = true;
+  // Which bodies end where they were cut, for any reason, so an import knows (cut and incomplete
+  // both, as redaction counts them). Only for a body that was read; an empty one has nothing to cut.
+  const cutSides = {
+    ...(requestBody && (cut.includes('request body') || detail.requestBody?.incomplete)
+      ? { request: true }
+      : {}),
+    ...(responseBody && (cut.includes('response body') || detail.responseBody?.incomplete)
+      ? { response: true }
+      : {}),
+  };
 
   const send = span(timing.startTimestamp, timing.bodyReceivedTimestamp);
   const wait = span(timing.bodyReceivedTimestamp, timing.headersSentTimestamp);
@@ -199,6 +214,7 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
     entry._wirescryFailure = failure;
   }
   if (summary.handledBy) entry._wirescryRule = summary.handledBy.label;
+  if (cutSides.request || cutSides.response) entry._wirescryCut = cutSides;
   // The device it came from (e.g. an Android phone), when not this computer.
   if (summary.source) entry._wirescrySource = { ...summary.source };
   if (cut.length > 0) notes.unshift(`Wirescry kept only part of the ${cut.join(' and ')}.`);
@@ -282,6 +298,9 @@ export interface ImportedExchange {
   timing: ExchangeDetail['timing'];
   requestBody?: Buffer;
   responseBody?: Buffer;
+  /** The file says only the start of this body was kept (`_wirescryCut`). */
+  requestCut?: true;
+  responseCut?: true;
   messages?: ImportedMessage[];
 }
 
@@ -484,6 +503,8 @@ function exchangeOf(entry: unknown): ImportedExchange {
   const requestBody = requestBodyOf(isObject(request.postData) ? request.postData : undefined);
   const content = isObject(response.content) ? response.content : {};
   const responseBody = bodyOf(content.text, content.encoding);
+  // Bodies Wirescry's export said end where they were cut.
+  const cutMark = isObject(entry._wirescryCut) ? entry._wirescryCut : {};
 
   const status =
     typeof response.status === 'number' && response.status >= 100 && response.status <= 999
@@ -557,6 +578,11 @@ function exchangeOf(entry: unknown): ImportedExchange {
     },
     ...(requestBody ? { requestBody } : {}),
     ...(responseBody ? { responseBody } : {}),
+    ...(requestBody && cutMark.request === true ? { requestCut: true } : {}),
+    // A response that failed part way (as older exports say, with no mark) ends where it was cut too.
+    ...(responseBody && (cutMark.response === true || failure?.partial === true)
+      ? { responseCut: true }
+      : {}),
     ...(messages && messages.length > 0 ? { messages } : {}),
   };
 }
