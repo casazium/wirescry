@@ -204,15 +204,71 @@ export function rulesType(mediaType: string): string {
   return bodyKind(mediaType) === 'opaque' ? 'text/plain' : mediaType;
 }
 
-const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+export interface Decoded {
+  text: string;
+  encoding: 'utf8' | Encoding;
+  /** Bytes the text covers: all but a cut-off character at the end. */
+  length: number;
+}
 
-/** Bytes as UTF-8, or undefined if they aren't. */
-function utf8Text(bytes: Uint8Array): string | undefined {
-  try {
-    return strictUtf8.decode(bytes);
-  } catch {
-    return undefined;
+/** Whether bytes say they're UTF-16: a byte-order mark, or a charset. */
+export function saysUtf16(bytes: Uint8Array, mediaType: string): boolean {
+  const bom = (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff);
+  return bom || /charset\s*=\s*"?utf-16/i.test(mediaType);
+}
+
+/** UTF-16 or Latin-1 text, as HAR export reads it, allowing for a cut after half a character. */
+function otherText(bytes: Uint8Array, mediaType: string, cut: boolean): Decoded | undefined {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length);
+  const whole = textOfBytes(buffer, mediaType);
+  if (whole) return { ...whole, length: bytes.length };
+  if (cut && bytes.length % 2 === 1) {
+    const even = textOfBytes(buffer.subarray(0, bytes.length - 1), mediaType);
+    if (even && even.encoding !== 'latin1') return { ...even, length: bytes.length - 1 };
   }
+  return undefined;
+}
+
+/**
+ * A body's text, as the window, agents and HAR export read it: UTF-8 when it has no NUL or BOM and
+ * reads as UTF-8 (a UTF-16 charset alone is often wrong); else UTF-16 if its BOM, charset or NULs
+ * say so; else UTF-8; else, for a text type, Latin-1. At a cut end, half a character is left off.
+ * A BOM is kept as a character, so offsets match the bytes. Undefined if it isn't text, or can't
+ * be read surely.
+ *
+ * NULs send it to UTF-16 first: ASCII written in UTF-16 is valid UTF-8 too, with a NUL in every
+ * other byte, and read as UTF-8 nothing in it would be found.
+ */
+export function decodeForMask(bytes: Uint8Array, mediaType: string, cut: boolean): Decoded | undefined {
+  let nuls = 0;
+  for (const byte of bytes) if (byte === 0) nuls++;
+  const utf8 = (): Decoded | undefined => {
+    const tail = cut ? cutUtf8Tail(bytes) : 0;
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+        bytes.subarray(0, bytes.length - tail),
+      );
+      return { text, encoding: 'utf8', length: bytes.length - tail };
+    } catch {
+      // Not UTF-8: maybe text in another encoding.
+      return undefined;
+    }
+  };
+  if (nuls === 0) {
+    // No NUL: a BOM can never begin UTF-8, so this is only the charset saying UTF-16, or nothing.
+    const asUtf8 = utf8();
+    if (asUtf8) return asUtf8;
+  }
+  if (nuls > 0 || saysUtf16(bytes, mediaType)) {
+    const other = otherText(bytes, mediaType, cut);
+    if (other && other.encoding !== 'latin1') return other;
+    // NULs in no pattern UTF-16 shows, or a BOM it can't be read by: not text.
+    if (!other) return undefined;
+  }
+  const asUtf8 = nuls > 0 ? utf8() : undefined;
+  if (asUtf8) return asUtf8;
+  if (!isTextual(mediaType)) return undefined;
+  return otherText(bytes, mediaType, cut);
 }
 
 function bytesOfText(text: string, encoding: Encoding): Buffer {
@@ -251,7 +307,10 @@ function redactBodyText(
     return { text: undefined, records, leftOut: true };
   }
   if (!options.base64) {
-    const result = redactBody(text, mediaType, known, { cut: options.cut });
+    // By the rules the window reads it with: a gRPC type, say, by the rules for text, though it
+    // still says nothing in its encoding was checked.
+    const result = redactBody(text, rulesType(mediaType), known, { cut: options.cut });
+    if (bodyKind(mediaType) === 'opaque') result.notScanned = result.notScanned ?? 'an encoded body';
     add(result.records);
     const redacted = applySpans(text, result.spans);
     return {
@@ -265,29 +324,14 @@ function redactBodyText(
   const notChecked = { in: where, notScanned: 'binary', count: 1 };
   // Compressed without saying so: anyone can decompress it, and nothing in it can be checked.
   if (looksCompressed(bytes)) return { text: undefined, records, notScanned: notChecked, leftOut: true };
-  // Cut short inside a UTF-8 character, so written as base64: read as UTF-8 without that half
-  // character, as the window and agents read UTF-8, whatever its type (security review 2, F8).
-  // Written back as base64, the half character after it unless a value hidden runs to the cut.
-  if (options.cut) {
-    const tail = cutUtf8Tail(bytes);
-    // What's before the half character, if it's UTF-8 (all the bytes, if UTF-8, were text already).
-    const kept = utf8Text(bytes.subarray(0, bytes.length - tail));
-    if (kept !== undefined && !kept.includes('\u0000')) {
-      const result = redactBody(kept, rulesType(mediaType), known, { cut: true });
-      add(result.records);
-      const toCut = result.spans.some((s) => s.end >= kept.length);
-      const end = toCut ? Buffer.alloc(0) : bytes.subarray(bytes.length - tail);
-      return {
-        // With nothing hidden, these are the same bytes.
-        text: Buffer.concat([Buffer.from(applySpans(kept, result.spans)), end]).toString('base64'),
-        records,
-        ...(result.notScanned ? { notScanned: { in: where, notScanned: result.notScanned, count: 1 } } : {}),
-        leftOut: false,
-      };
-    }
-  }
-  const asText = isTextual(mediaType) ? textOfBytes(bytes, mediaType) : undefined;
-  if (!asText) {
+  const asText = harTextOf(bytes, mediaType, options.cut);
+  // Written as text: a text type, or UTF-8 cut short (left as base64 by its half character). Any
+  // other type that reads as text only teaches its values, so a response that repeats them hides
+  // them; it's still checked as binary, as before.
+  const asWritten =
+    asText && (isTextual(mediaType) || (options.cut && asText.encoding === 'utf8')) ? asText : undefined;
+  if (!asWritten) {
+    if (asText) redactBody(asText.text, rulesType(mediaType), known, { cut: options.cut });
     // Not text, or text it can't read: not checked by its type's rules, but left out if its bytes
     // show a secret.
     if (secretInBytes(bytes, known, { cut: options.cut })) {
@@ -295,21 +339,46 @@ function redactBodyText(
     }
     return { text, records, notScanned: notChecked, leftOut: false };
   }
-  const result = redactBody(asText.text, mediaType, known, { cut: options.cut });
-  // Read as UTF-16 or Latin-1, what's left is checked again byte for byte: as anyone decoding the
-  // file differently would see it (ASCII after a BOM, UTF-32, ASCII among other text).
-  const unit = asText.encoding === 'latin1' ? 1 : 2;
-  const skip = result.spans.map((s): [number, number] => [s.start * unit, s.end * unit]);
-  if (secretInBytes(bytes, known, { skip, cut: options.cut, type: mediaType }))
-    return { text: undefined, records, leftOut: true };
+  const type = rulesType(mediaType);
+  const result = redactBody(asWritten.text, type, known, { cut: options.cut });
+  // A value hidden to the cut takes the half character after it too: it's left off.
+  const toCut = result.spans.some((s) => s.end >= asWritten.text.length);
+  if (asWritten.encoding !== 'utf8') {
+    // Read as UTF-16 or Latin-1, what's left is checked again byte for byte: as anyone decoding the
+    // file differently would see it (ASCII after a BOM, UTF-32, ASCII among other text).
+    const unit = asWritten.encoding === 'latin1' ? 1 : 2;
+    const skip = result.spans.map((s): [number, number] => [s.start * unit, s.end * unit]);
+    if (toCut) skip[skip.length - 1]![1] = bytes.length;
+    if (secretInBytes(bytes, known, { skip, cut: options.cut, type }))
+      return { text: undefined, records, leftOut: true };
+  }
   add(result.records);
-  const redacted = applySpans(asText.text, result.spans);
+  // Written back as base64 in its own encoding, with the half character after it, unless a hidden
+  // value runs to the cut. With nothing hidden, these are the same bytes.
+  const end = toCut ? Buffer.alloc(0) : bytes.subarray(asWritten.length);
+  const redacted = applySpans(asWritten.text, result.spans);
+  const written =
+    asWritten.encoding === 'utf8' ? Buffer.from(redacted) : bytesOfText(redacted, asWritten.encoding);
   return {
-    text: redacted === asText.text ? text : bytesOfText(redacted, asText.encoding).toString('base64'),
+    text: Buffer.concat([written, end]).toString('base64'),
     records,
     ...(result.notScanned ? { notScanned: { in: where, notScanned: result.notScanned, count: 1 } } : {}),
     leftOut: false,
   };
+}
+
+/**
+ * A body written as base64 read as text, as the window and agents read it (decodeForMask): UTF-8,
+ * UTF-16 or, for a text type, Latin-1, with a half character at the end of a cut body left off.
+ * UTF-8 with a NUL is binary in disguise (the export writes it as base64 for that reason), so a
+ * text type reads it as Latin-1 and any other type not at all.
+ */
+function harTextOf(bytes: Buffer, mediaType: string, cut: boolean): Decoded | undefined {
+  const decoded = decodeForMask(bytes, mediaType, cut);
+  if (decoded && !(decoded.encoding === 'utf8' && decoded.text.includes('\u0000'))) return decoded;
+  if (!isTextual(mediaType)) return undefined;
+  const latin = textOfBytes(bytes, mediaType);
+  return latin && { ...latin, length: bytes.length };
 }
 
 /** At most this many values an entry's bodies taught are kept for the entries after it. */

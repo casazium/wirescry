@@ -837,6 +837,196 @@ describe('a body cut short inside a UTF-8 character (security review 2, F8)', ()
   });
 });
 
+describe('a body written as base64, read as the window and agents read it', () => {
+  const content = (entry: Json) =>
+    (entry.response as { content: { text?: string; encoding?: string } }).content;
+  const post = (entry: Json) =>
+    (entry.request as { postData?: { text: string; _encoding?: string } }).postData!;
+  const utf16le = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+  /** A POST of `sent` (cut as `how`) answered with `reply`, both of their types. */
+  function exchange(
+    sent: Buffer,
+    sentType: string,
+    reply: string,
+    how: 'kept' | 'early' | 'whole' = 'whole',
+  ) {
+    return redact({
+      detail: detail({
+        summary: { ...detail().summary, method: 'POST' },
+        requestHeaders: [['content-type', sentType]],
+        responseHeaders: [['content-type', 'text/plain']],
+        requestBody: {
+          size: how === 'kept' ? sent.length + 10 : sent.length,
+          stored: sent.length,
+          ...(how === 'early' ? { incomplete: true } : {}),
+        },
+        responseBody: { size: reply.length, stored: reply.length },
+      }),
+      requestBody: body(sent),
+      responseBody: body(reply),
+    });
+  }
+  const echo = `you sent ${PASSWORD}`;
+
+  it.each(['kept', 'early'] as const)(
+    'reads a UTF-16 body %s after half a character, so its values are learned and hidden',
+    (how) => {
+      const whole = utf16le(`{"password":"${PASSWORD}","n":"x`);
+      const sent = whole.subarray(0, whole.length - 1);
+      const { entry } = exchange(sent, 'text/plain; charset=utf-16', echo, how);
+      expect(content(entry).text).toBe('you sent [redacted]');
+      const written = Buffer.from(post(entry).text, 'base64');
+      // The half character is written back after the text.
+      expect(written).toEqual(
+        Buffer.concat([
+          utf16le('{"password":"[redacted]","n":"'),
+          whole.subarray(whole.length - 2, whole.length - 1),
+        ]),
+      );
+    },
+  );
+
+  it('leaves the half off when a value hidden runs to the cut', () => {
+    const whole = utf16le(`{"password":"${PASSWORD}x`);
+    const sent = whole.subarray(0, whole.length - 1);
+    const { entry } = exchange(sent, 'text/plain; charset=utf-16', echo, 'kept');
+    expect(Buffer.from(post(entry).text, 'base64')).toEqual(utf16le('{"password":"[redacted]'));
+  });
+
+  it('learns from UTF-16 of a type that isn’t text, and still checks it as binary', () => {
+    // Its password is hidden where the response repeats it; the body itself is left out, as before.
+    const learned = exchange(utf16le(`{"password":"${PASSWORD}"}`), 'application/octet-stream', echo);
+    expect(content(learned.entry).text).toBe('you sent [redacted]');
+    expect(post(learned.entry).text).toBe('');
+    // With nothing in it, it's written as captured, unchecked.
+    const plain = exchange(utf16le('{"note":"nothing"}'), 'application/octet-stream', 'ok');
+    expect(post(plain.entry).text).toBe(post(plain.input).text);
+    expect([plain.notScanned, plain.leftOut]).toEqual([1, 0]);
+  });
+
+  it.each(['application/octet-stream', 'application/json'])(
+    'learns from a request body typed %s cut after half a UTF-16 character',
+    (type) => {
+      const whole = utf16le(`{"password":"${PASSWORD}","n":"x`);
+      const { entry } = exchange(whole.subarray(0, whole.length - 1), type, echo, 'kept');
+      expect(content(entry).text).toBe('you sent [redacted]');
+      // A text type's body is written redacted; another type's, which shows the password, is left out.
+      const written = Buffer.from(post(entry).text, 'base64');
+      expect(written.length > 0).toBe(type === 'application/json');
+      expect(written.includes(Buffer.from(PASSWORD, 'utf16le'))).toBe(false);
+    },
+  );
+
+  it.each(['utf-16', 'utf-16le', 'utf-16be'])(
+    'reads a UTF-8 body typed charset=%s as UTF-8 when it is, cut inside a character',
+    (charset) => {
+      for (const pad of ['', 'x']) {
+        const sent = Buffer.concat([
+          Buffer.from(`{"password":"${PASSWORD}","n":"${pad}`),
+          Buffer.from([0xc3]),
+        ]);
+        const { entry } = exchange(sent, `text/plain; charset=${charset}`, echo, 'kept');
+        expect(content(entry).text, `${charset} ${sent.length}`).toBe('you sent [redacted]');
+        expect(Buffer.from(post(entry).text, 'base64')).toEqual(
+          Buffer.concat([Buffer.from(`{"password":"[redacted]","n":"${pad}`), Buffer.from([0xc3])]),
+        );
+      }
+    },
+  );
+
+  it('reads big-endian UTF-16 cut after half a character', () => {
+    const whole = Buffer.concat([
+      Buffer.from([0xfe, 0xff]),
+      Buffer.from(`{"password":"${PASSWORD}","n":"x`, 'utf16le').swap16(),
+    ]);
+    const { entry } = exchange(
+      whole.subarray(0, whole.length - 1),
+      'text/plain; charset=utf-16',
+      echo,
+      'early',
+    );
+    expect(content(entry).text).toBe('you sent [redacted]');
+    const written = Buffer.from(post(entry).text, 'base64');
+    expect(written.includes(Buffer.from(PASSWORD, 'utf16le').swap16())).toBe(false);
+    expect(written.subarray(written.length - 1)).toEqual(whole.subarray(whole.length - 2, whole.length - 1));
+  });
+
+  it('reads whole UTF-8 with a NUL as Latin-1 for a text type, and as binary for another', () => {
+    const sent = Buffer.from(`{"password":"${PASSWORD}","n":"\u0000"}`);
+    const textType = exchange(sent, 'text/plain', echo);
+    expect(Buffer.from(post(textType.entry).text, 'base64').toString('latin1')).toBe(
+      '{"password":"[redacted]","n":"\u0000"}',
+    );
+    const other = exchange(sent, 'application/octet-stream', 'ok');
+    expect(post(other.entry).text).toBe('');
+    expect([other.notScanned, other.leftOut]).toEqual([1, 1]);
+  });
+
+  it('says nothing was checked in an encoded gRPC body written as text', () => {
+    const { entry } = exchange(Buffer.from('AAAAAAYKBGhpIQ=='), 'application/grpc-web-text', 'ok');
+    expect(entry._wirescryRedactions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ in: 'request.postData', notScanned: 'an encoded body' }),
+      ]),
+    );
+  });
+
+  it.each(['application/grpc', 'application/grpc+proto', 'application/grpc-web-text'])(
+    'reads a whole text body typed %s by the rules for text',
+    (type) => {
+      const { entry } = exchange(Buffer.from(`{"password":"${PASSWORD}"}`), type, echo);
+      expect(post(entry).text).toBe('{"password":"[redacted]"}');
+      expect(content(entry).text).toBe('you sent [redacted]');
+    },
+  );
+
+  it('keeps a UTF-16 body with nothing to hide, cut or whole, byte for byte', () => {
+    const whole = utf16le('{"note":"nothing","n":"x');
+    for (const [sent, how] of [
+      [whole, 'whole'],
+      [whole.subarray(0, whole.length - 1), 'kept'],
+    ] as const) {
+      const { entry, input, notScanned } = exchange(sent, 'text/plain; charset=utf-16', 'ok', how);
+      expect(post(entry).text).toBe(post(input).text);
+      expect(notScanned).toBe(0);
+    }
+  });
+
+  it('doesn’t read half a UTF-16 character off a body that isn’t cut', () => {
+    // Whole but odd: not UTF-16 it can write back, so left to the binary checks.
+    const whole = utf16le(`{"password":"${PASSWORD}"}`);
+    const sent = whole.subarray(0, whole.length - 1);
+    const { entry, notScanned, leftOut } = exchange(sent, 'text/plain; charset=utf-16', 'ok');
+    // Left out: its bytes show the password.
+    expect(post(entry).text).toBe('');
+    expect([notScanned, leftOut]).toEqual([1, 1]);
+  });
+
+  it('leaves out UTF-16 whose bytes still show a known value in plain ASCII', () => {
+    // Read as UTF-16, the token's ASCII bytes are other characters, so only the bytes show it.
+    const bytes = Buffer.concat([utf16le('note '), Buffer.from(BEARER), Buffer.from(' end', 'utf16le')]);
+    const { entry, leftOut } = redact({
+      detail: detail({
+        requestHeaders: [['authorization', `Bearer ${BEARER}`]],
+        responseHeaders: [['content-type', 'text/plain; charset=utf-16']],
+        responseBody: { size: bytes.length, stored: bytes.length },
+      }),
+      requestBody: null,
+      responseBody: body(bytes),
+    });
+    expect(content(entry).text).toBeUndefined();
+    expect(leftOut).toBe(1);
+  });
+
+  it('still leaves binary of a type that isn’t text to the binary checks', () => {
+    // NULs in no UTF-16 pattern: not text.
+    const binary = Buffer.from([0x00, 0x00, 0x05, 0x0a, 0x03, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00]);
+    const { entry, input, notScanned, leftOut } = exchange(binary, 'application/grpc', 'ok');
+    expect(post(entry).text).toBe(post(input).text);
+    expect([notScanned, leftOut]).toEqual([1, 0]);
+  });
+});
+
 describe('which bodies were cut, in a redacted file', () => {
   it('keeps the mark, true or nothing, and nothing else from it', () => {
     const marked = (mark: unknown) => {

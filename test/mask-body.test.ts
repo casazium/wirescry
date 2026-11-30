@@ -197,10 +197,21 @@ describe('maskBytes: UTF-16 without a BOM, and text it can’t read', () => {
     expect(maskBytes(odd, 'text/plain; charset=utf-16le', false, new KnownValues())).toEqual({
       hidden: HIDDEN_UNREADABLE,
     });
-    // UTF-16 with no order to be found.
-    expect(
-      maskBytes(Buffer.from(`password=${PASSWORD}`), 'text/plain; charset=utf-16', false, new KnownValues()),
-    ).toEqual({
+  });
+
+  it('reads valid UTF-8 as UTF-8 when only its charset says UTF-16', () => {
+    // No BOM and no NUL: the charset is wrong, as it often is.
+    for (const charset of ['utf-16', 'utf-16le', 'utf-16be']) {
+      for (const text of [`password=${PASSWORD}`, `password=${PASSWORD}x`]) {
+        const out = maskBytes(Buffer.from(text), `text/plain; charset=${charset}`, false, new KnownValues());
+        expect('bytes' in out && Buffer.from(out.bytes).toString(), `${charset} ${text.length}`).toBe(
+          `password=${'*'.repeat(text.length - 9)}`,
+        );
+      }
+    }
+    // With a BOM, or NULs, it's UTF-16 or nothing.
+    const bom = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`password=${PASSWORD}`)]);
+    expect(maskBytes(bom, 'text/plain; charset=utf-16', false, new KnownValues())).toEqual({
       hidden: HIDDEN_UNREADABLE,
     });
   });
