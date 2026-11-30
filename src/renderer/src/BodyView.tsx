@@ -111,15 +111,19 @@ function FormattedCode({
 export function BodyView({
   content,
   held,
+  noun = 'body',
   format,
   onSave,
 }: {
   content: BodyContent;
+  /** What it is, for the note when `held` is `left`. */
+  noun?: 'body' | 'message';
   /**
    * With Hide Secrets on: held back, as it may show a value learned since it was masked
-   * (`checking`), or one Wirescry couldn't hide in it (`left`). The chosen view is kept for after.
+   * (`checking`), one Wirescry couldn't hide in it (`left`), or because it couldn't be checked again
+   * (`unchecked`). The chosen view is kept for after.
    */
-  held?: 'checking' | 'left';
+  held?: 'checking' | 'left' | 'unchecked';
   format: () => Promise<FormattedBody>;
   /** Saves the whole body to a file; resolves with what to tell the user. Absent when it can't be saved. */
   onSave?: () => Promise<string | undefined>;
@@ -260,9 +264,11 @@ export function BodyView({
         </div>
         {held === 'left' ? (
           <p className="note">
-            This body holds a value Wirescry knows but couldn’t hide in it. Turn off View › Hide Secrets to
+            This {noun} holds a value Wirescry knows but couldn’t hide in it. Turn off View › Hide Secrets to
             see it.
           </p>
+        ) : held === 'unchecked' ? (
+          <p className="note">Couldn’t check this {noun} for secrets.</p>
         ) : (
           <p className="muted">Hiding secrets…</p>
         )}

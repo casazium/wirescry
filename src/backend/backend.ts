@@ -26,6 +26,7 @@ import type {
   SseEventsView,
   WebSocketMessages,
 } from '../shared/api';
+import { MAX_INDICES } from '../shared/api';
 import { startApiServer, type CommandContext } from './api';
 import {
   harEntry,
@@ -61,8 +62,31 @@ import type { SseItem } from '../shared/sse';
 /** A new token for the MCP server: 32 random bytes, base64url (43 characters). */
 const newMcpToken = (): string => randomBytes(32).toString('base64url');
 
+/**
+ * A window's `indices`: with `mask` and without `after`, 1 to MAX_INDICES whole numbers, 0 or more,
+ * each larger than the one before.
+ */
+function checkIndices(command: { indices?: unknown; after?: unknown; mask?: unknown }): number[] {
+  const { indices } = command;
+  if (command.mask !== true) throw new Error('indices are only for masked entries');
+  if (command.after !== undefined) throw new Error('give indices or after, not both');
+  if (!Array.isArray(indices) || indices.length === 0 || indices.length > MAX_INDICES) {
+    throw new Error(`indices must be a list of 1 to ${MAX_INDICES}`);
+  }
+  let last = -1;
+  for (const index of indices as unknown[]) {
+    if (typeof index !== 'number' || !Number.isSafeInteger(index) || index <= last) {
+      throw new Error('indices must be whole numbers, 0 or more, each larger than the one before');
+    }
+    last = index;
+  }
+  return indices as number[];
+}
+
 /** Earlier messages or events taught again, at most, when the mask worker lost a stream's. */
 const MAX_REPLAYED = 2_000;
+/** Messages taught to the worker per job when a stream is taught again from the start. */
+const TAUGHT_PER_JOB = 500;
 import { redactBody } from '../shared/redact-body';
 import { HybridBodyStore } from './body-store';
 import { detectBrowsers, launchChromium } from './browsers';
@@ -1095,6 +1119,100 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     return assembleEvents(view, answer, sweepText);
   };
 
+  /**
+   * Messages shown in the window, masked again with what their stream knows now (the window learned
+   * more since they were masked). If the worker lost the stream, every kept message is taught again
+   * first, from the oldest kept to the newest, a page at a time: a value taught by any of them must
+   * be hidden in the asked ones too. Lost again, or failed: each is hidden as not checked. Never an
+   * agent's. (One taught only by a message no longer kept can't be: the window keeps what it shows
+   * when an answer hides less.)
+   */
+  const maskedMessagesAgain = async (
+    exchange: ExchangeDetail,
+    page: WebSocketMessages,
+  ): Promise<WebSocketMessages> => {
+    if (page.messages.length === 0) return page;
+    const id = exchange.summary.id;
+    let answer: MessagesAnswer | undefined;
+    try {
+      answer = await messagesJob(exchange, page.messages, false, false);
+      if (!('failed' in answer) && answer.lost) {
+        let taught: MessagesAnswer | undefined;
+        for (let after = -1, fresh = true; ; fresh = false) {
+          const kept = websockets.get(id, after, TAUGHT_PER_JOB).messages;
+          if (kept.length === 0) break;
+          taught = await messagesJob(exchange, kept, fresh, false);
+          // Failed, or lost partway (the worker restarted): not all taught, so none shown.
+          if ('failed' in taught || (!fresh && taught.lost)) break;
+          after = kept.at(-1)!.index;
+        }
+        if (taught && 'failed' in taught) answer = taught;
+        else if (taught && !taught.lost) answer = await messagesJob(exchange, page.messages, false, false);
+        else answer = undefined;
+        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
+      }
+    } catch (error) {
+      if (error instanceof Superseded) throw error;
+      answer = undefined;
+    }
+    return assembleMessages(page, answer);
+  };
+
+  /** Items shown in the window, masked again: as maskedMessagesAgain, for an event stream. */
+  const maskedEventsAgain = async (exchange: ExchangeDetail, view: SseEventsView): Promise<SseEventsView> => {
+    if (view.items.length === 0) return assembleEvents(view, undefined, sweepText);
+    const id = exchange.summary.id;
+    const run = (items: SseItem[], fromStart: boolean) => eventsJob(exchange, view, items, fromStart, false);
+    let answer: EventsAnswer | undefined;
+    try {
+      answer = await run(view.items, false);
+      if (!('failed' in answer) && answer.lost) {
+        // Everything kept, read through to the end (eventsByIndex has usually just done so).
+        let kept = await sse.read(id, 0);
+        while (kept?.more && kept.serial === view.serial) kept = await sse.read(id, 0);
+        if (!kept || kept.serial !== view.serial) {
+          answer = undefined;
+        } else {
+          const taught = await run(kept.items.slice(-MAX_REPLAYED), true);
+          answer = 'failed' in taught ? taught : await run(view.items, false);
+          if (!('failed' in answer) && answer.lost) answer = undefined;
+        }
+      }
+    } catch (error) {
+      if (error instanceof Superseded) throw error;
+      answer = undefined;
+    }
+    return assembleEvents(view, answer, sweepText);
+  };
+
+  /**
+   * An event stream's items with these indices, read through to the end of what's kept (a dropped
+   * cursor reads from the start, a few MB a look). Asked ones it no longer keeps are `gone`. A
+   * replaced body answers with its new serial and no items: those indices are another body's.
+   */
+  const eventsByIndex = async (id: string, indices: number[]): Promise<SseEventsView | null> => {
+    const wanted = new Set(indices);
+    const found = new Map<number, SseItem>();
+    let view = await sse.read(id, indices[0]! - 1);
+    if (!view) return null;
+    const first = view.serial;
+    for (;;) {
+      for (const item of view.items) if (wanted.has(item.index)) found.set(item.index, item);
+      if (!view.more) break;
+      const next: SseEventsView | null = await sse.read(id, indices[0]! - 1);
+      if (!next || next.serial !== first) return next && { ...next, items: [] };
+      view = next;
+    }
+    const { more: _more, ...rest } = view;
+    void _more;
+    const gone = indices.filter((i) => !found.has(i) && i <= view!.total);
+    return {
+      ...rest,
+      items: indices.flatMap((i) => found.get(i) ?? []),
+      ...(gone.length > 0 ? { gone } : {}),
+    };
+  };
+
   // ---------------------------------------------------------------- MCP server for AI agents
 
   /** What the MCP tools read: masked, through the mask worker as an agent's jobs (reader.ts). */
@@ -1972,17 +2090,29 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
       case 'getSseEvents': {
         const exchange = store.get(command.exchangeId);
         if (!exchange) throw new Error('Exchange not found');
-        if (!Number.isSafeInteger(command.after) || command.after < 0) {
+        if (command.indices !== undefined) {
+          const indices = checkIndices(command);
+          const view = await eventsByIndex(command.exchangeId, indices);
+          if (!view) return null;
+          return maskedEventsAgain(exchange, view);
+        }
+        const after = command.after;
+        if (after === undefined || !Number.isSafeInteger(after) || after < 0) {
           throw new Error('after must be a whole number, 0 or more');
         }
-        const view = await sse.read(command.exchangeId, command.after);
+        const view = await sse.read(command.exchangeId, after);
         if (command.mask !== true || !view) return view;
         // Read from the start: the stream's learned values start afresh too.
-        return maskedEvents(exchange, view, command.after === 0);
+        return maskedEvents(exchange, view, after === 0);
       }
       case 'getWebSocketMessages': {
         const exchange = store.get(command.exchangeId);
         if (!exchange) throw new Error('Exchange not found');
+        if (command.indices !== undefined) {
+          const indices = checkIndices(command);
+          // One below `dropped` is gone for good: messages go only from the start.
+          return maskedMessagesAgain(exchange, websockets.pick(command.exchangeId, indices));
+        }
         const result: WebSocketMessages = websockets.get(command.exchangeId, command.after);
         if (command.mask !== true) return result;
         return maskedMessages(exchange, result, command.after === undefined || command.after < 0);

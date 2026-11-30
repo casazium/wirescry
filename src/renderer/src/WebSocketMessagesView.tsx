@@ -9,7 +9,10 @@ import type {
 import type { Command } from './api-client';
 import { BodyView } from './BodyView';
 import { base64ToBytes, bytesToText, formatBytes, looksLikeText } from './bytes';
+import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
+import type { EntryText } from './stream-remask';
+import { useStreamRemask } from './useStreamRemask';
 
 /** The UI keeps at most this many messages per connection; older ones are still in the backend. */
 const MAX_SHOWN = 2000;
@@ -46,14 +49,68 @@ function parsesAsJson(text: string): boolean {
 const NOT_FORMATTED: () => Promise<FormattedBody> = () =>
   Promise.resolve({ ok: false, reason: 'not available for WebSocket messages' });
 
+/** A message from the backend as shown: masked (its text from the backend), or as it is. */
+function shownMessage(m: WebSocketMessages['messages'][number], hideSecrets: boolean): Message {
+  // Masked: its text from the backend, never the bytes (which have secrets overwritten).
+  if (hideSecrets) {
+    const masked = m.masked ?? { hidden: 'Couldn’t check this message for secrets.' };
+    // Binary shows as binary, as it does with the switch off; BodyView has the text.
+    const text =
+      m.isBinary || 'hidden' in masked || masked.text === undefined
+        ? undefined
+        : looksLikeText(masked.text.replace(/^\uFEFF/, ''));
+    return { ...m, masked, ...(text !== undefined ? { text } : {}) };
+  }
+  const text = m.isBinary ? undefined : bytesToText(base64ToBytes(m.base64));
+  return { ...m, text };
+}
+
+/** Bytes in base64 text, worked out without decoding it. */
+function base64Length(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return (base64.length / 4) * 3 - padding;
+}
+
+/** What of a masked message is shown, for looking a new value up in (stream-remask.ts). */
+function shownText(m: Message): EntryText {
+  const masked = m.masked;
+  if (!masked || 'hidden' in masked) return { kind: 'none' };
+  // Shown as text only when it reads as text; otherwise as bytes, in the Hex view.
+  if (masked.text !== undefined) {
+    return { kind: 'text', text: masked.text, cut: base64Length(m.base64) < m.size };
+  }
+  // One character per byte.
+  const bytes = atob(m.base64);
+  // Text the backend read in another encoding: UTF-16's NULs can't be read here.
+  if (!masked.binary && bytes.includes('\0')) return { kind: 'unknown' };
+  return { kind: 'bytes', text: bytes };
+}
+
+/**
+ * Whether an answer asked for again hides less than the message shown: a span hidden before that
+ * isn't inside one hidden now. It happens when the worker lost what the stream's earlier messages
+ * taught and couldn't be taught them all again.
+ */
+function hidesLess(shown: Message, answer: Message): boolean {
+  const before = shown.masked;
+  const now = answer.masked;
+  if (!before || 'hidden' in before || !now || 'hidden' in now) return false;
+  return before.ranges.some(([start, end]) => !now.ranges.some(([s, e]) => s <= start && end <= e));
+}
+
 /** Live list of a WebSocket connection's messages, with the selected message's content. */
 export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props): React.JSX.Element {
   // Read once: the view is mounted afresh when the switch changes (DetailPane keys it), so nothing
   // fetched one way is shown the other.
   const [hideSecrets] = useState(useContext(SecretsHidden));
   const masking = useContext(KnownSecrets);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [dropped, setDropped] = useState(0);
+  const [messages, setMessagesState] = useState<Message[]>([]);
+  // The list as last set, for answers to read at once (an answer replaces only what's still there).
+  const list = useRef<Message[]>([]);
+  const setMessages = (next: Message[]): void => {
+    list.current = next;
+    setMessagesState(next);
+  };
   const [error, setError] = useState<string>();
   const [direction, setDirection] = useState<Direction>('all');
   const [search, setSearch] = useState('');
@@ -64,12 +121,60 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
   const lastIndex = useRef(-1);
   const loading = useRef(false);
 
+  // With the switch on: messages a value learned since they were masked may show in are held back
+  // and asked for again by index (useStreamRemask).
+  const again = async (indices: number[], asked: Asked): Promise<boolean> => {
+    const remask = remasking.remask!;
+    let result: WebSocketMessages;
+    try {
+      result = (await send({
+        command: 'getWebSocketMessages',
+        exchangeId,
+        indices,
+        mask: true,
+      })) as WebSocketMessages;
+    } catch {
+      // Still held; asked for again later.
+      remask.failed(indices);
+      return false;
+    }
+    // Messages go only from the start: one below `dropped` is gone for good.
+    const gone = new Set(indices.filter((i) => i < result.dropped));
+    const answers = new Map<number, Message>();
+    for (const m of result.messages) {
+      // Couldn't be checked this time: still held, asked for again.
+      if (m.masked && 'hidden' in m.masked && m.masked.again) continue;
+      answers.set(m.index, shownMessage(m, true));
+    }
+    const next = list.current.flatMap((m) => {
+      if (gone.has(m.index)) return [];
+      const answer = answers.get(m.index);
+      if (!answer) return [m];
+      // Hides less than what's shown: what's shown stays, held as left.
+      if (hidesLess(m, answer)) {
+        remask.keepLeft(m.index);
+        return [m];
+      }
+      remask.put(m.index, shownText(answer), asked, true);
+      return [answer];
+    });
+    remask.drop(gone);
+    remask.failed(indices.filter((i) => !gone.has(i) && !answers.has(i)));
+    setMessages(next);
+    remasking.changed();
+    return answers.size > 0 || gone.size > 0;
+  };
+  const remasking = useStreamRemask({ hideSecrets, masking, again });
+  const { remask, askedNow, changed } = remasking;
+
   // Fetch messages newer than the last one we have whenever the count goes up. A count that
   // rises while a fetch is out is fetched once that one's messages are in. (DetailPane gives
   // each connection its own view, so an answer is never for another connection.)
   useEffect(() => {
     if (loading.current || messageCount <= lastIndex.current + 1) return;
     loading.current = true;
+    // The values known as it's sent: what its messages are masked with, at most.
+    const asked = hideSecrets ? askedNow() : undefined;
     send({
       command: 'getWebSocketMessages',
       exchangeId,
@@ -79,24 +184,19 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
       (value) => {
         loading.current = false;
         const result = value as WebSocketMessages;
-        const added: Message[] = result.messages.map((m) => {
-          // Masked: its text from the backend, never the bytes (which have secrets overwritten).
-          if (hideSecrets) {
-            const masked = m.masked ?? { hidden: 'Couldn’t check this message for secrets.' };
-            // Binary shows as binary, as it does with the switch off; BodyView has the text.
-            const text =
-              m.isBinary || 'hidden' in masked || masked.text === undefined
-                ? undefined
-                : looksLikeText(masked.text.replace(/^\uFEFF/, ''));
-            return { ...m, masked, ...(text !== undefined ? { text } : {}) };
-          }
-          const text = m.isBinary ? undefined : bytesToText(base64ToBytes(m.base64));
-          return { ...m, text };
-        });
+        const added: Message[] = result.messages.map((m) => shownMessage(m, hideSecrets));
         const last = added.at(-1);
         if (last) lastIndex.current = last.index;
-        setDropped(result.dropped);
-        setMessages((current) => [...current, ...added].slice(-MAX_SHOWN));
+        const all = [...list.current, ...added];
+        const kept = all.slice(-MAX_SHOWN);
+        if (remask && asked) {
+          remask.drop(all.slice(0, all.length - kept.length).map((m) => m.index));
+          const first = kept[0]?.index ?? 0;
+          for (const m of added) if (m.index >= first) remask.put(m.index, shownText(m), asked);
+          // One may be held: asked for again.
+          changed();
+        }
+        setMessages(kept);
         // Look again, for any that arrived meanwhile; only after new ones, so it can't loop.
         if (added.length > 0) setFetches((n) => n + 1);
       },
@@ -106,7 +206,14 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
         setError(e.message);
       },
     );
-  }, [exchangeId, messageCount, send, fetches, hideSecrets]);
+  }, [exchangeId, messageCount, send, fetches, hideSecrets, remask, askedNow, changed]);
+
+  // Why a message isn't shown for now: held back while a value learned since it was masked may
+  // show in it, or while the window doesn't have every value (as headers and bodies are).
+  const heldAs = (m: Message): 'checking' | 'left' | 'unchecked' | undefined => {
+    if (!remask || !m.masked || 'hidden' in m.masked) return undefined;
+    return masking.covered ? remask.heldAs(m.index) : 'checking';
+  };
 
   const shown = useMemo(() => {
     const words = search.toLowerCase().split(/\s+/).filter(Boolean);
@@ -114,10 +221,14 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
       if (direction === 'sent' && !m.fromClient) return false;
       if (direction === 'received' && m.fromClient) return false;
       if (words.length === 0) return true;
+      // A held message never matches: a search mustn't tell which one holds a secret.
+      if (heldAs(m)) return false;
       const text = (m.text ?? '').toLowerCase();
       return words.every((w) => text.includes(w));
     });
-  }, [messages, direction, search]);
+    // heldAs reads the remask state, which its `changes` and `masking.covered` stand for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, direction, search, remask?.changes, masking.covered, remask]);
 
   // Follow the newest message, not the count: once the list is full, the count stays the same.
   const newest = shown.at(-1)?.index;
@@ -127,18 +238,25 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
   }, [newest]);
 
   const current = messages.find((m) => m.index === selected);
-  const content: BodyContent | undefined = current && {
-    base64: current.base64,
-    size: current.size,
-    contentType: current.isBinary
-      ? 'application/octet-stream'
-      : current.text !== undefined && /^\s*[[{]/.test(current.text) && parsesAsJson(current.text)
-        ? 'application/json'
-        : 'text/plain',
-    truncated: base64ToBytes(current.base64).length < current.size,
-    ...(current.masked ? { masked: current.masked } : {}),
-  };
-  const hidden = dropped + Math.max(0, messageCount - dropped - messages.length);
+  // One object per message, so the detail keeps its view while the list redraws.
+  const content: BodyContent | undefined = useMemo(
+    () =>
+      current && {
+        base64: current.base64,
+        size: current.size,
+        contentType: current.isBinary
+          ? 'application/octet-stream'
+          : current.text !== undefined && /^\s*[[{]/.test(current.text) && parsesAsJson(current.text)
+            ? 'application/json'
+            : 'text/plain',
+        truncated: base64ToBytes(current.base64).length < current.size,
+        ...(current.masked ? { masked: current.masked } : {}),
+      },
+    [current],
+  );
+  const currentHeld = current && heldAs(current);
+  // Those not in the list: dropped by the backend, trimmed here, or gone when asked for again.
+  const hidden = Math.max(0, messageCount - messages.length);
 
   return (
     <section className="ws">
@@ -197,9 +315,15 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
             <span className="ws-preview">
               {m.masked && 'hidden' in m.masked
                 ? `Hidden: ${m.masked.hidden}`
-                : m.isBinary || m.text === undefined
-                  ? `Binary, ${formatBytes(m.size)}`
-                  : m.text.slice(0, 200)}
+                : heldAs(m) === 'checking'
+                  ? 'Hiding secrets…'
+                  : heldAs(m) === 'left'
+                    ? 'Hidden: it holds a value Wirescry knows but couldn’t hide in it.'
+                    : heldAs(m) === 'unchecked'
+                      ? 'Hidden: Couldn’t check this message for secrets.'
+                      : m.isBinary || m.text === undefined
+                        ? `Binary, ${formatBytes(m.size)}`
+                        : m.text.slice(0, 200)}
             </span>
             <span className="ws-size">{formatBytes(m.size)}</span>
             <span className="ws-time">{formatTime(m.time)}</span>
@@ -209,7 +333,13 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
       </div>
       {content && (
         <div className="ws-detail">
-          <BodyView key={current!.index} content={content} format={NOT_FORMATTED} />
+          <BodyView
+            key={current!.index}
+            content={content}
+            format={NOT_FORMATTED}
+            held={currentHeld}
+            noun="message"
+          />
         </div>
       )}
     </section>

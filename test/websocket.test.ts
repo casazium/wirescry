@@ -61,6 +61,22 @@ describe('WebSocketStore', () => {
     expect(store.get('b').messages).toHaveLength(1);
   });
 
+  it('picks messages by index, in order, leaving out those it no longer keeps and those not yet seen', () => {
+    const store = new WebSocketStore({ maxTotalBytes: 12 });
+    for (const t of ['m0', 'm1', 'm2', 'm3', 'm4', 'm5', 'm6']) store.add('a', msg(t));
+    // 14 bytes: m0 is dropped to stay within 12.
+    expect(store.get('a')).toMatchObject({ dropped: 1, total: 7 });
+    const picked = store.pick('a', [0, 2, 5, 6, 7, 99]);
+    expect(picked.messages.map((m) => [m.index, Buffer.from(m.base64, 'base64').toString()])).toEqual([
+      [2, 'm2'],
+      [5, 'm5'],
+      [6, 'm6'],
+    ]);
+    expect(picked).toMatchObject({ dropped: 1, total: 7 });
+    expect(store.pick('a', []).messages).toEqual([]);
+    expect(store.pick('nope', [0])).toEqual({ messages: [], dropped: 0, total: 0 });
+  });
+
   it('forgets a deleted connection, and its bytes', () => {
     const store = new WebSocketStore();
     store.add('a', msg('abc'));

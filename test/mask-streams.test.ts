@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { assembleEvents, assembleMessages, MESSAGE_NOT_CHECKED } from '../src/backend/mask-streams';
-import { EVENT_FAILED } from '../src/backend/mask-body';
+import { EVENT_FAILED, MESSAGE_FAILED } from '../src/backend/mask-body';
 import type { SseEventsView, WebSocketMessages } from '../src/shared/api';
 
 const SECRET = 'Q2xA9fK3' + 'mZ7pL1sW8eR4tY6u';
@@ -37,6 +37,20 @@ describe('assembleMessages', () => {
       masked: { text: 'a [redacted]', full: true },
     });
     expect(out.messages[1]).toMatchObject({ index: 1, base64: '', masked: { hidden: 'nope' } });
+    // Hidden for what's in it: final, not to be asked for again.
+    expect(out.messages[1]!.masked).not.toHaveProperty('again');
+  });
+
+  it('marks a message the worker couldn’t mask (it threw) as one to ask for again, and no other', () => {
+    const out = assembleMessages(page, {
+      messages: [{ hidden: MESSAGE_FAILED }, { hidden: 'This message isn’t text and holds a known value.' }],
+      full: false,
+      lost: false,
+    });
+    expect(out.messages.map((m) => m.masked)).toEqual([
+      { hidden: MESSAGE_FAILED, again: true },
+      { hidden: 'This message isn’t text and holds a known value.' },
+    ]);
   });
 
   it('hides every message when checking failed, or nothing came back', () => {
@@ -44,8 +58,10 @@ describe('assembleMessages', () => {
       const out = assembleMessages(page, answer);
       expect(out.messages.every((m) => m.base64 === '' && m.masked && 'hidden' in m.masked)).toBe(true);
     }
+    // Checking failed, not what's in them: asking again may show them.
     expect(assembleMessages(page, { failed: 'took too long' }).messages[0]!.masked).toEqual({
       hidden: 'took too long',
+      again: true,
     });
   });
 
@@ -53,8 +69,8 @@ describe('assembleMessages', () => {
     for (const messages of [[ok('x', 'x')], [ok('x', 'x'), ok('y', 'y'), ok('z', 'z')]]) {
       const out = assembleMessages(page, { messages, full: false, lost: false });
       expect(out.messages.map((m) => m.masked)).toEqual([
-        { hidden: MESSAGE_NOT_CHECKED },
-        { hidden: MESSAGE_NOT_CHECKED },
+        { hidden: MESSAGE_NOT_CHECKED, again: true },
+        { hidden: MESSAGE_NOT_CHECKED, again: true },
       ]);
     }
   });
@@ -69,8 +85,8 @@ describe('assembleMessages', () => {
       lost: false,
     });
     expect(out.messages.map((m) => [m.base64, m.masked])).toEqual([
-      ['', { hidden: MESSAGE_NOT_CHECKED }],
-      ['', { hidden: MESSAGE_NOT_CHECKED }],
+      ['', { hidden: MESSAGE_NOT_CHECKED, again: true }],
+      ['', { hidden: MESSAGE_NOT_CHECKED, again: true }],
     ]);
   });
   it('hides a message with no answer in its place, or a hidden one without a reason', () => {
@@ -80,8 +96,8 @@ describe('assembleMessages', () => {
       lost: false,
     });
     expect(out.messages.map((m) => [m.base64, m.masked])).toEqual([
-      ['', { hidden: MESSAGE_NOT_CHECKED }],
-      ['', { hidden: MESSAGE_NOT_CHECKED }],
+      ['', { hidden: MESSAGE_NOT_CHECKED, again: true }],
+      ['', { hidden: MESSAGE_NOT_CHECKED, again: true }],
     ]);
   });
 });
@@ -106,6 +122,7 @@ describe('assembleEvents', () => {
     ];
     const out = assembleEvents(view, { items, full: true, lost: false }, sweep);
     expect(out).toMatchObject({ items, problem: 'stopped at password=[redacted]', full: true });
+    expect(out.items.some((item) => 'unchecked' in item)).toBe(false);
   });
 
   it('marks every item when checking failed, nothing came back, or the items don’t match', () => {
@@ -128,8 +145,8 @@ describe('assembleEvents', () => {
       const out = assembleEvents(view, answer, sweep);
       expect(JSON.stringify(out)).not.toContain(SECRET);
       expect(out.items).toEqual([
-        { kind: 'event', index: 1, type: '[redacted]', data: EVENT_FAILED },
-        { kind: 'comment', index: 2, text: EVENT_FAILED },
+        { kind: 'event', index: 1, type: '[redacted]', data: EVENT_FAILED, unchecked: true },
+        { kind: 'comment', index: 2, text: EVENT_FAILED, unchecked: true },
       ]);
       expect(out.full).toBeUndefined();
     }
