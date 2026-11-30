@@ -824,7 +824,7 @@ export function assignmentSpans(text: string, cut = false): Span[] {
     // written back quoted so the JSON stays valid; after a single-quoted one, as it is.
     const scalar =
       match[1] !== ''
-        ? /^-?(?:0|[1-9]\d{0,62})(?:\.\d{1,63})?(?:[eE][+-]?\d{1,4})?(?=\s{0,8}(?:[,}\]]|$))/.exec(
+        ? /^-?(?:0|[1-9]\d{0,62})(?:\.\d{1,63})?(?:[eE][+-]?\d{1,4})?(?=\s{0,8}(?:[,}\]]|$)|[ \t]{0,8}\r?\n)/.exec(
             text.slice(from, from + 160),
           )
         : null;
@@ -1944,9 +1944,17 @@ function multipartSpans(
   return spans;
 }
 
-/** Spans of each line, JSON lines as JSON and the rest as text: for NDJSON and event streams. */
+/**
+ * Spans of each line, JSON lines as JSON and the rest as text: for NDJSON and event streams. The
+ * lines that aren't JSON are read as text in one pass, as a text body is read, with the JSON lines
+ * blanked so they aren't read as text and every position stays put. A pass for each line took
+ * seconds on many short lines.
+ */
 function lineSpans(text: string, known: KnownValues | undefined, valueOf: (line: string) => number): Span[] {
   const spans: Span[] = [];
+  // Where the JSON lines are, to blank them for the text pass, and whether any other line has text.
+  const jsonLines: Array<[number, number]> = [];
+  let other = false;
   let at = 0;
   while (at <= text.length) {
     let end = text.indexOf('\n', at);
@@ -1955,12 +1963,27 @@ function lineSpans(text: string, known: KnownValues | undefined, valueOf: (line:
     const from = valueOf(line);
     const value = from >= 0 ? line.slice(from) : '';
     const json = from >= 0 && /^\s*[[{]/.test(value) ? jsonSpans(value, known) : undefined;
-    const inLine = json
-      ? json.map((s) => ({ ...s, start: s.start + from, end: s.end + from }))
-      : plainSpans(line, known, true);
-    for (const span of inLine) spans.push({ ...span, start: at + span.start, end: at + span.end });
+    if (json) {
+      jsonLines.push([at, end]);
+      for (const span of json)
+        spans.push({ ...span, start: at + from + span.start, end: at + from + span.end });
+    } else if (!other && /\S/.test(line)) other = true;
     at = end + 1;
   }
+  // Only JSON lines and blank ones: nothing for the text rules.
+  if (!other) return spans;
+  let rest = text;
+  if (jsonLines.length > 0) {
+    const parts: string[] = [];
+    let from = 0;
+    for (const [start, end] of jsonLines) {
+      parts.push(text.slice(from, start), ' '.repeat(end - start));
+      from = end;
+    }
+    parts.push(text.slice(from));
+    rest = parts.join('');
+  }
+  for (const span of plainSpans(rest, known, true)) spans.push(span);
   return spans;
 }
 
@@ -2246,6 +2269,12 @@ function kindSpans(
         if (cut) return cutJsonSpans(text, known);
         const json = prefixedJsonSpans(text, known);
         if (json) return json;
+        // Not one document: JSON written one object per line, say, or text that only starts like
+        // JSON (with `f`, `w` or `)`). Read as text, as before, and each JSON line as JSON too, so
+        // what a line names only by its place is hidden.
+        const spans = plainSpans(text, known, true);
+        for (const span of lineSpans(text, known, () => 0)) spans.push(span);
+        return spans;
       }
       return plainSpans(text, known, true);
   }
