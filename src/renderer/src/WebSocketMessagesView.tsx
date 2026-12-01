@@ -11,7 +11,7 @@ import { BodyView } from './BodyView';
 import { base64ToBytes, bytesToText, formatBytes, looksLikeText } from './bytes';
 import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
-import type { EntryText } from './stream-remask';
+import type { EntryText, StreamCovered } from './stream-remask';
 import { useStreamRemask } from './useStreamRemask';
 
 /** The UI keeps at most this many messages per connection; older ones are still in the backend. */
@@ -69,6 +69,11 @@ function shownMessage(m: WebSocketMessages['messages'][number], hideSecrets: boo
 function base64Length(base64: string): number {
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
   return (base64.length / 4) * 3 - padding;
+}
+
+/** Which of the stream's values an answer's messages were masked with (stream-remask.ts). */
+function coveredBy(result: WebSocketMessages): StreamCovered | undefined {
+  return result.learned && { id: result.learned.id, covered: result.learned.covered };
 }
 
 /** What of a masked message is shown, for looking a new value up in (stream-remask.ts). */
@@ -132,12 +137,16 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
         exchangeId,
         indices,
         mask: true,
+        learnedSince: remask.learnAsk(),
       })) as WebSocketMessages;
     } catch {
       // Still held; asked for again later.
       remask.failed(indices);
       return false;
     }
+    // What the stream taught, before the answers are put: they were masked with it.
+    remask.learn(result.learned);
+    const stream = coveredBy(result);
     // Messages go only from the start: one below `dropped` is gone for good.
     const gone = new Set(indices.filter((i) => i < result.dropped));
     const answers = new Map<number, Message>();
@@ -155,7 +164,7 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
         remask.keepLeft(m.index);
         return [m];
       }
-      remask.put(m.index, shownText(answer), asked, true);
+      remask.put(m.index, shownText(answer), asked, stream, true);
       return [answer];
     });
     remask.drop(gone);
@@ -175,11 +184,13 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
     loading.current = true;
     // The values known as it's sent: what its messages are masked with, at most.
     const asked = hideSecrets ? askedNow() : undefined;
+    const learnedSince = remask?.learnAsk();
     send({
       command: 'getWebSocketMessages',
       exchangeId,
       after: lastIndex.current,
       ...(hideSecrets ? { mask: true } : {}),
+      ...(learnedSince ? { learnedSince } : {}),
     }).then(
       (value) => {
         loading.current = false;
@@ -191,8 +202,11 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
         const kept = all.slice(-MAX_SHOWN);
         if (remask && asked) {
           remask.drop(all.slice(0, all.length - kept.length).map((m) => m.index));
+          // What the stream taught, before the new messages are put: they were masked with it.
+          remask.learn(result.learned);
+          const stream = coveredBy(result);
           const first = kept[0]?.index ?? 0;
-          for (const m of added) if (m.index >= first) remask.put(m.index, shownText(m), asked);
+          for (const m of added) if (m.index >= first) remask.put(m.index, shownText(m), asked, stream);
           // One may be held: asked for again.
           changed();
         }

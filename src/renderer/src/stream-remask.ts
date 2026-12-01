@@ -21,6 +21,7 @@
  * - More text times values than a few milliseconds' worth is looked up in slices, off the render
  *   path, with every entry held meanwhile.
  */
+import type { LearnedSince, StreamLearned } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
 import { KnownValues } from '../../shared/redact-body';
 import type { Asked } from './remask';
@@ -115,6 +116,11 @@ export function mayShow(entry: EntryText, batch: Batch): boolean {
   return entry.kind === 'text' && entry.cut && batch.set.cutTail(text).length > 0;
 }
 
+/** As `mayShow`, but found without looking past LOOKUP_BUDGET: never held up, never under-found. */
+function mayShowWithin(entry: EntryText, batch: Batch): boolean {
+  return cost(batch, entry) > LOOKUP_BUDGET || mayShow(entry, batch);
+}
+
 /**
  * Whether a value the window knows still stands alone in an entry's text, masked with everything
  * the backend knows: it didn't know it (its list was full, or it restarted and the stream couldn't
@@ -132,9 +138,26 @@ export function valueLeft(entry: EntryText, known: KnownValues): boolean {
   });
 }
 
+/**
+ * Which of its stream's own values an entry was masked with or looked up for: those of the set `id`
+ * up to position `covered`. Positions mean something only for the same id.
+ */
+export interface StreamCovered {
+  id: string;
+  covered: number;
+}
+
+interface Entry {
+  text: EntryText;
+  /** The window's values when it was asked for. */
+  asked: Asked;
+  /** Its stream's values (see `learn`); undefined if the answer said none. */
+  stream: StreamCovered | undefined;
+}
+
 export class StreamRemask {
   /** Each entry shown: what of it is shown, and the values known when it was asked for. */
-  private readonly entries = new Map<number, { text: EntryText; asked: Asked }>();
+  private readonly entries = new Map<number, Entry>();
   /** Entries a new value may show in: held until asked for again. */
   private readonly held = new Set<number>();
   /** Entries a value the window knows was left in, asked for again. */
@@ -147,6 +170,24 @@ export class StreamRemask {
   private readonly pending = new Map<number, Batch[]>();
   /** The set, and how many of its values every entry has been looked up for. */
   private mark: { known: KnownValues; size: number };
+  /**
+   * The stream's own values the window has, by position, of the set `id`, which has `size` (the
+   * backend's latest word; `values` may end before it, until it's caught up). An entry is shown
+   * only if it's covered for this id up to `size`.
+   */
+  private stream: { id: string | undefined; size: number; values: string[]; has: Set<string> } = {
+    id: undefined,
+    size: 0,
+    values: [],
+    has: new Set(),
+  };
+  /** Every stream value learned, under any id. */
+  private readonly seen = new Set<string>();
+  /**
+   * Values seen that the stream's set now lacks (it was taught again with less): looked up in each
+   * entry as it lands, marking a hit left. Usually none.
+   */
+  private orphans: Batch | undefined;
   /** Rises whenever what's held changes: for memos of what's shown. */
   changes = 0;
 
@@ -181,9 +222,10 @@ export class StreamRemask {
    * An entry as it's now shown, asked for at `asked`. Looked up for values the mark has that it
    * wasn't masked with. `again` if it was asked for again: then checked for a value left in it too.
    */
-  put(index: number, text: EntryText, asked: Asked, again = false): void {
+  put(index: number, text: EntryText, asked: Asked, stream: StreamCovered | undefined, again = false): void {
     this.changes++;
-    this.entries.set(index, { text, asked });
+    const tries = this.tries.get(index) ?? 0;
+    this.entries.set(index, { text, asked, stream });
     this.held.delete(index);
     this.pending.delete(index);
     this.unchecked.delete(index);
@@ -192,6 +234,42 @@ export class StreamRemask {
       if (valueLeft(text, this.mark.known)) this.left.add(index);
       else this.left.delete(index);
     }
+    if (text.kind !== 'none' && this.orphans && mayShowWithin(text, this.orphans)) this.left.add(index);
+    this.putStream(index, text, tries);
+    this.putWindow(index, text, asked);
+  }
+
+  /**
+   * The stream's part of `put`: an entry masked with another set, or without word of one, is held,
+   * and counted as a try that couldn't check it (so a fault can't ask for it for ever); one masked
+   * with fewer of the values than the window has is looked up for the rest.
+   */
+  private putStream(index: number, text: EntryText, tries: number): void {
+    if (text.kind === 'none') return;
+    const entry = this.entries.get(index)!;
+    const mark = this.stream;
+    if (!entry.stream || entry.stream.id !== mark.id) {
+      this.held.add(index);
+      if (tries + 1 >= MAX_TRIES) {
+        this.held.delete(index);
+        this.unchecked.add(index);
+      } else {
+        this.tries.set(index, tries + 1);
+      }
+      return;
+    }
+    const { covered } = entry.stream;
+    if (covered < mark.values.length) {
+      const batch = batchOf(mark.values.slice(covered));
+      entry.stream = { id: mark.id!, covered: mark.values.length };
+      if (cost(batch, text) > LOOKUP_BUDGET) this.pending.set(index, [batch]);
+      else if (mayShow(text, batch)) this.held.add(index);
+    }
+    if (entry.stream.covered < mark.size) this.held.add(index);
+  }
+
+  /** The window's part of `put`. */
+  private putWindow(index: number, text: EntryText, asked: Asked): void {
     const { known, size } = this.mark;
     if (asked.known !== known) {
       // Masked with another set: what it lacks can't be told.
@@ -205,8 +283,100 @@ export class StreamRemask {
       return;
     }
     const batch = batchOf(values);
-    if (cost(batch, text) > LOOKUP_BUDGET) this.pending.set(index, [batch]);
-    else if (mayShow(text, batch)) this.held.add(index);
+    if (cost(batch, text) > LOOKUP_BUDGET || this.pending.has(index)) {
+      this.pending.set(index, [...(this.pending.get(index) ?? []), batch]);
+    } else if (mayShow(text, batch)) this.held.add(index);
+  }
+
+  /** What of the stream's values the window has, to send with an ask. */
+  learnAsk(): LearnedSince {
+    const { id, values } = this.stream;
+    return id === undefined ? { since: values.length } : { id, since: values.length };
+  }
+
+  /**
+   * The stream's values an answer listed, taken before its entries are put. For the same set, those
+   * past what the window has are added; for another set (from position 0), it becomes the window's.
+   * Each entry shown is looked up for the values it wasn't masked with: for the same set, those past
+   * where it's covered; for another, those the old set lacked. An entry that can't be covered up to
+   * the set's size (the list was cut) is held. Whether anything changed.
+   */
+  learn(learned: StreamLearned | undefined): boolean {
+    if (!learned) return false;
+    const mark = this.stream;
+    const { id, from, values, size } = learned;
+    let looked: string[];
+    if (id === mark.id) {
+      // Values the window has already, or a gap (can't be placed): nothing to add.
+      if (from > mark.values.length) return false;
+      looked = values.slice(mark.values.length - from);
+      for (const value of looked) {
+        mark.values.push(value);
+        mark.has.add(value);
+      }
+      mark.size = Math.max(mark.size, size, mark.values.length);
+    } else {
+      // A set the window had: its positions are behind (or already left).
+      if (from !== 0) return false;
+      looked = values.filter((value) => !mark.has.has(value));
+      this.stream = { id, size: Math.max(size, values.length), values: [...values], has: new Set(values) };
+    }
+    let changed = looked.length > 0 || id !== mark.id;
+    for (const value of looked) this.seen.add(value);
+    // Only a new set or new values change what's lacking. (An entry noted as left by them isn't
+    // looked up again when they change; one holding a value that comes back is held by the lookup
+    // below. One noted only because its text can't be told, escaped or over the budget, stays left.)
+    if (changed) this.orphanize();
+    const now = this.stream;
+    const batch = looked.length > 0 ? batchOf(looked) : undefined;
+    let total = 0;
+    if (batch)
+      for (const [index, { text }] of this.entries) if (!this.held.has(index)) total += cost(batch, text);
+    for (const [index, entry] of this.entries) {
+      const { text } = entry;
+      if (text.kind === 'none' || this.held.has(index)) continue;
+      const stream = entry.stream;
+      // Masked with another set than the one being left, or none: can't be told. One kept as left
+      // or given up as not checked is asked for again only when this answer brings news (a new set
+      // or new values), not on every answer.
+      if (!stream || (stream.id !== mark.id && stream.id !== now.id)) {
+        const parked = this.left.has(index) || this.unchecked.has(index);
+        if (!parked || id !== mark.id || looked.length > 0) {
+          this.held.add(index);
+          changed = true;
+        }
+        continue;
+      }
+      if (stream.id === now.id && stream.covered >= now.values.length) {
+        // Masked with all of them already (it came in this answer or after it).
+      } else if (batch) {
+        if (total > LOOKUP_BUDGET || this.pending.has(index)) {
+          this.pending.set(index, [...(this.pending.get(index) ?? []), batch]);
+          changed = true;
+        } else if (mayShow(text, batch)) {
+          this.held.add(index);
+          changed = true;
+          continue;
+        }
+      }
+      entry.stream = {
+        id: now.id!,
+        covered: Math.max(stream.id === now.id ? stream.covered : 0, now.values.length),
+      };
+      if (entry.stream.covered < now.size) {
+        this.held.add(index);
+        changed = true;
+      }
+    }
+    if (changed) this.changes++;
+    return changed;
+  }
+
+  /** Works out the values seen that the stream's set lacks. */
+  private orphanize(): void {
+    const { has } = this.stream;
+    const lacking = [...this.seen].filter((value) => !has.has(value));
+    this.orphans = lacking.length > 0 ? batchOf(lacking) : undefined;
   }
 
   /**
@@ -247,9 +417,12 @@ export class StreamRemask {
     }
   }
 
-  /** Every entry: nothing shown any more. */
+  /** Every entry, and the stream's values: nothing shown any more, starting over. */
   clear(): void {
     this.drop([...this.entries.keys()]);
+    this.stream = { id: undefined, size: 0, values: [], has: new Set() };
+    this.seen.clear();
+    this.orphans = undefined;
   }
 
   /**

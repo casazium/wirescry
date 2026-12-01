@@ -228,6 +228,8 @@ export function maskMessages(
   known: KnownValues,
   /** For tests: how one message is masked. */
   maskOne: typeof maskBytes = maskBytes,
+  /** Called between learning from the messages and masking them. */
+  afterLearn?: () => void,
 ): MaskedMessage[] {
   const type = (binary: boolean): string => (binary ? 'application/octet-stream' : 'text/plain');
   for (const { bytes, binary, cut } of messages) {
@@ -237,6 +239,7 @@ export function maskMessages(
       // Learned nothing from it; it's hidden below if it fails again.
     }
   }
+  afterLearn?.();
   return messages.map(({ bytes, binary, cut }): MaskedMessage => {
     try {
       const result = maskOne(bytes, type(binary), cut, known);
@@ -264,6 +267,8 @@ export function maskSseItems(
   known: KnownValues,
   /** For tests: how one string is masked. */
   maskText: typeof maskString = maskString,
+  /** Called between learning from the items and masking them. */
+  afterLearn?: () => void,
 ): SseItem[] {
   const each = (item: SseItem): SseItem => {
     if (item.kind === 'comment') return { ...item, text: maskText(item.text, known) };
@@ -283,6 +288,7 @@ export function maskSseItems(
       // Learned nothing from it.
     }
   }
+  afterLearn?.();
   return items.map((item) => {
     try {
       return each(item);

@@ -25,6 +25,7 @@ import {
   type MaskField,
   type MessageBytes,
 } from './mask-body.ts';
+import type { LearnedSince, StreamLearned as Learned } from '../shared/api.ts';
 import type { SseItem } from '../shared/sse.ts';
 
 type Json = Record<string, unknown>;
@@ -50,9 +51,9 @@ export type MaskJob =
       formatted?: string;
     }
   /** A page of a WebSocket's messages, in order. */
-  | { op: 'messages'; own: Json; stream: Stream; messages: MessageBytes[] }
+  | { op: 'messages'; own: Json; stream: Stream; messages: MessageBytes[]; learnedSince?: LearnedSince }
   /** A page of a Server-Sent Events stream's items, in order. */
-  | { op: 'events'; own: Json; stream: Stream; items: SseItem[] }
+  | { op: 'events'; own: Json; stream: Stream; items: SseItem[]; learnedSince?: LearnedSince }
   /** Summary and header fields of one exchange, with its own values and the session's. */
   | { op: 'fields'; own: Json; fields: MaskField[] }
   /** The session's stamp as it is now (see `stamp`), after everything taught before it. */
@@ -83,9 +84,12 @@ export type MaskResponse =
       /** The session's stamp when it was masked: the same stamp later means the same values. */
       stamp: string;
     }
-  /** `lost`: nothing was learned from this stream's earlier pages (see streamKnown). */
-  | { id: number; ok: true; messages: MaskedMessage[]; full: boolean; lost: boolean }
-  | { id: number; ok: true; items: SseItem[]; full: boolean; lost: boolean }
+  /**
+   * `lost`: nothing was learned from this stream's earlier pages (see streamKnown). `learned` only
+   * if the job asked (`learnedSince`).
+   */
+  | { id: number; ok: true; messages: MaskedMessage[]; full: boolean; lost: boolean; learned?: Learned }
+  | { id: number; ok: true; items: SseItem[]; full: boolean; lost: boolean; learned?: Learned }
   | { id: number; ok: true; fields: string[]; full: boolean }
   | { id: number; ok: true; stamp: string }
   | { id: number; ok: false; error: string };
@@ -103,9 +107,26 @@ function stamp(): string {
   return `${epoch}:${session.size}:${session.full}`;
 }
 
-/** What each stream has learned, over the session's values, for the streams read most recently. */
-const streams = new Map<string, { known: KnownValues }>();
+interface StreamEntry {
+  known: KnownValues;
+  /** Names this set: one made again has other positions. */
+  id: string;
+}
+
+/**
+ * What each stream has learned, over the session's values, for the streams read most recently: the
+ * window's and agents' apart, so an agent reading many streams can't push out the window's.
+ */
+const streams = { window: new Map<string, StreamEntry>(), agent: new Map<string, StreamEntry>() };
 const MAX_STREAMS = 20;
+/** Values listed in one answer, at most (at least one, if there is one). */
+const MAX_LEARNED_CHARS = 256 * 1024;
+let made = 0;
+
+/** Whether a stream key is an agent's (masker.ts's AGENT_GROUP). */
+function agentKey(key: string): boolean {
+  return key.startsWith('mcp:');
+}
 
 /**
  * A stream's known values: its exchange's and the session's, and what its pages taught. Never
@@ -114,12 +135,13 @@ const MAX_STREAMS = 20;
  * since), so the caller can teach it the earlier pages. A lost stream isn't kept: what that one
  * page teaches isn't the stream's, so it stays lost until it's taught from the start.
  */
-function streamKnown(stream: Stream, own: Json): { known: KnownValues; lost: boolean } {
-  let entry = streams.get(stream.key);
-  streams.delete(stream.key);
+function streamKnown(stream: Stream, own: Json): StreamEntry & { lost: boolean } {
+  const map = agentKey(stream.key) ? streams.agent : streams.window;
+  let entry = map.get(stream.key);
+  map.delete(stream.key);
   const lost = !entry && !stream.fresh;
   // Over the session's values, so it finds what the session learns later too.
-  entry ??= { known: new KnownValues(session) };
+  entry ??= { known: new KnownValues(session), id: `${epoch}:${++made}` };
   // Its exchange's own values each time: response headers and trailers can arrive later. The URL's
   // share is counted for the stream's life.
   try {
@@ -128,10 +150,26 @@ function streamKnown(stream: Stream, own: Json): { known: KnownValues; lost: boo
     // Nothing learned from them.
   }
   if (!lost) {
-    streams.set(stream.key, entry);
-    if (streams.size > MAX_STREAMS) streams.delete(streams.keys().next().value!);
+    map.set(stream.key, entry);
+    if (map.size > MAX_STREAMS) map.delete(map.keys().next().value!);
   }
-  return { known: entry.known, lost };
+  return { ...entry, lost };
+}
+
+/**
+ * The stream's own values past what the window has, if it asked; never for an agent's stream,
+ * whatever the job says.
+ */
+function learnedFor(
+  stream: Stream,
+  entry: StreamEntry,
+  since: LearnedSince | undefined,
+  covered: number,
+): { learned?: Learned } {
+  if (!since || agentKey(stream.key)) return {};
+  const from = since.id === entry.id ? Math.max(0, since.since) : 0;
+  const values = entry.known.list(from, MAX_LEARNED_CHARS);
+  return { learned: { id: entry.id, from, values, size: entry.known.size, covered } };
 }
 
 function handle(message: MaskRequest): MaskResponse {
@@ -147,14 +185,20 @@ function handle(message: MaskRequest): MaskResponse {
   }
   if (message.op === 'stamp') return { id: message.id, ok: true, stamp: stamp() };
   if (message.op === 'messages') {
-    const { known, lost } = streamKnown(message.stream, message.own);
-    const messages = maskMessages(message.messages, known);
-    return { id: message.id, ok: true, messages, full: known.full, lost };
+    const entry = streamKnown(message.stream, message.own);
+    const { known, lost } = entry;
+    let covered = 0;
+    const messages = maskMessages(message.messages, known, undefined, () => (covered = known.size));
+    const learned = learnedFor(message.stream, entry, message.learnedSince, covered);
+    return { id: message.id, ok: true, messages, full: known.full, lost, ...learned };
   }
   if (message.op === 'events') {
-    const { known, lost } = streamKnown(message.stream, message.own);
-    const items = maskSseItems(message.items, known);
-    return { id: message.id, ok: true, items, full: known.full, lost };
+    const entry = streamKnown(message.stream, message.own);
+    const { known, lost } = entry;
+    let covered = 0;
+    const items = maskSseItems(message.items, known, undefined, () => (covered = known.size));
+    const learned = learnedFor(message.stream, entry, message.learnedSince, covered);
+    return { id: message.id, ok: true, items, full: known.full, lost, ...learned };
   }
   // The exchange's own values, in a set over the session's, so the session's can't crowd them out.
   const known = new KnownValues(session);
