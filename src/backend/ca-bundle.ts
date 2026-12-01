@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import tls from 'node:tls';
 import {
@@ -76,18 +76,38 @@ async function writeContainerConfig(
   jks: Buffer,
 ): Promise<string> {
   const containerDir = path.join(dir, 'docker-config');
-  await mkdir(path.join(containerDir, CONTAINER_FILES.phpDir), { recursive: true });
-  await mkdir(path.dirname(path.join(containerDir, CONTAINER_FILES.javaTrustStore)), { recursive: true });
-  // Readable by everyone: containers often run as a user other than the host's.
-  await writeFile(path.join(containerDir, CONTAINER_FILES.ca), caCert.trim() + '\n', { mode: 0o644 });
-  await writeFile(path.join(containerDir, CONTAINER_FILES.bundle), bundlePem, { mode: 0o644 });
-  await writeFile(
-    path.join(containerDir, CONTAINER_FILES.phpDir, 'wirescry.ini'),
-    phpIniContent(`${MOUNT_POINT}/${CONTAINER_FILES.bundle}`),
-    { mode: 0o644 },
-  );
-  await writeFile(path.join(containerDir, CONTAINER_FILES.javaTrustStore), jks, { mode: 0o644 });
+  const phpDir = path.join(containerDir, CONTAINER_FILES.phpDir);
+  const javaDir = path.dirname(path.join(containerDir, CONTAINER_FILES.javaTrustStore));
+  await mkdir(phpDir, { recursive: true });
+  await mkdir(javaDir, { recursive: true });
+  // Readable by everyone: containers often run as a user other than the host's, and see the host's
+  // owner and modes through the bind mount. Set them outright: a mode given when writing is cut by
+  // the umask (027 leaves 0640 and 0750) and applies only to new files, not to ones an older
+  // version wrote. Nothing here is secret: the certificate, public roots, and a trust store of them.
+  for (const folder of [containerDir, phpDir, javaDir]) await readableByAll(folder, 0o755);
+  const files: [string, string | Buffer][] = [
+    [path.join(containerDir, CONTAINER_FILES.ca), caCert.trim() + '\n'],
+    [path.join(containerDir, CONTAINER_FILES.bundle), bundlePem],
+    [path.join(phpDir, 'wirescry.ini'), phpIniContent(`${MOUNT_POINT}/${CONTAINER_FILES.bundle}`)],
+    [path.join(containerDir, CONTAINER_FILES.javaTrustStore), jks],
+  ];
+  for (const [file, content] of files) {
+    await writeFile(file, content);
+    await readableByAll(file, 0o644);
+  }
   return containerDir;
+}
+
+/**
+ * Sets a mode, logging instead of throwing: some file systems (SMB shares, exFAT) refuse it, and
+ * a container that can't read the files is better than a backend that doesn't start.
+ */
+async function readableByAll(file: string, mode: number): Promise<void> {
+  try {
+    await chmod(file, mode);
+  } catch (error) {
+    console.error(`[wirescry] could not make ${file} readable by containers:`, error);
+  }
 }
 
 /**
