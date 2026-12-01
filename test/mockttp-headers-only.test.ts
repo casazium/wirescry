@@ -11,14 +11,22 @@ import { generateCACertificate } from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CALLBACK_MARKER,
+  CERT_EDITS,
+  CERT_MARKERS,
+  CERT_TARGET,
   CONNECTION_MARKER,
   EDITS,
+  IPV6_HOST_MARKER,
+  IPV6_TLS_MARKER,
   LISTEN_EDITS,
   LISTEN_MARKER,
   LISTEN_MARKERS,
   LISTEN_TARGET,
   MARKER,
   MARKERS,
+  PASSTHROUGH_EDITS,
+  PASSTHROUGH_MARKERS,
+  PASSTHROUGH_TARGET,
   patchMockttp,
   patchText,
   SERVER_EDITS,
@@ -26,11 +34,15 @@ import {
   SERVER_TARGET,
   TARGET,
   TRACK_MARKER,
+  TUNNEL_CERT_MARKER,
   UPGRADE_HELPER,
   UPGRADE_MARKER,
   UTILS_EDITS,
   UTILS_MARKERS,
   UTILS_TARGET,
+  URL_EDITS,
+  URL_MARKERS,
+  URL_TARGET,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import type { ExchangeDetail } from '../src/shared/api';
@@ -56,6 +68,7 @@ describe('the Mockttp patch script', () => {
       'connection-callback',
       'upgrade-helper',
       'upgrade-forward',
+      'ipv6-no-h2-upstream',
     ]);
     for (const edit of EDITS) expect(out).toContain(edit.replace);
     expect(out).toContain('before\n');
@@ -176,20 +189,86 @@ describe('the Mockttp patch script', () => {
     expect(() => patchText(twice)).toThrow(/"detect" part of the patch matches 2 places/);
   });
 
+  it('patches the IP address parts in the server, certificate and passthrough files, once each', () => {
+    for (const [target, edits] of [
+      [SERVER_TARGET, SERVER_EDITS],
+      [CERT_TARGET, CERT_EDITS],
+      [PASSTHROUGH_TARGET, PASSTHROUGH_EDITS],
+    ] as const) {
+      const pristineText = edits.map((edit) => `before\n${edit.find}after\n`).join('');
+      const once = patchText(pristineText, edits, target);
+      for (const edit of edits) expect(once.split(edit.replace).length - 1).toBe(1);
+      expect(patchText(once, edits, target)).toBe(once);
+      for (const edit of edits) {
+        expect(edit.replace).toContain(edit.tag);
+        expect(edit.find).not.toContain(edit.tag);
+        for (const other of edits) if (other !== edit) expect(other.replace).not.toContain(edit.tag);
+      }
+    }
+    expect(SERVER_EDITS.map((edit) => edit.name)).toEqual([
+      'upgrade-websocket-only',
+      'tunnel-cert-pass',
+      'tunnel-cert-param',
+      'tunnel-cert-let',
+      'tunnel-cert-host',
+      'tunnel-cert-use',
+    ]);
+  });
+
+  it('adds the tunnel certificate parts to a server file patched before them', () => {
+    const pristineText = SERVER_EDITS.map((edit) => `before\n${edit.find}after\n`).join('');
+    const older = patchText(
+      pristineText,
+      SERVER_EDITS.filter((edit) => !edit.tag.includes(TUNNEL_CERT_MARKER)),
+      SERVER_TARGET,
+    );
+    expect(older).not.toContain(TUNNEL_CERT_MARKER);
+    expect(patchText(older, SERVER_EDITS, SERVER_TARGET)).toBe(
+      patchText(pristineText, SERVER_EDITS, SERVER_TARGET),
+    );
+  });
+
+  it('refuses when the certificate or passthrough place has changed, rather than skip it', () => {
+    expect(() => patchText('nothing here\n', CERT_EDITS, CERT_TARGET)).toThrow(
+      /"ip-alt-name" part of the patch matches 0 places/,
+    );
+    expect(() => patchText('nothing here\n', PASSTHROUGH_EDITS, PASSTHROUGH_TARGET)).toThrow(
+      /"ipv6-tls-host" part of the patch matches 0 places/,
+    );
+  });
+
+  it("swaps the server's certificate only around the one synchronous call, and puts it back", () => {
+    const use = SERVER_EDITS.find((edit) => edit.name === 'tunnel-cert-use')!.replace;
+    expect(use).toMatch(
+      /const shared = server\._sharedCreds;\n\s*server\._sharedCreds = wirescryContext;\n\s*try \{\n\s*tlsConnectionListener\.call\(server, socket\);\n\s*\}\n\s*finally \{\n\s*server\._sharedCreds = shared;/,
+    );
+    // Made before the swap, so nothing waits while it's in place.
+    expect(use.indexOf('await wirescryContextFor')).toBeLessThan(
+      use.indexOf('server._sharedCreds = wirescryContext'),
+    );
+    expect(use.slice(use.indexOf('server._sharedCreds = wirescryContext'))).not.toContain('await');
+  });
+
   it('is checked again before packaging, by the same markers', () => {
     const require = createRequire(import.meta.url);
     const { MOCKTTP_PATCHED_FILES } = require('../scripts/check-mockttp-patched.cjs') as {
       MOCKTTP_PATCHED_FILES: Record<string, string[]>;
     };
-    expect(MARKERS).toEqual([MARKER, CALLBACK_MARKER, UPGRADE_MARKER, CONNECTION_MARKER]);
-    expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER]);
+    expect(MARKERS).toEqual([MARKER, CALLBACK_MARKER, UPGRADE_MARKER, CONNECTION_MARKER, IPV6_TLS_MARKER]);
+    expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER]);
     expect(UTILS_MARKERS).toEqual([TRACK_MARKER, CONNECTION_MARKER]);
     expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER]);
+    expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
+    expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
+    expect(URL_MARKERS).toEqual([IPV6_HOST_MARKER]);
     expect(MOCKTTP_PATCHED_FILES).toEqual({
       [TARGET]: MARKERS,
       [SERVER_TARGET]: SERVER_MARKERS,
       [UTILS_TARGET]: UTILS_MARKERS,
       [LISTEN_TARGET]: LISTEN_MARKERS,
+      [CERT_TARGET]: CERT_MARKERS,
+      [PASSTHROUGH_TARGET]: PASSTHROUGH_MARKERS,
+      [URL_TARGET]: URL_MARKERS,
     });
     const builder = readFileSync(
       path.resolve(path.dirname(require.resolve('mockttp')), '../../../electron-builder.cjs'),
@@ -218,6 +297,24 @@ describe('the Mockttp patch script', () => {
       write(SERVER_TARGET, SERVER_MARKERS);
       write(UTILS_TARGET, UTILS_MARKERS);
       write(LISTEN_TARGET, LISTEN_MARKERS);
+      write(CERT_TARGET, CERT_MARKERS);
+      write(PASSTHROUGH_TARGET, PASSTHROUGH_MARKERS);
+      write(URL_TARGET, URL_MARKERS);
+      expect(() => checkMockttpPatched(dir)).not.toThrow();
+      // The certificate and passthrough files, unpatched.
+      for (const [target, markers] of [
+        [CERT_TARGET, CERT_MARKERS],
+        [PASSTHROUGH_TARGET, PASSTHROUGH_MARKERS],
+        [URL_TARGET, URL_MARKERS],
+      ] as const) {
+        write(target, []);
+        expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
+        write(target, markers);
+      }
+      // The server file with its first part only, as before the tunnel certificate parts.
+      write(SERVER_TARGET, [UPGRADE_MARKER]);
+      expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
+      write(SERVER_TARGET, SERVER_MARKERS);
       expect(() => checkMockttpPatched(dir)).not.toThrow();
       // The server file unpatched, as before this part of the patch.
       write(SERVER_TARGET, []);
@@ -304,6 +401,22 @@ describe('the Mockttp patch script, for the listening address', () => {
           UTILS_TARGET,
           patchText(UTILS_EDITS.map((e) => `before\n${e.find}after\n`).join(''), UTILS_EDITS, UTILS_TARGET),
         ],
+        [
+          CERT_TARGET,
+          patchText(CERT_EDITS.map((e) => `before\n${e.find}after\n`).join(''), CERT_EDITS, CERT_TARGET),
+        ],
+        [
+          PASSTHROUGH_TARGET,
+          patchText(
+            PASSTHROUGH_EDITS.map((e) => `before\n${e.find}after\n`).join(''),
+            PASSTHROUGH_EDITS,
+            PASSTHROUGH_TARGET,
+          ),
+        ],
+        [
+          URL_TARGET,
+          patchText(URL_EDITS.map((e) => `before\n${e.find}after\n`).join(''), URL_EDITS, URL_TARGET),
+        ],
         [LISTEN_TARGET, pristineListen],
       ] as const;
       for (const [target, text] of files) {
@@ -311,11 +424,59 @@ describe('the Mockttp patch script, for the listening address', () => {
         writeFileSync(path.join(dir, target), text);
       }
       expect(patchMockttp(dir)).toBe('patched');
-      for (const [target, text] of files.slice(0, 3))
+      for (const [target, text] of files.slice(0, 6))
         expect(readFileSync(path.join(dir, target), 'utf8')).toBe(text);
       expect(readFileSync(path.join(dir, LISTEN_TARGET), 'utf8')).toBe(
         patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET),
       );
+      expect(patchMockttp(dir)).toBe('already patched');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('adds the IP address parts to an install patched before them, leaving the other files as they are', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-patch-'));
+    const pristineOf = (edits: ReadonlyArray<{ find: string }>) =>
+      edits.map((e) => `before\n${e.find}after\n`).join('');
+    try {
+      const olderServer = patchText(
+        pristineOf(SERVER_EDITS),
+        SERVER_EDITS.filter((edit) => !edit.tag.includes(TUNNEL_CERT_MARKER)),
+        SERVER_TARGET,
+      );
+      const isIp = (edit: { tag: string }) =>
+        edit.tag.includes(TUNNEL_CERT_MARKER) ||
+        edit.tag.includes(IPV6_TLS_MARKER) ||
+        edit.tag.includes(IPV6_HOST_MARKER);
+      const olderTarget = patchText(
+        pristineOf(EDITS),
+        EDITS.filter((edit) => !isIp(edit)),
+      );
+      expect(olderTarget).not.toContain(IPV6_TLS_MARKER);
+      const files = [
+        [UTILS_TARGET, patchText(pristineOf(UTILS_EDITS), UTILS_EDITS, UTILS_TARGET)],
+        [LISTEN_TARGET, patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET)],
+        [SERVER_TARGET, olderServer],
+        [CERT_TARGET, pristineOf(CERT_EDITS)],
+        [PASSTHROUGH_TARGET, pristineOf(PASSTHROUGH_EDITS)],
+        [URL_TARGET, pristineOf(URL_EDITS)],
+        [TARGET, olderTarget],
+      ] as const;
+      for (const [target, text] of files) {
+        mkdirSync(path.dirname(path.join(dir, target)), { recursive: true });
+        writeFileSync(path.join(dir, target), text);
+      }
+      expect(patchMockttp(dir)).toBe('patched');
+      for (const [target, text] of files.slice(0, 2))
+        expect(readFileSync(path.join(dir, target), 'utf8')).toBe(text);
+      expect(readFileSync(path.join(dir, TARGET), 'utf8')).toBe(patchText(pristineOf(EDITS)));
+      expect(readFileSync(path.join(dir, URL_TARGET), 'utf8')).toContain(IPV6_HOST_MARKER);
+      expect(readFileSync(path.join(dir, SERVER_TARGET), 'utf8')).toBe(
+        patchText(pristineOf(SERVER_EDITS), SERVER_EDITS, SERVER_TARGET),
+      );
+      expect(readFileSync(path.join(dir, CERT_TARGET), 'utf8')).toContain(TUNNEL_CERT_MARKER);
+      expect(readFileSync(path.join(dir, PASSTHROUGH_TARGET), 'utf8')).toContain(IPV6_TLS_MARKER);
       expect(patchMockttp(dir)).toBe('already patched');
     } finally {
       await rm(dir, { recursive: true, force: true });
