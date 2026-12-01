@@ -37,7 +37,7 @@ type Header = [string, string];
 export interface EntryMeta {
   cut: { request: boolean; response: boolean };
   base64Frames: number[];
-  /** Text messages cut to their first 64 KB. */
+  /** WebSocket messages, text or binary, of which only the start is written. */
   cutFrames?: number[];
 }
 
@@ -289,13 +289,14 @@ interface Body {
 
 /**
  * A body's text redacted. `base64` says it's written as base64; `undecoded`, that it's still
- * encoded (compressed) and can't be read; `cut`, that only its start was kept.
+ * encoded (compressed) and can't be read; `cut`, that only its start was kept; `binary`, that it's
+ * a binary WebSocket message, never written as text, cut or whole.
  */
 function redactBodyText(
   where: string,
   text: string,
   mediaType: string,
-  options: { base64: boolean; undecoded: boolean; cut: boolean },
+  options: { base64: boolean; undecoded: boolean; cut: boolean; binary?: boolean },
   known: KnownValues,
 ): Body {
   const records: EntryRecord[] = [];
@@ -325,11 +326,14 @@ function redactBodyText(
   // Compressed without saying so: anyone can decompress it, and nothing in it can be checked.
   if (looksCompressed(bytes)) return { text: undefined, records, notScanned: notChecked, leftOut: true };
   const asText = harTextOf(bytes, mediaType, options.cut);
-  // Written as text: a text type, or UTF-8 cut short (left as base64 by its half character). Any
-  // other type that reads as text only teaches its values, so a response that repeats them hides
-  // them; it's still checked as binary, as before.
+  // Written as text: a text type, or a body of UTF-8 cut short (left as base64 by its half
+  // character). Any other type that reads as text only teaches its values, so a response that
+  // repeats them hides them; it's still checked as binary, as before. A binary message, cut or
+  // not, is checked as binary: left out if it shows a secret.
   const asWritten =
-    asText && (isTextual(mediaType) || (options.cut && asText.encoding === 'utf8')) ? asText : undefined;
+    asText && (isTextual(mediaType) || (options.cut && !options.binary && asText.encoding === 'utf8'))
+      ? asText
+      : undefined;
   if (!asWritten) {
     if (asText) redactBody(asText.text, rulesType(mediaType), known, { cut: options.cut });
     // Not text, or text it can't read: not checked by its type's rules, but left out if its bytes
@@ -592,6 +596,9 @@ function redactWith(
       const opcode = num(message.opcode);
       const data = str(message.data) ?? '';
       const kept = { type: hideOptional(str(message.type)), time: num(message.time), opcode };
+      // Only its start is written (harEntry): kept as true alone, and not for one left out.
+      const cutMark = (body: { leftOut?: boolean }) =>
+        message._wirescryCut === true && !body.leftOut ? { _wirescryCut: true } : {};
       try {
         if (opcode === 1) {
           const body = redactBodyText(
@@ -605,7 +612,7 @@ function redactWith(
           records.push(...body.records);
           if (body.notScanned) framesNotScanned += 1;
           if (body.leftOut) framesLeftOut += 1;
-          messages!.push({ ...kept, data: body.text ?? '' });
+          messages!.push({ ...kept, data: body.text ?? '', ...cutMark(body) });
         } else {
           // Binary: not checked by text's rules, and left out as a binary body is.
           framesNotScanned += 1;
@@ -613,11 +620,11 @@ function redactWith(
             'webSocketMessages',
             data,
             'application/octet-stream',
-            { base64: true, undecoded: false, cut: cutFrames.has(index) },
+            { base64: true, undecoded: false, cut: cutFrames.has(index), binary: true },
             known,
           );
           if (body.leftOut) framesLeftOut += 1;
-          messages!.push({ ...kept, data: body.text ?? '' });
+          messages!.push({ ...kept, data: body.text ?? '', ...cutMark(body) });
         }
       } catch {
         framesLeftOut += 1;

@@ -13,6 +13,7 @@ import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
 import type { EntryText, StreamCovered } from './stream-remask';
 import { useStreamRemask } from './useStreamRemask';
+import { messageCut } from '../../shared/message-cut';
 
 /** The UI keeps at most this many messages per connection; older ones are still in the backend. */
 const MAX_SHOWN = 2000;
@@ -65,12 +66,6 @@ function shownMessage(m: WebSocketMessages['messages'][number], hideSecrets: boo
   return { ...m, text };
 }
 
-/** Bytes in base64 text, worked out without decoding it. */
-function base64Length(base64: string): number {
-  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
-  return (base64.length / 4) * 3 - padding;
-}
-
 /** Which of the stream's values an answer's messages were masked with (stream-remask.ts). */
 function coveredBy(result: WebSocketMessages): StreamCovered | undefined {
   return result.learned && { id: result.learned.id, covered: result.learned.covered };
@@ -82,7 +77,8 @@ function shownText(m: Message): EntryText {
   if (!masked || 'hidden' in masked) return { kind: 'none' };
   // Shown as text only when it reads as text; otherwise as bytes, in the Hex view.
   if (masked.text !== undefined) {
-    return { kind: 'text', text: masked.text, cut: base64Length(m.base64) < m.size };
+    // The stored message's cut: m.base64 is the masked copy, which can be shorter or longer.
+    return { kind: 'text', text: masked.text, cut: m.cut === true };
   }
   // One character per byte.
   const bytes = atob(m.base64);
@@ -263,7 +259,10 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
           : current.text !== undefined && /^\s*[[{]/.test(current.text) && parsesAsJson(current.text)
             ? 'application/json'
             : 'text/plain',
-        truncated: base64ToBytes(current.base64).length < current.size,
+        // Masked, base64 is the masked copy: only the stored message's cut says.
+        truncated: current.masked
+          ? current.cut === true
+          : messageCut(current, base64ToBytes(current.base64).length),
         ...(current.masked ? { masked: current.masked } : {}),
       },
     [current],

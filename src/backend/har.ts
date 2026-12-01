@@ -17,6 +17,8 @@ import type {
 import { describePartialFailure, type ExchangeFailure, type FailureKind } from '../shared/failure';
 import { formFields } from '../shared/form-fields';
 import { isFormEncoded, queryString } from '../shared/har-fields';
+import { messageCut } from '../shared/message-cut';
+import { cutUtf8Tail } from './har-redact';
 
 /** The largest HAR file Wirescry imports. */
 export const MAX_HAR_IMPORT_BYTES = 256 * 1024 * 1024;
@@ -75,9 +77,9 @@ const STILL_ARRIVING = 'The response was still arriving when this was exported.'
 export interface HarEntryMeta {
   /** Bodies of which only part was kept, so their text ends early. */
   cut: { request: boolean; response: boolean };
-  /** WebSocket text frames written as base64 (not valid UTF-8, e.g. cut mid-character): their indexes. */
+  /** WebSocket text frames written as base64 (not valid UTF-8): their indexes. */
   base64Frames: number[];
-  /** WebSocket text frames cut to their first 64 KB: their indexes. */
+  /** WebSocket messages, text or binary, of which only the start is written: their indexes. */
   cutFrames: number[];
 }
 
@@ -232,17 +234,24 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
     let cutMessages = 0;
     entry._webSocketMessages = messages.messages.map((m, index) => {
       const bytes = Buffer.from(m.base64, 'base64');
-      if (bytes.length < m.size) {
+      const cut = messageCut(m, bytes.length);
+      if (cut) {
         cutMessages += 1;
-        if (!m.isBinary) meta?.cutFrames.push(index);
+        meta?.cutFrames.push(index);
       }
       let data = m.base64;
       if (!m.isBinary) {
         try {
           data = utf8.decode(bytes);
         } catch {
-          // Keep base64.
-          meta?.base64Frames.push(index);
+          try {
+            // Cut inside a character: the text before it, so it's read back as text.
+            if (!cut) throw new Error('not cut');
+            data = utf8.decode(bytes.subarray(0, bytes.length - cutUtf8Tail(bytes)));
+          } catch {
+            // Keep base64.
+            meta?.base64Frames.push(index);
+          }
         }
       }
       return {
@@ -250,6 +259,8 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
         time: (summary.startedAt + m.time) / 1000,
         opcode: m.isBinary ? 2 : 1,
         data,
+        // Only its start is written: an importer treats its end as cut (messagesOf).
+        ...(cut ? { _wirescryCut: true } : {}),
       };
     });
     if (messages.dropped > 0) {
@@ -286,6 +297,8 @@ export interface ImportedMessage {
   /** Milliseconds since the connection started. */
   time: number;
   content: Buffer;
+  /** The file says only its start was kept (`_wirescryCut: true`). */
+  cut?: true;
 }
 
 /** An exchange read from a HAR file, ready for the store. Bodies are decoded already. */
@@ -470,6 +483,8 @@ function messagesOf(value: unknown, startedAt: number): ImportedMessage[] | unde
       isBinary,
       time: Math.min(Math.max(0, time), MAX_MS),
       content,
+      // Read only as true: a file can make more hidden, never less.
+      ...(m._wirescryCut === true ? { cut: true as const } : {}),
     });
   }
   return messages;

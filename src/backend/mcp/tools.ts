@@ -311,7 +311,7 @@ export function createServer(
     'get_websocket_messages',
     {
       title: 'Get a WebSocket’s messages',
-      description: `A captured WebSocket’s messages, oldest first, after an index. Binary messages give their size only.${SAYS}`,
+      description: `A captured WebSocket’s messages, oldest first, after an index. Binary messages give their size only. A message marked cut is only its start; for one imported from a HAR file, its size is what was kept.${SAYS}`,
       inputSchema: messagesInput,
       annotations: READ_ONLY,
     },

@@ -162,6 +162,7 @@ import {
   type StopReason,
 } from './search';
 import { compileQuery } from '../shared/query';
+import { messageCut } from '../shared/message-cut';
 
 /** How long quitting waits to put capturing Android devices back: the app kills the backend after 3 s. */
 const ANDROID_STOP_TIMEOUT_MS = 2000;
@@ -1057,7 +1058,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
       stream: { key: `${prefix}ws:${id}`, fresh: fromStart },
       messages: messages.map((m) => {
         const bytes = Buffer.from(m.base64, 'base64');
-        return { bytes, binary: m.isBinary, cut: bytes.length < m.size };
+        return { bytes, binary: m.isBinary, cut: messageCut(m, bytes.length) };
       }),
       ...(!asker.agent && asker.learnedSince ? { learnedSince: asker.learnedSince } : {}),
     });
