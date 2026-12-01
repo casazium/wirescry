@@ -126,7 +126,9 @@ describe('composer', () => {
   beforeAll(async () => {
     dataDir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-composer-'));
     const upstreamCA = await generateCACertificate();
-    secure = getLocal({ https: upstreamCA });
+    // A client names no host for an IP address (no SNI), so the default certificate is the one
+    // https://[::1] gets: for ::1, as a real server's on that address would be.
+    secure = getLocal({ https: { ...upstreamCA, defaultDomain: '::1' } });
     plain = getLocal();
     await Promise.all([startUpstreamOnPickedPort(secure), startUpstreamOnPickedPort(plain)]);
     for (const server of [secure, plain]) {

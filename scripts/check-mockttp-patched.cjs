@@ -12,9 +12,13 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: headers-only HTTP/2 callback replies',
     'Wirescry patch: non-WebSocket upgrade offers',
     'Wirescry patch: HTTP/2 per-connection headers',
+    'Wirescry patch: IPv6 upstream TLS host',
   ],
   // SERVER_MARKERS.
-  'dist/server/http-combo-server.js': ['Wirescry patch: non-WebSocket upgrade offers'],
+  'dist/server/http-combo-server.js': [
+    'Wirescry patch: non-WebSocket upgrade offers',
+    'Wirescry patch: certificates for unnamed tunnels',
+  ],
   // UTILS_MARKERS.
   'dist/util/request-utils.js': [
     'Wirescry patch: recorded response headers',
@@ -22,6 +26,12 @@ const MOCKTTP_PATCHED_FILES = {
   ],
   // LISTEN_MARKERS.
   'dist/server/mockttp-server.js': ['Wirescry patch: listening address'],
+  // CERT_MARKERS.
+  'dist/util/certificates.js': ['Wirescry patch: certificates for unnamed tunnels'],
+  // PASSTHROUGH_MARKERS.
+  'dist/rules/passthrough-handling.js': ['Wirescry patch: IPv6 upstream TLS host'],
+  // URL_MARKERS.
+  'dist/util/url.js': ['Wirescry patch: IPv6 host with no port'],
 };
 
 /** Throws unless every patched file in Mockttp's package folder holds all its markers. */

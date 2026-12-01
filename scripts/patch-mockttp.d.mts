@@ -10,6 +10,12 @@ export const TRACK_MARKER: string;
 export const CONNECTION_MARKER: string;
 /** Marks the part that lets Wirescry choose the proxy's listening address (LISTEN_TARGET). */
 export const LISTEN_MARKER: string;
+/** Marks the part that takes an IPv6 host's brackets off for upstream TLS (PASSTHROUGH_TARGET). */
+export const IPV6_TLS_MARKER: string;
+/** Marks the parts for certificates for a tunnel's host when the client names none (SERVER_TARGET, CERT_TARGET). */
+export const TUNNEL_CERT_MARKER: string;
+/** Marks the part that reads "[::1]" with no port as an address (URL_TARGET). */
+export const IPV6_HOST_MARKER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */
 export const MARKERS: readonly string[];
 /** The same for SERVER_TARGET. */
@@ -18,6 +24,12 @@ export const SERVER_MARKERS: readonly string[];
 export const UTILS_MARKERS: readonly string[];
 /** The same for LISTEN_TARGET. */
 export const LISTEN_MARKERS: readonly string[];
+/** The same for CERT_TARGET. */
+export const CERT_MARKERS: readonly string[];
+/** The same for PASSTHROUGH_TARGET. */
+export const PASSTHROUGH_MARKERS: readonly string[];
+/** The same for URL_TARGET. */
+export const URL_MARKERS: readonly string[];
 /** One part of the patch: text found exactly once in Mockttp's file, what replaces it, and text only that part has. */
 export interface Edit {
   name: string;
@@ -33,11 +45,20 @@ export const SERVER_EDITS: ReadonlyArray<Edit>;
 export const UTILS_EDITS: ReadonlyArray<Edit>;
 /** The parts for LISTEN_TARGET. */
 export const LISTEN_EDITS: ReadonlyArray<Edit>;
+/** The parts for CERT_TARGET. */
+export const CERT_EDITS: ReadonlyArray<Edit>;
+/** The parts for PASSTHROUGH_TARGET. */
+export const PASSTHROUGH_EDITS: ReadonlyArray<Edit>;
+/** The parts for URL_TARGET. */
+export const URL_EDITS: ReadonlyArray<Edit>;
 /** The patched files, relative to Mockttp's package folder. */
 export const TARGET: string;
 export const SERVER_TARGET: string;
 export const UTILS_TARGET: string;
 export const LISTEN_TARGET: string;
+export const CERT_TARGET: string;
+export const PASSTHROUGH_TARGET: string;
+export const URL_TARGET: string;
 /** The code of wirescryDropConnectionHeaders, as added to UTILS_TARGET. */
 export const CONNECTION_HELPER: string;
 /** The code of wirescryDropUpgradeOffer, as added to TARGET. */
