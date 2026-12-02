@@ -135,9 +135,9 @@ interface Socket extends Backend {
   /**
    * Messages from the start, as text (or bytes for a binary one). `utf16`: text the backend read in
    * another encoding, so its answer has no text. `size`: its size on the wire, when only its start
-   * was kept.
+   * was kept. `cut`: imported from a HAR file that marked it cut, its size the kept size.
    */
-  messages: Array<{ text: string; binary?: boolean; utf16?: boolean; size?: number }>;
+  messages: Array<{ text: string; binary?: boolean; utf16?: boolean; size?: number; cut?: true }>;
   /** Messages dropped from the start. */
   dropped: number;
 }
@@ -152,6 +152,8 @@ function socket(messages: Socket['messages']): Socket {
       isBinary: m.binary === true,
       time: index,
       size: m.size ?? m.text.length,
+      // As the store sets it: only the start was kept.
+      ...((m.size ?? m.text.length) > m.text.length || m.cut ? { cut: true as const } : {}),
     };
     if (!masked) return { ...meta, base64: b64(m.text) };
     if (m.utf16) return { ...meta, base64: b64(mask(m.text, b.all())), masked: { ranges: [] } };
@@ -562,6 +564,44 @@ describe('WebSocket messages masked again', () => {
     m = grow(m, [TOKEN]);
     view.rerender(wsView(b, true, m));
     expect(previews()).toEqual(['Hiding secrets…', `see ${TOKEN.slice(0, 12)}`]);
+  });
+
+  it('holds an imported message marked cut, whose size is what was kept, as one cut here', async () => {
+    const b = socket([
+      { text: `see ${TOKEN.slice(0, 12)}`, cut: true },
+      { text: `see ${TOKEN.slice(0, 12)}` },
+    ]);
+    let m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    b.hold = true;
+    m = grow(m, [TOKEN]);
+    view.rerender(wsView(b, true, m));
+    expect(previews()).toEqual(['Hiding secrets…', `see ${TOKEN.slice(0, 12)}`]);
+  });
+
+  it('says an imported marked message is only its start with Hide Secrets off, and a whole one isn’t', async () => {
+    const b = socket([{ text: 'kept start', cut: true }, { text: 'whole one' }]);
+    render(wsView(b, false, start()));
+    await settle();
+    fireEvent.click(screen.getAllByTestId('ws-message')[0]!);
+    expect(document.querySelector('.ws-detail')!.textContent).toMatch(/Showing the first/);
+    fireEvent.click(screen.getAllByTestId('ws-message')[1]!);
+    expect(document.querySelector('.ws-detail')!.textContent).not.toMatch(/Showing the first/);
+  });
+
+  it('says an opened message is only its start by the stored mark, not the masked copy’s length', async () => {
+    // Masked, the first is shorter than its size, though whole; the second is marked cut.
+    const b = socket([{ text: `token ${TOKEN}` }, { text: 'kept start', cut: true }]);
+    b.knows = [TOKEN];
+    const m = grow(start(), [TOKEN]);
+    render(wsView(b, true, m));
+    await settle();
+    fireEvent.click(screen.getAllByTestId('ws-message')[0]!);
+    expect(document.querySelector('.ws-detail')!.textContent).toContain('token [redacted]');
+    expect(document.querySelector('.ws-detail')!.textContent).not.toMatch(/Showing the first/);
+    fireEvent.click(screen.getAllByTestId('ws-message')[1]!);
+    expect(document.querySelector('.ws-detail')!.textContent).toMatch(/Showing the first/);
   });
 
   it('keeps a message as left, unshown, when its answer hides less than what’s shown', async () => {

@@ -19,6 +19,7 @@ import { cutShort } from '../body-content';
 import type { MaskField } from '../mask-body';
 import type { EventsAnswer, FieldsAnswer, MessagesAnswer } from '../masker';
 import { collectResult, ResultError } from './plugin-result';
+import { messageCut } from '../../shared/message-cut';
 
 type Json = Record<string, unknown>;
 
@@ -532,7 +533,9 @@ export class Reader {
             ? { binary: true as const }
             : { text: m.masked.text }),
         // From the stored bytes: a hidden message's masked copy has none.
-        ...(Buffer.from(page.messages[i]?.base64 ?? '', 'base64').length < m.size
+        ...(page.messages[i] &&
+        (page.messages[i].cut === true ||
+          messageCut(page.messages[i], Buffer.from(page.messages[i].base64, 'base64').length))
           ? { cut: true as const }
           : {}),
       })),

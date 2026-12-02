@@ -192,6 +192,11 @@ export interface WebSocketMessage {
   time: number;
   /** Size in bytes. Content over 64 KB is cut short. */
   size: number;
+  /**
+   * Only its start was kept: cut at 64 KB here, or so marked in the HAR file it was imported from
+   * (whose `size` is then the kept size). Use `messageCut` (shared/message-cut.ts) to read it.
+   */
+  cut?: true;
 }
 
 export interface WebSocketMessages {
