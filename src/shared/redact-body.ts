@@ -2321,7 +2321,10 @@ const latin1 = new TextDecoder('latin1');
  * known values in that view and in the bytes as Latin-1. `type`: the rules to read it by, for a body
  * read as text (a script's, say, which leaves unquoted code alone); else plain text's. A match counts only if it isn't wholly in
  * `skip`, byte ranges already hidden. `cut`: only the start was kept, so a value may run to the
- * end. Learns nothing: binary isn't a place to learn values from.
+ * end, and the start of a known value at the end counts too (`cutTail`). In the printable view, up
+ * to 3 trailing bytes of 0x80 or above (a character cut in half) are left out of that look; as
+ * Latin-1 those bytes are letters, and kept. Learns nothing: binary isn't a place to learn values
+ * from.
  */
 export function secretInBytes(
   bytes: Uint8Array,
@@ -2359,6 +2362,7 @@ export function secretInBytes(
   const found = [
     ...redactBody(strings, options.type ?? 'text/plain', undefined, { cut: options.cut === true }).spans,
     ...known.scan(strings),
+    ...(options.cut && !known.empty ? known.cutTail(strings.slice(0, n - halfCharacter(bytes))) : []),
   ].filter((s) => s.end > s.start);
   if (found.length > 0) {
     const from = new Uint32Array(n);
@@ -2366,7 +2370,26 @@ export function secretInBytes(
     if (found.some((s) => !covered(from[s.start]!, from[s.end - 1]! + 1))) return true;
   }
   if (known.empty) return false;
-  return known.scan(latin1.decode(bytes)).some((s) => s.end > s.start && !covered(s.start, s.end));
+  const asLatin1 = latin1.decode(bytes);
+  return [...known.scan(asLatin1), ...(options.cut ? known.cutTail(asLatin1) : [])].some(
+    (s) => s.end > s.start && !covered(s.start, s.end),
+  );
+}
+
+/**
+ * Trailing bytes of 0x80 or above, up to 3, NULs passed over: what a character cut in half leaves
+ * (a UTF-8 character's first bytes, half a UTF-16 unit), each a line break in the printable view.
+ * Control bytes and line breaks aren't counted: a value followed by them isn't at the end.
+ */
+function halfCharacter(bytes: Uint8Array): number {
+  let count = 0;
+  for (let i = bytes.length - 1; i >= 0 && count < 3; i--) {
+    const byte = bytes[i]!;
+    if (byte === 0) continue;
+    if (byte < 0x80) break;
+    count++;
+  }
+  return count;
 }
 
 /**

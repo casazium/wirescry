@@ -258,6 +258,20 @@ describe('redacted HAR export', () => {
     expect(cutPlain).toMatchObject({ opcode: 2, data: plain.toString('base64'), _wirescryCut: true });
   });
 
+  it('leaves out a cut binary message whose end starts a known secret, and keeps it whole', () => {
+    const ending = Buffer.concat([
+      Buffer.from([0x80, 0x81, 0x05]),
+      Buffer.from(`see ${TOKEN_VALUE.slice(0, 12)}`),
+    ]);
+    const entry = redacted([
+      { data: ending, isBinary: true, size: KB64 + 1 },
+      { data: ending, isBinary: true },
+    ]);
+    const [cut, whole] = entry._webSocketMessages as [Json, Json];
+    expect(cut.data).toBe('');
+    expect(whole.data).toBe(ending.toString('base64'));
+  });
+
   it('hides a secret’s start of 8 characters at a cut text message’s end, and not one of 7', () => {
     const entry = redacted([
       { data: Buffer.from(`see ${TOKEN_VALUE.slice(0, 8)}`), size: KB64 + 1 },
