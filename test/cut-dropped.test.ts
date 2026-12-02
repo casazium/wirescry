@@ -13,7 +13,7 @@ import { PassThrough } from 'node:stream';
 import { getLocal, type Mockttp } from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
-import type { BodyContent, ExchangeDetail, McpStatus } from '../src/shared/api';
+import type { BodyContent, ExchangeDetail, ExchangeSummary, McpStatus } from '../src/shared/api';
 import {
   apiClient,
   exchangesIn,
@@ -512,31 +512,53 @@ describe('a request body cut short, learned before its response is masked', () =
     reply = `you sent ${P}`,
   ): Promise<string | undefined> {
     await upstream.forPost(urlPath).thenReply(200, reply, { 'content-type': 'text/plain' });
-    await new Promise<void>((resolve, reject) => {
-      const req = http.request(
-        {
-          host: '127.0.0.1',
-          port: backend.proxyPort,
-          method: 'POST',
-          path: `http://localhost:${upstream.port}${urlPath}`,
-          headers: { 'content-type': contentType },
-        },
-        (res) => {
-          res.resume();
-          res.on('end', resolve);
-        },
-      );
-      req.on('error', reject);
-      req.end(body);
-    });
     let id: string | undefined;
-    await vi.waitFor(
-      () => {
-        id = exchangesIn(api.messages).find((x) => x.path === urlPath && x.responseSize !== undefined)?.id;
-        expect(id).toBeDefined();
-      },
-      { timeout: 10_000 },
-    );
+    // A connection on to the upstream server can be reset as it's reused (a timing race in this
+    // setup, seen on a loaded CI runner): sent again once, then any failure is reported as itself.
+    for (let attempt = 1; id === undefined; attempt++) {
+      const before = new Set(exchangesIn(api.messages).map((x) => x.id));
+      await new Promise<void>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: backend.proxyPort,
+            method: 'POST',
+            path: `http://localhost:${upstream.port}${urlPath}`,
+            headers: { 'content-type': contentType },
+            // A connection of its own, never one kept from an earlier request.
+            agent: false,
+          },
+          (res) => {
+            res.resume();
+            res.on('end', resolve);
+          },
+        );
+        req.on('error', reject);
+        req.end(body);
+      });
+      let done: ExchangeSummary | undefined;
+      await vi.waitFor(
+        () => {
+          done = exchangesIn(api.messages).find(
+            (x) =>
+              !before.has(x.id) &&
+              x.path === urlPath &&
+              (x.responseSize !== undefined || x.failure !== undefined),
+          );
+          // On a timeout, says what the window had for this path.
+          expect(
+            done,
+            `${urlPath}: ${JSON.stringify(exchangesIn(api.messages).filter((x) => x.path === urlPath))}`,
+          ).toBeDefined();
+        },
+        { timeout: 10_000 },
+      );
+      const failure = done!.failure;
+      if (!failure) id = done!.id;
+      else if (attempt > 1 || failure.kind !== 'reset') {
+        throw new Error(`${urlPath} failed: ${failure.code}, ${failure.message}`);
+      }
+    }
     const shown = await api.send<BodyContent>({
       command: 'getBody',
       exchangeId: id!,
@@ -625,6 +647,20 @@ describe('a request body cut short, learned before its response is masked', () =
       `you sent ${other}`,
     );
     expect((await exported()).response).toBe(`you sent ${other}`);
+  });
+
+  it('sends a request again once when the connection on to the server is reset', async () => {
+    // First, a reset (Mockttp takes rules in order; this one only once), then echoed's own reply.
+    await upstream.forPost('/reset-once').once().thenResetConnection();
+    const whole = `{"password":"${P}"}`;
+    expect(await echoed('/reset-once', whole, 'application/x-custom')).toBe('you sent [redacted]');
+  });
+
+  it('reports a second reset as the failure it is, rather than wait for a response', async () => {
+    await upstream.forPost('/reset-twice').twice().thenResetConnection();
+    await expect(echoed('/reset-twice', '{"note":"x"}', 'application/x-custom')).rejects.toThrow(
+      /\/reset-twice failed: ECONNRESET/,
+    );
   });
 
   it('shows a value no request body held', async () => {
