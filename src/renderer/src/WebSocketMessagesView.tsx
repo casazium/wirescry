@@ -77,6 +77,8 @@ function shownText(m: Message): EntryText {
   if (!masked || 'hidden' in masked) return { kind: 'none' };
   // Shown as text only when it reads as text; otherwise as bytes, in the Hex view.
   if (masked.text !== undefined) {
+    // Text with NULs: the backend checked it byte for byte, and NULs break up what's looked for here.
+    if (masked.text.includes('\0')) return { kind: 'unknown' };
     // The stored message's cut: m.base64 is the masked copy, which can be shorter or longer.
     return { kind: 'text', text: masked.text, cut: m.cut === true };
   }
@@ -84,7 +86,8 @@ function shownText(m: Message): EntryText {
   const bytes = atob(m.base64);
   // Text the backend read in another encoding: UTF-16's NULs can't be read here.
   if (!masked.binary && bytes.includes('\0')) return { kind: 'unknown' };
-  return { kind: 'bytes', text: bytes };
+  // The stored message's cut, as for text: an imported one marked cut keeps its whole size.
+  return { kind: 'bytes', text: bytes, cut: m.cut === true };
 }
 
 /**

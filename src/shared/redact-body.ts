@@ -2362,7 +2362,6 @@ export function secretInBytes(
   const found = [
     ...redactBody(strings, options.type ?? 'text/plain', undefined, { cut: options.cut === true }).spans,
     ...known.scan(strings),
-    ...(options.cut && !known.empty ? known.cutTail(strings.slice(0, n - halfCharacter(bytes))) : []),
   ].filter((s) => s.end > s.start);
   if (found.length > 0) {
     const from = new Uint32Array(n);
@@ -2370,10 +2369,82 @@ export function secretInBytes(
     if (found.some((s) => !covered(from[s.start]!, from[s.end - 1]! + 1))) return true;
   }
   if (known.empty) return false;
-  const asLatin1 = latin1.decode(bytes);
-  return [...known.scan(asLatin1), ...(options.cut ? known.cutTail(asLatin1) : [])].some(
-    (s) => s.end > s.start && !covered(s.start, s.end),
-  );
+  if (options.cut && startsAtCutEnd(bytes, known).some(([start, end]) => !covered(start, end))) return true;
+  return known.scan(latin1.decode(bytes)).some((s) => s.end > s.start && !covered(s.start, s.end));
+}
+
+/** Characters of a view `cutTail` reads back at most: a known value's longest. */
+const CUT_END_CHARS = MAX_KNOWN_LENGTH;
+
+/**
+ * Where `cutTail` stops reading back, in the printable view: whitespace (a line break stands for
+ * every byte that isn't printable), a quote or an angle bracket.
+ */
+const printableStop = (c: number): boolean =>
+  c === 0x09 || c === 0x0a || c === 0x20 || c === 0x22 || c === 0x27 || c === 0x3c || c === 0x3e;
+
+/** The same in bytes read as Latin-1 (windows-1252): the other ASCII whitespace, and a no-break space. */
+const latin1Stop = (b: number): boolean =>
+  (b >= 0x09 && b <= 0x0d) ||
+  b === 0x20 ||
+  b === 0x22 ||
+  b === 0x27 ||
+  b === 0x3c ||
+  b === 0x3e ||
+  b === 0xa0;
+
+/**
+ * The start of a known value (8 or more of its characters, `cutTail`) at the end of bytes of which
+ * only the start was kept, as byte ranges: in the printable view (NULs dropped, every other byte
+ * that isn't printable ASCII a line break), passing over up to 3 trailing bytes of 0x80 or above (a
+ * character cut in half), and in the bytes as Latin-1. Each view is read back only over its last
+ * run, as far as `cutTail` reads, so it's quick on bytes of any length. A string is bytes one
+ * character each (codes 0 to 255), as `atob` gives them, read as bytes are. When both views find
+ * a value, both ranges are given. Nothing if nothing is known.
+ */
+export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): Array<[number, number]> {
+  if (known.empty || bytes.length < 8) return [];
+  const at: (i: number) => number = typeof bytes === 'string' ? (i) => bytes.charCodeAt(i) : (i) => bytes[i]!;
+  const out: Array<[number, number]> = [];
+  // The printable view ends before the trailing bytes of a character cut in half, NULs passed over.
+  let i = bytes.length - 1;
+  for (let half = halfCharacter(bytes.length, at); i >= 0; i--) {
+    const byte = at(i);
+    if (byte === 0) continue;
+    if (half === 0) break;
+    half--;
+  }
+  const end = i + 1;
+  // Its last run, back to where `cutTail` would stop.
+  const codes: number[] = [];
+  const from: number[] = [];
+  for (; i >= 0 && codes.length < CUT_END_CHARS; i--) {
+    const byte = at(i);
+    if (byte === 0) continue;
+    const code = (byte >= 0x20 && byte < 0x7f) || byte === 0x09 ? byte : 0x0a;
+    if (printableStop(code)) break;
+    codes.push(code);
+    from.push(i);
+  }
+  if (codes.length >= 8) {
+    codes.reverse();
+    from.reverse();
+    for (const span of known.cutTail(String.fromCharCode(...codes)))
+      if (span.end > span.start) out.push([from[span.start]!, end]);
+  }
+  // As Latin-1: each byte a character, nothing passed over; its last run.
+  let start = bytes.length;
+  while (start > 0 && bytes.length - start < CUT_END_CHARS && !latin1Stop(at(start - 1))) start--;
+  if (bytes.length - start >= 8) {
+    const run =
+      typeof bytes === 'string'
+        ? Uint8Array.from({ length: bytes.length - start }, (_, k) => at(start + k))
+        : bytes.subarray(start);
+    for (const span of known.cutTail(latin1.decode(run))) {
+      if (span.end > span.start) out.push([start + span.start, start + span.end]);
+    }
+  }
+  return out;
 }
 
 /**
@@ -2381,10 +2452,10 @@ export function secretInBytes(
  * (a UTF-8 character's first bytes, half a UTF-16 unit), each a line break in the printable view.
  * Control bytes and line breaks aren't counted: a value followed by them isn't at the end.
  */
-function halfCharacter(bytes: Uint8Array): number {
+function halfCharacter(length: number, at: (i: number) => number): number {
   let count = 0;
-  for (let i = bytes.length - 1; i >= 0 && count < 3; i--) {
-    const byte = bytes[i]!;
+  for (let i = length - 1; i >= 0 && count < 3; i--) {
+    const byte = at(i);
     if (byte === 0) continue;
     if (byte < 0x80) break;
     count++;

@@ -17,7 +17,7 @@ import type { SseItem } from '../../src/shared/sse';
 import { KnownSecrets, SecretsHidden, type Masking } from '../../src/renderer/src/secrets';
 import { SseEventsView } from '../../src/renderer/src/SseEventsView';
 import { WebSocketMessagesView } from '../../src/renderer/src/WebSocketMessagesView';
-import { KnownValues } from '../../src/shared/redact-body';
+import { KnownValues, secretInBytes } from '../../src/shared/redact-body';
 
 // Fake tokens, made at run time so the file holds nothing a secret scanner flags.
 const TOKEN = 'Zq9x' + 'Tk7Lm2Pw4Rt8Vn6Yb3';
@@ -146,6 +146,7 @@ function socket(messages: Socket['messages']): Socket {
   const b = Object.assign(backend(), { messages, dropped: 0 }) as Socket;
   const one = (index: number, masked: boolean): WebSocketMessages['messages'][number] => {
     const m = b.messages[index]!;
+    const cut = (m.size ?? m.text.length) > m.text.length || m.cut === true;
     const meta = {
       index,
       fromClient: false,
@@ -153,14 +154,19 @@ function socket(messages: Socket['messages']): Socket {
       time: index,
       size: m.size ?? m.text.length,
       // As the store sets it: only the start was kept.
-      ...((m.size ?? m.text.length) > m.text.length || m.cut ? { cut: true as const } : {}),
+      ...(cut ? { cut: true as const } : {}),
     };
-    if (!masked) return { ...meta, base64: b64(m.text) };
+    // A binary message's text is its bytes, one character each.
+    const bytes = m.binary ? Buffer.from(m.text, 'latin1') : Buffer.from(m.text);
+    if (!masked) return { ...meta, base64: bytes.toString('base64') };
     if (m.utf16) return { ...meta, base64: b64(mask(m.text, b.all())), masked: { ranges: [] } };
     if (m.binary) {
-      if (b.all().some((v) => m.text.includes(v)))
+      // As the backend checks bytes: a whole value, or at a cut end, the start of one.
+      const known = new KnownValues();
+      for (const v of b.all()) known.add(v);
+      if (secretInBytes(bytes, known, { cut }))
         return { ...meta, base64: '', masked: { hidden: 'Holds one.' } };
-      return { ...meta, base64: b64(m.text), masked: { ranges: [], binary: true } };
+      return { ...meta, base64: bytes.toString('base64'), masked: { ranges: [], binary: true } };
     }
     const text = mask(m.text, b.all());
     return { ...meta, base64: b64(text), masked: { text, ranges: rangesOf(m.text, b.all()) } };
@@ -228,6 +234,19 @@ describe('WebSocket messages masked again', () => {
     await settle();
     b.fail = opts.fail;
     if (opts.knows !== false) b.knows = [TOKEN];
+    m = grow(m, [TOKEN]);
+    view.rerender(wsView(b, true, m));
+    return { b, m, view };
+  };
+
+  /** Shown with nothing known, then the window learns the token; answers held, so what's held shows. */
+  const learnedHeld = async (messages: Socket['messages']) => {
+    const b = socket(messages);
+    let m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    b.hold = true;
+    b.knows = [TOKEN];
     m = grow(m, [TOKEN]);
     view.rerender(wsView(b, true, m));
     return { b, m, view };
@@ -674,6 +693,73 @@ describe('WebSocket messages masked again', () => {
       'This message holds a value Wirescry knows but couldn’t hide in it.',
     );
     expect(everything()).not.toContain(TOKEN);
+  });
+
+  it('holds a cut binary message whose end starts a new value, asks again and shows it hidden', async () => {
+    const tail = `\u0080\u0081\u0005see ${TOKEN.slice(0, 12)}`;
+    const b = socket([
+      { text: tail, binary: true, size: 70_000 },
+      { text: tail, binary: true },
+      { text: `\u0080\u0081\u0005see ${TOKEN.slice(0, 7)}`, binary: true, size: 70_000 },
+    ]);
+    let m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    // Shown as binary: nothing known yet.
+    expect(previews().every((p) => p.startsWith('Binary,'))).toBe(true);
+    b.hold = true;
+    b.knows = [TOKEN];
+    m = grow(m, [TOKEN]);
+    view.rerender(wsView(b, true, m));
+    // Held at once: the cut one only. Whole, or with 7 characters, it isn't the start of the value.
+    expect(previews()[0]).toBe('Hiding secrets…');
+    expect(previews().slice(1)).not.toContain('Hiding secrets…');
+    await settle();
+    expect(b.asks()).toEqual([[0]]);
+    b.hold = false;
+    b.release();
+    await settle();
+    expect(previews()[0]).toMatch(/^Hidden: Holds one/);
+    expect(previews().slice(1)).not.toContain('Hiding secrets…');
+  });
+
+  it('holds a cut binary message ending in a value’s start before a half character, and in UTF-16', async () => {
+    await learnedHeld([
+      { text: `\u0001see ${TOKEN.slice(0, 12)}\u00e2\u0082`, binary: true, size: 70_000 },
+      { text: `\u0001see ${TOKEN.slice(0, 12)}\u00f0\u009f\u0098\u0080`, binary: true, size: 70_000 },
+      {
+        text: Buffer.from(`see ${TOKEN.slice(0, 12)}`, 'utf16le').toString('latin1'),
+        binary: true,
+        size: 70_000,
+      },
+      { text: `\u0001see ${TOKEN.slice(0, 12)}\n`, binary: true, size: 70_000 },
+    ]);
+    // Up to 3 trailing high bytes are passed over, not 4; NULs dropped; a line break ends it.
+    expect(previews().map((p) => p === 'Hiding secrets…')).toEqual([true, false, true, false]);
+  });
+
+  it('holds an imported binary message marked cut, whose size is what was kept', async () => {
+    await learnedHeld([
+      { text: `\u0001see ${TOKEN.slice(0, 12)}`, binary: true, cut: true },
+      { text: `\u0001see ${TOKEN.slice(0, 12)}`, binary: true },
+    ]);
+    expect(previews().map((p) => p === 'Hiding secrets…')).toEqual([true, false]);
+  });
+
+  it('holds text with a NUL in it for any new value, which the NUL could break up, and not text without', async () => {
+    await learnedHeld([
+      { text: `see ${TOKEN.slice(0, 4)}\u0000${TOKEN.slice(4, 12)}`, size: 70_000 },
+      { text: 'plain text', size: 70_000 },
+    ]);
+    expect(previews().map((p) => p === 'Hiding secrets…')).toEqual([true, false]);
+  });
+
+  it('holds a binary message with a new value in UTF-16, whole, and not one without it', async () => {
+    await learnedHeld([
+      { text: Buffer.from(`\u0001${TOKEN}\u0002`, 'utf16le').toString('latin1'), binary: true },
+      { text: Buffer.from('\u0001plain\u0002', 'utf16le').toString('latin1'), binary: true },
+    ]);
+    expect(previews().map((p) => p === 'Hiding secrets…')).toEqual([true, false]);
   });
 
   it('holds a binary message whose bytes hold a new value, and not one whose bytes don’t', async () => {

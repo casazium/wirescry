@@ -6,7 +6,7 @@
  */
 import type { BodyContent, BodyInfo } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
-import { KnownValues } from '../../shared/redact-body';
+import { KnownValues, startsAtCutEnd } from '../../shared/redact-body';
 import { base64ToBytes } from './bytes';
 import type { Masking } from './secrets';
 
@@ -29,9 +29,16 @@ export function behind(asked: Asked, masking: Masking): boolean {
   return masking.version > asked.version || masking.known !== asked.known;
 }
 
-/** Whether only the start of the body shown was kept: its end may be the start of a value. */
+/**
+ * Whether only the start of the body shown was kept: its end may be the start of a value. As the
+ * backend's `endsCut`: read in part, kept in part, its connection closed before it ended, or an
+ * imported file says only its start was kept.
+ */
 export function shownCut(content: BodyContent, info: BodyInfo | undefined): boolean {
-  return content.truncated || (info !== undefined && (info.incomplete === true || info.stored < info.size));
+  return (
+    content.truncated ||
+    (info !== undefined && (info.incomplete === true || info.cut === true || info.stored < info.size))
+  );
 }
 
 /** At most this much text of new values is checked at once; more is treated as found. */
@@ -58,9 +65,10 @@ function asciiRun(value: string): string | undefined {
 
 /**
  * Whether a value learned since `asked` shows in a masked body as it's shown: in its text, standing
- * alone or joined to other text, at a cut end, or byte for byte in the Hex view. Anything it can't
- * tell counts as found: a new set, too many new values, a set that turned one away, or a body shown
- * as text it has no text for (UTF-16, Latin-1).
+ * alone or joined to other text, at a cut end, or byte for byte in the Hex view (with NULs dropped
+ * too, as UTF-16 in binary reads, and its start at a cut end). Anything it can't tell counts as
+ * found: a new set, too many new values, a set that turned one away, a body shown as text it has no
+ * text for (UTF-16, Latin-1), or text with NULs in it, which break up what it looks for.
  */
 export function newValueShows(content: BodyContent, asked: Asked, masking: Masking, cut: boolean): boolean {
   const masked = content.masked;
@@ -75,6 +83,8 @@ export function newValueShows(content: BodyContent, asked: Asked, masking: Maski
   let found: boolean;
   if (masked.text !== undefined) {
     const { text } = masked;
+    // The backend checks such a body byte for byte; here NULs would break up the runs looked for.
+    if (hasNul(content, text)) return true;
     if (text.length > QUICK_ABOVE) {
       // Each value's run, looked up: found if it's there in any form (and sometimes when it isn't).
       if (values.length > MAX_QUICK_VALUES || escapesLetters(content, text)) return true;
@@ -98,7 +108,10 @@ export function newValueShows(content: BodyContent, asked: Asked, masking: Maski
       (bytes.includes(0) || values.some((v) => [...v].some((c) => c.charCodeAt(0) > 0x7f)))
     )
       return true;
-    found = added.inBytes(bytes);
+    found =
+      added.inBytes(bytes) ||
+      (bytesHaveNul(content, bytes) && added.inBytes(withoutNuls(content, bytes))) ||
+      (cut && startsAtCutEnd(bytes, added).length > 0);
   }
   // A search that gave up (too many values alike) marks the set full.
   return found || added.full;
@@ -128,10 +141,20 @@ export function knownValueLeft(content: BodyContent, known: KnownValues): boolea
 /** `%41` or `\u0041`: a letter or digit escaped, which breaks the run it's in. */
 const ESCAPED_LETTER = /%(?:3\d|[46][1-9a-f]|[57][\da])|\\u00(?:3\d|[46][1-9a-f]|[57][\da])/i;
 
-/** Per answer, worked out once: its bytes, and whether its text escapes a letter or digit. */
-const perBody = new WeakMap<BodyContent, { bytes?: Uint8Array; escapes?: boolean }>();
+/**
+ * Per answer, worked out once: its bytes, them with NULs dropped, whether its text escapes a letter
+ * or digit, and whether its text or its bytes have a NUL.
+ */
+interface PerBody {
+  bytes?: Uint8Array;
+  withoutNuls?: Uint8Array;
+  escapes?: boolean;
+  nul?: boolean;
+  bytesNul?: boolean;
+}
+const perBody = new WeakMap<BodyContent, PerBody>();
 
-function cached(content: BodyContent): { bytes?: Uint8Array; escapes?: boolean } {
+function cached(content: BodyContent): PerBody {
   let entry = perBody.get(content);
   if (!entry) perBody.set(content, (entry = {}));
   return entry;
@@ -142,6 +165,14 @@ const bytesOf = (content: BodyContent): Uint8Array =>
 
 const escapesLetters = (content: BodyContent, text: string): boolean =>
   (cached(content).escapes ??= ESCAPED_LETTER.test(text));
+
+const hasNul = (content: BodyContent, text: string): boolean => (cached(content).nul ??= text.includes('\0'));
+
+const bytesHaveNul = (content: BodyContent, bytes: Uint8Array): boolean =>
+  (cached(content).bytesNul ??= bytes.includes(0));
+
+const withoutNuls = (content: BodyContent, bytes: Uint8Array): Uint8Array =>
+  (cached(content).withoutNuls ??= bytes.filter((b) => b !== 0));
 
 /** A character a value's run is made of, joining it to what's beside it. */
 const TOKEN_CHAR = /[A-Za-z0-9_-]/;
