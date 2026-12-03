@@ -10,7 +10,7 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, onTestFinished } from 'vitest';
@@ -299,11 +299,13 @@ export function run(
   args: string[],
   options: { stdin?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): Run {
+  const startedAt = Date.now();
   const child = spawn(java, args, {
     stdio: [options.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     ...(options.env ? { env: options.env } : {}),
   });
   children.push(child);
+  if (child.pid !== undefined) noteStarted(child.pid, startedAt);
   let stdout = '';
   let stderr = '';
   child.stdout!.on('data', (d) => (stdout += d));
@@ -344,8 +346,33 @@ export function expectAttached(args: string[]) {
   expect(code, why).toBe(0);
 }
 
+/** When the latest program with each pid was started here, so a pid reused is told apart. */
+const started = new Map<number, number>();
+
+/** Notes that a program with `pid` was started at `at` (before it could write a status file). */
+export function noteStarted(pid: number, at: number): void {
+  started.set(pid, at);
+}
+
+/**
+ * The status the program with this pid wrote. An agent's status file is named by pid and an id
+ * and stays after its program ends, and Windows soon gives the pid to another program: so files
+ * last written before the latest program with the pid started here are an earlier program's and
+ * left out, and of the rest the latest written is taken.
+ */
 export async function statusOf(dir: string, pid: number | undefined): Promise<AgentStatus | undefined> {
-  return (await readStatuses(dir)).find((s) => s.pid === pid);
+  if (pid === undefined) return undefined;
+  const since = started.get(pid) ?? -Infinity;
+  let best: { status: AgentStatus; written: number } | undefined;
+  for (const status of await readStatuses(dir)) {
+    if (status.pid !== pid) continue;
+    const info = await stat(path.join(dir, 'status', `${status.pid}-${status.id}.properties`)).catch(
+      () => undefined,
+    );
+    if (!info || info.mtimeMs < since) continue;
+    if (!best || info.mtimeMs > best.written) best = { status, written: info.mtimeMs };
+  }
+  return best?.status;
 }
 
 /**
