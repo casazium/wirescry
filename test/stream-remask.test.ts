@@ -87,8 +87,8 @@ describe('what a new value holds back', () => {
   });
 
   it('looks bytes up as they are, and holds what it can’t read', () => {
-    expect(holds({ kind: 'bytes', text: `\u0000\u0001${TOKEN}ÿ` }, TOKEN)).toBe(true);
-    expect(holds({ kind: 'bytes', text: '\u0000\u0001ÿ' }, TOKEN)).toBe(false);
+    expect(holds({ kind: 'bytes', text: `\u0000\u0001${TOKEN}ÿ`, cut: false }, TOKEN)).toBe(true);
+    expect(holds({ kind: 'bytes', text: '\u0000\u0001ÿ', cut: false }, TOKEN)).toBe(false);
     expect(holds({ kind: 'unknown' }, TOKEN)).toBe(true);
     expect(holds({ kind: 'none' }, TOKEN)).toBe(false);
   });
@@ -106,7 +106,7 @@ describe('what a new value holds back', () => {
   });
 
   it('doesn’t count an escape in bytes, which show as bytes, not text', () => {
-    expect(holds({ kind: 'bytes', text: 'a %41 \\u0061 b' }, TOKEN)).toBe(false);
+    expect(holds({ kind: 'bytes', text: 'a %41 \\u0061 b', cut: false }, TOKEN)).toBe(false);
   });
 });
 
@@ -121,7 +121,7 @@ describe('valueLeft', () => {
     expect(valueLeft(text(`a ${short} b`), known([short]))).toBe(true);
   });
   it('isn’t checked for anything but text, or text over 128 KB', () => {
-    expect(valueLeft({ kind: 'bytes', text: TOKEN }, known([TOKEN]))).toBe(false);
+    expect(valueLeft({ kind: 'bytes', text: TOKEN, cut: false }, known([TOKEN]))).toBe(false);
     expect(valueLeft(text(`${'x '.repeat(70_000)}${TOKEN}`), known([TOKEN]))).toBe(false);
   });
 });

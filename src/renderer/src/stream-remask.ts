@@ -10,9 +10,12 @@
  * - Each new value is looked up once in each entry, by its runs of letters and digits (`includes`),
  *   never the full search: it finds every form the backend masks (as is, percent-encoded, in a form,
  *   with JSON's escapes, joined to other text) unless a letter in it is escaped too, which counts as
- *   found. A hit is only asked for again, so finding more than the backend masks costs little. What
- *   it can miss: a value whose middle was already hidden as another value, with under 8 characters
- *   of it left on either side.
+ *   found. A hit is only asked for again, so finding more than the backend masks costs little.
+ *   Bytes are looked up as they are and with NULs dropped (UTF-16 in binary). At a cut end, the
+ *   start of a value counts too: in text, and in bytes as the backend reads them. What it can
+ *   miss: a value whose middle was already hidden as another value, with under 8 characters of it
+ *   left on either side, and the start of a value at a cut end whose first characters were already
+ *   hidden as another value.
  * - A view keeps a mark: the set and how many of its values have been looked up. An entry that
  *   arrives masked with fewer values than the mark is looked up for those between, once.
  * - An entry found stays held until it's asked for again and the answer lands. An answer that hides
@@ -23,7 +26,7 @@
  */
 import type { LearnedSince, StreamLearned } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
-import { KnownValues } from '../../shared/redact-body';
+import { KnownValues, startsAtCutEnd } from '../../shared/redact-body';
 import type { Asked } from './remask';
 import type { Masking } from './secrets';
 
@@ -33,8 +36,11 @@ export type EntryText =
   | { kind: 'none' }
   /** Text, masked; `cut` if only its start was kept, so its end may start a value. */
   | { kind: 'text'; text: string; cut: boolean }
-  /** Bytes shown as such (binary, Hex), one character per byte. */
-  | { kind: 'bytes'; text: string }
+  /**
+   * Bytes shown as such (binary, Hex), one character per byte (codes 0 to 255); `cut` if only their
+   * start was kept, so their end may start a value.
+   */
+  | { kind: 'bytes'; text: string; cut: boolean }
   /** Shown as text the window can't read (UTF-16, say): any new value counts as found. */
   | { kind: 'unknown' };
 
@@ -88,15 +94,64 @@ function listed(known: KnownValues, from: number, to: number): string[] | undefi
 function batchOf(values: readonly string[]): Batch {
   const set = new KnownValues();
   for (const value of values) set.add(value);
+  // Values listed from one set, which keeps no more alike than this one does: none turned away.
   return { runs: values.map(valueRuns), set };
 }
 
-/** Characters of text a batch would look through in an entry, times its runs. */
+/** At a cut end, at most this many characters are read back (a known value's longest). */
+const CUT_RUN = 4096;
+/** What reading back one character at a cut end costs, in lookups (`cost`'s unit). */
+const CUT_WEIGHT = 1_000;
+
+/** Characters of text a batch would look through in an entry, times its runs, and its cut end. */
 function cost(batch: Batch, entry: EntryText): number {
   if (entry.kind !== 'text' && entry.kind !== 'bytes') return 0;
   let runs = 0;
   for (const r of batch.runs) runs += r?.length ?? 1;
-  return runs * entry.text.length;
+  // Bytes with NULs take three passes: as they are, dropping NULs, and without them.
+  const passes = entry.kind === 'bytes' && hasNul(entry) ? 3 : 1;
+  // A cut end's last run is read back, in two views for bytes.
+  const cut = entry.cut ? lastRun(entry) * CUT_WEIGHT * (entry.kind === 'bytes' ? 2 : 1) : 0;
+  return runs * entry.text.length * passes + cut;
+}
+
+/** Per entry, worked out once: whether its bytes have a NUL, and how long its end's last run is. */
+const perEntry = new WeakMap<object, { nul?: boolean; run?: number }>();
+
+function cachedFor(entry: object): { nul?: boolean; run?: number } {
+  let found = perEntry.get(entry);
+  if (!found) perEntry.set(entry, (found = {}));
+  return found;
+}
+
+const hasNul = (entry: { text: string }): boolean => (cachedFor(entry).nul ??= entry.text.includes('\0'));
+
+/**
+ * About how far back a cut end's last run goes, as `cutTail` reads it: to whitespace, a quote or an
+ * angle bracket, at most CUT_RUN characters (twice that for bytes, where UTF-16 takes two a
+ * character). Never less than either view of bytes reads: a control byte or a NUL goes on.
+ */
+function lastRun(entry: { kind: 'text' | 'bytes'; text: string }): number {
+  const found = cachedFor(entry);
+  if (found.run !== undefined) return found.run;
+  const { text } = entry;
+  let i = text.length;
+  const most = entry.kind === 'bytes' ? 2 * CUT_RUN : CUT_RUN;
+  while (i > 0 && text.length - i < most) {
+    const c = text.charCodeAt(i - 1);
+    if (
+      (c >= 0x09 && c <= 0x0d) ||
+      c === 0x20 ||
+      c === 0x22 ||
+      c === 0x27 ||
+      c === 0x3c ||
+      c === 0x3e ||
+      c === 0xa0
+    )
+      break;
+    i--;
+  }
+  return (found.run = text.length - i);
 }
 
 const escapes = new WeakMap<object, boolean>();
@@ -113,7 +168,15 @@ export function mayShow(entry: EntryText, batch: Batch): boolean {
     if (escaped) return true;
   }
   for (const runs of batch.runs) for (const run of runs!) if (text.includes(run)) return true;
-  return entry.kind === 'text' && entry.cut && batch.set.cutTail(text).length > 0;
+  const withoutNuls = entry.kind === 'bytes' && hasNul(entry) ? text.replaceAll('\0', '') : undefined;
+  if (withoutNuls !== undefined) {
+    // As the backend reads bytes: NULs dropped, so UTF-16 and UTF-32 ASCII read as ASCII.
+    for (const runs of batch.runs) for (const run of runs!) if (withoutNuls.includes(run)) return true;
+  }
+  if (!entry.cut) return false;
+  return entry.kind === 'text'
+    ? batch.set.cutTail(text).length > 0
+    : startsAtCutEnd(text, batch.set).length > 0;
 }
 
 /** As `mayShow`, but found without looking past LOOKUP_BUDGET: never held up, never under-found. */
