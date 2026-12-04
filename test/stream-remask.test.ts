@@ -995,3 +995,142 @@ describe('an entry noted as left by a value the set lacked', () => {
     expect(r.due(10)).toEqual([2]);
   });
 });
+
+describe('adding up the lookups stops once past the budget', () => {
+  const L = (id: string, from: number, vals: string[], size = from + vals.length): StreamLearned => ({
+    id,
+    from,
+    values: vals,
+    size,
+    covered: size,
+  });
+  const at = (id: string, covered: number): StreamCovered => ({ id, covered });
+  /** A cut text entry that notes in `read` when its text is read. */
+  const watched = (index: number, t: string, read: Set<number>): EntryText =>
+    ({
+      kind: 'text',
+      cut: true,
+      get text() {
+        read.add(index);
+        return t;
+      },
+    }) as EntryText;
+  // A cut end of 4,000 characters costs 4,004,000 lookups: 7 fit the budget, the 8th passes it.
+  const end = 'w'.repeat(4_000);
+  const firstEight = [0, 1, 2, 3, 4, 5, 6, 7];
+  /** Entry `found` holds the value; entries before `held` are masked with no word of a set, so held. */
+  type Setup = { count: number; found: number; held?: number };
+  const texts = (found: number) => (i: number) => (i === found ? `${TOKEN} ${end}` : end);
+  // Each set the values come from: the window's (advance) and the stream's own (learn).
+  const ways = {
+    advance: ({ count, found, held = 0 }: Setup, read: Set<number>) => {
+      let m = masking();
+      const r = remaskOf(m);
+      const asked = askedNow(m);
+      const t = texts(found);
+      for (let i = 0; i < count; i++) r.put(i, watched(i, t(i), read), asked, i < held ? undefined : S);
+      read.clear();
+      m = grow(m, [TOKEN]);
+      r.advance(m);
+      return r;
+    },
+    learn: ({ count, found, held = 0 }: Setup, read: Set<number>) => {
+      const m = masking();
+      const r = new StreamRemask(m);
+      r.learn(L('A', 0, []));
+      const asked = askedNow(m);
+      const t = texts(found);
+      for (let i = 0; i < count; i++)
+        r.put(i, watched(i, t(i), read), asked, i < held ? undefined : at('A', 0));
+      read.clear();
+      r.learn(L('A', 0, [TOKEN]));
+      return r;
+    },
+  };
+
+  for (const [way, run] of Object.entries(ways)) {
+    it(`reads only the entries it needs to tell that 2,000 are too many at once (${way})`, () => {
+      const read = new Set<number>();
+      const r = run({ count: 2_000, found: 1_500 }, read);
+      expect(r.working).toBe(true);
+      expect([...read]).toEqual(firstEight);
+      // Every entry is still looked up, in slices.
+      while (r.working) r.work();
+      expect(r.heldAs(1_500)).toBe('checking');
+      expect(r.heldAs(1_501)).toBeUndefined();
+      expect(r.heldAs(0)).toBeUndefined();
+    });
+
+    it(`neither reads nor counts entries held already (${way})`, () => {
+      const read = new Set<number>();
+      // 50 held first, then 2,000 more: the eight read are the first eight not held.
+      const r = run({ count: 2_050, found: 1_500, held: 50 }, read);
+      expect(r.working).toBe(true);
+      expect([...read]).toEqual(firstEight.map((i) => i + 50));
+    });
+
+    it(`reads every entry, and looks each up at once, when all fit (${way})`, () => {
+      const read = new Set<number>();
+      const r = run({ count: 6, found: 3 }, read);
+      expect(r.working).toBe(false);
+      expect(read.size).toBe(6);
+      // Found straight away, not in slices.
+      expect(r.heldAs(3)).toBe('checking');
+      expect(r.heldAs(2)).toBeUndefined();
+    });
+  }
+
+  it('counts what this turn has spent already, reading one entry to tell that more won’t fit', () => {
+    let m = masking();
+    const r = remaskOf(m);
+    const asked = askedNow(m);
+    const read = new Set<number>();
+    // Seven fit: the first value spends 28,028,000 of the budget.
+    for (let i = 0; i < 7; i++) r.put(i, watched(i, end, read), asked, S);
+    m = grow(m, [TOKEN]);
+    r.advance(m);
+    expect(r.working).toBe(false);
+    // Another value in the same turn: the first entry's lookups pass what's left.
+    read.clear();
+    m = grow(m, [OTHER]);
+    r.advance(m);
+    expect(r.working).toBe(true);
+    expect([...read]).toEqual([0]);
+  });
+
+  // Each value here is one run, so an uncut entry's lookups are its length.
+  const half = LOOKUP_BUDGET / 2;
+  const halfText = text('w'.repeat(half));
+  const overHalf = text('w'.repeat(half + 1));
+  const over = text('w'.repeat(LOOKUP_BUDGET + 1));
+  const exactly = {
+    advance: (entries: EntryText[]) => {
+      let m = masking();
+      const r = remaskOf(m);
+      const asked = askedNow(m);
+      entries.forEach((e, i) => r.put(i, e, asked, S));
+      m = grow(m, [TOKEN]);
+      r.advance(m);
+      return r.working;
+    },
+    learn: (entries: EntryText[]) => {
+      const m = masking();
+      const r = new StreamRemask(m);
+      r.learn(L('A', 0, []));
+      const asked = askedNow(m);
+      entries.forEach((e, i) => r.put(i, e, asked, at('A', 0)));
+      r.learn(L('A', 0, [TOKEN]));
+      return r.working;
+    },
+  };
+  for (const [way, waits] of Object.entries(exactly)) {
+    it(`looks up at once what costs exactly the budget, and not one lookup more (${way})`, () => {
+      expect(valueRuns(TOKEN)).toHaveLength(1);
+      expect(Number.isInteger(half)).toBe(true);
+      expect(waits([halfText, halfText])).toBe(false);
+      expect(waits([halfText, overHalf])).toBe(true);
+      // Past the budget at the first entry.
+      expect(waits([over, halfText])).toBe(true);
+    });
+  }
+});

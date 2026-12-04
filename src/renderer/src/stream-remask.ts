@@ -326,6 +326,21 @@ export class StreamRemask {
     return true;
   }
 
+  /**
+   * Whether looking up every entry not held with `batch` fits this turn's budget, spending it if
+   * so. Adding up stops once past the budget, as the answer is then no: working out the rest (a
+   * cut end's last run is read back) took most of the time.
+   */
+  private affordAll(batch: Batch): boolean {
+    let total = 0;
+    for (const [index, { text }] of this.entries) {
+      if (this.held.has(index)) continue;
+      total += cost(batch, text);
+      if (this.spent + total > LOOKUP_BUDGET) return false;
+    }
+    return this.afford(total);
+  }
+
   /** Values an entry waits to be looked up for, in slices, after any it waits for already. */
   private wait(index: number, batch: Batch, kind: Waiting['kind']): void {
     this.pending.set(index, [...(this.pending.get(index) ?? []), { batch, kind }]);
@@ -460,11 +475,8 @@ export class StreamRemask {
     if (changed) this.orphanize();
     const now = this.stream;
     const batch = looked.length > 0 ? batchOf(looked) : undefined;
-    let total = 0;
-    if (batch)
-      for (const [index, { text }] of this.entries) if (!this.held.has(index)) total += cost(batch, text);
     // All at once or none: each entry not done at once waits its turn, held meanwhile.
-    const atOnce = batch !== undefined && this.afford(total);
+    const atOnce = batch !== undefined && this.affordAll(batch);
     for (const [index, entry] of this.entries) {
       const { text } = entry;
       if (text.kind === 'none' || this.held.has(index)) continue;
@@ -604,9 +616,7 @@ export class StreamRemask {
     }
     if (values.length === 0) return false;
     const batch = batchOf(values);
-    let total = 0;
-    for (const [index, { text }] of this.entries) if (!this.held.has(index)) total += cost(batch, text);
-    const atOnce = this.afford(total);
+    const atOnce = this.affordAll(batch);
     let changed = false;
     for (const [index, { text }] of this.entries) {
       if (this.held.has(index)) continue;
