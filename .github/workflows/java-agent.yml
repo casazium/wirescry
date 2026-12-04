@@ -15,6 +15,7 @@ on:
       - src/shared/terminal-env.ts
       - scripts/build-java-agent.mjs
       - scripts/fetch-java-test-jars.mjs
+      - scripts/warm-jdks.mjs
       - test/java-agent*.ts
       - test/java/**
       - package.json
@@ -122,6 +123,14 @@ jobs:
           echo "JAVA_HOME=$build" >> "$GITHUB_ENV"
           echo "WIRESCRY_JAVA_TARGETS=$targets" >> "$GITHUB_ENV"
           echo "WIRESCRY_JAVA_ATTACHER=$attach_home/bin/$exe" >> "$GITHUB_ENV"
+      # On Windows the first program on a JDK has stalled for minutes (Java 11 each time), failing
+      # the tests that started it. Suspected: slow first reads of the JDK from the image's disk. Read
+      # once here; the log's times confirm or rule that out. Only warms: it never fails the job.
+      - name: Read the JDKs once
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: node scripts/warm-jdks.mjs
       # Every test/java-agent*.test.ts file (vitest matches the path's start), across the suites:
       # a new one lands in `core`, so it can't be left out.
       - run: >-

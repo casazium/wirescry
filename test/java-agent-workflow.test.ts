@@ -9,6 +9,15 @@ import { parse } from 'yaml';
 
 type Event = 'pull_request' | 'schedule' | 'workflow_dispatch';
 
+interface Step {
+  name?: string;
+  if?: string;
+  run?: string;
+  uses?: string;
+  'continue-on-error'?: boolean;
+  'timeout-minutes'?: number;
+}
+
 interface Matrix {
   os: string;
   attacher: string;
@@ -19,9 +28,10 @@ interface Matrix {
 const workflow = parse(
   readFileSync(path.join(import.meta.dirname, '..', '.github', 'workflows', 'java-agent.yml'), 'utf8'),
 ) as {
-  on: Record<string, unknown>;
-  jobs: { versions: { 'runs-on': string; strategy: { matrix: Matrix } } };
+  on: Record<string, unknown> & { pull_request: { paths: string[] } };
+  jobs: { versions: { 'runs-on': string; strategy: { matrix: Matrix }; steps: Step[] } };
 };
+const steps = workflow.jobs.versions.steps;
 const matrix = workflow.jobs.versions.strategy.matrix;
 
 /**
@@ -108,5 +118,37 @@ describe('the Java agent workflow’s jobs', () => {
     expect(() => valueFor('[ubuntu-latest, macos-latest]', 'pull_request')).toThrow(
       /unexpected matrix value/,
     );
+  });
+});
+
+describe('reading the JDKs once before the tests, on Windows', () => {
+  const index = (test: (step: Step) => boolean) => steps.findIndex(test);
+  const warm = (step: Step) => step.run === 'node scripts/warm-jdks.mjs';
+  const tests = (step: Step) => /^npx vitest run /.test(step.run ?? '');
+
+  it('runs the script once, on Windows only, after the JDKs are found and before the tests', () => {
+    expect(steps.filter(warm)).toHaveLength(1);
+    const step = steps.find(warm)!;
+    expect(step.if).toBe("runner.os == 'Windows'");
+    const found = index((s) => s.name === 'Find the JDKs');
+    expect(found).toBeGreaterThanOrEqual(0);
+    expect(index(warm)).toBe(found + 1);
+    expect(index(tests)).toBe(index(warm) + 1);
+  });
+
+  it('never fails the job, and is cut off rather than holding it up', () => {
+    const step = steps.find(warm)!;
+    expect(step['continue-on-error']).toBe(true);
+    expect(step['timeout-minutes']).toBeGreaterThan(0);
+    expect(step['timeout-minutes']).toBeLessThanOrEqual(15);
+  });
+
+  it('lets only the warming step fail without failing the job: the tests still can', () => {
+    expect(steps.filter((s) => s['continue-on-error'] !== undefined)).toEqual([steps.find(warm)]);
+    expect(steps.find(tests)).toBeDefined();
+  });
+
+  it('runs on a pull request that changes the script', () => {
+    expect(workflow.on.pull_request.paths).toContain('scripts/warm-jdks.mjs');
   });
 });
