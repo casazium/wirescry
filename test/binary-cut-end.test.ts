@@ -106,21 +106,25 @@ describe('the byte check, for bytes cut short', () => {
     expect(performance.now() - startedAt).toBeLessThan(1_000);
   });
 
-  // Known limits: a fix should flip each of these to true.
-  it('still misses a start written percent-encoded', () => {
-    expect(
-      cutCheck(
-        bytes(JUNK, 'see ', encodeURIComponent(SECRET.slice(0, 4)) + '%2F' + SECRET.slice(4, 12)),
-        knowing(`${SECRET.slice(0, 4)}/${SECRET.slice(4)}`),
-      ),
-    ).toBe(false);
+  // Once known limits (#252), now found; each with its negative.
+  it('finds a start written percent-encoded, not one 7 characters long', () => {
+    const slashed = `${SECRET.slice(0, 4)}/${SECRET.slice(4)}`;
+    const encoded = (n: number) => encodeURIComponent(slashed.slice(0, n));
+    expect(cutCheck(bytes(JUNK, 'see ', encoded(13)), knowing(slashed))).toBe(true);
+    expect(cutCheck(bytes(JUNK, 'see ', encoded(7)), knowing(slashed))).toBe(false);
+    // Not at the end: more after it.
+    expect(cutCheck(bytes(JUNK, 'see ', encoded(13), ' more'), knowing(slashed))).toBe(false);
   });
 
-  it('still misses a value sent as UTF-8 and cut past a letter beyond ASCII after its first 8', () => {
+  it('finds a value sent as UTF-8 and cut past a letter beyond ASCII after its first 8', () => {
     const accented = 'Zq9xTk7L' + 'é' + 'm2Pw4Rt8Vn6';
     expect(cutCheck(bytes(JUNK, ' ', Buffer.from(accented.slice(0, 12), 'utf8')), knowing(accented))).toBe(
-      false,
+      true,
     );
+    // Another value with the same first 8 isn't taken for it.
+    expect(
+      cutCheck(bytes(JUNK, ' ', Buffer.from(accented.slice(0, 8) + 'ü' + 'm2P', 'utf8')), knowing(accented)),
+    ).toBe(false);
   });
 });
 

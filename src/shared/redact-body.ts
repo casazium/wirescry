@@ -88,9 +88,13 @@ function indexBy(index: Map<string, string[]>, key: string, value: string): void
  * JSON's escapes undone, leniently, for finding known values: `\/`, `\\` and `\uXXXX` (a run of
  * text never holds a quote, so `\"` can't appear in one); any other backslash is kept as written.
  * With a map from an index in the result to one in `raw` (a start to the escape's start, an end
- * to after it).
+ * to after it). `cutEnd`: `raw` was cut off, so an escape it ends inside (`\`, `\u`, `\u00`) is left
+ * out, as the cut half of a character is.
  */
-function undoEscapes(raw: string): { decoded: string; rawAt: (i: number, up: boolean) => number } {
+function undoEscapes(
+  raw: string,
+  cutEnd = false,
+): { decoded: string; rawAt: (i: number, up: boolean) => number } {
   const parts: string[] = [];
   const starts: number[] = [];
   const extras: number[] = [];
@@ -105,6 +109,15 @@ function undoEscapes(raw: string): { decoded: string; rawAt: (i: number, up: boo
     else if (next === 'u' && /^[0-9A-Fa-f]{4}$/.test(raw.slice(at + 2, at + 6))) {
       char = String.fromCharCode(parseInt(raw.slice(at + 2, at + 6), 16));
       width = 6;
+    }
+    if (
+      char === undefined &&
+      cutEnd &&
+      (next === undefined || (next === 'u' && /^[0-9A-Fa-f]{0,3}$/.test(raw.slice(at + 2))))
+    ) {
+      // The cut fell inside this escape: what's before it is all there is.
+      raw = raw.slice(0, at);
+      break;
     }
     if (char === undefined) {
       at += 1;
@@ -431,28 +444,14 @@ export class KnownValues implements ValueSink {
    * At the end of a body that was cut off, the tail that begins a known value (or is one): 8+
    * characters of it in the text's last run, which may be that value cut short. The run is read
    * back to whitespace, a quote or an angle bracket, and no further than 4,096 characters, so a
-   * value with a space is caught only if the cut falls in its first word. Each candidate is
-   * compared from the tail's end back, where values that share a start (tokens from one issuer)
-   * differ.
+   * value with a space is caught only if the cut falls in its first word. The run is also read
+   * percent-decoded and with JSON's escapes undone (`decodedTails`), so a start written `%2F` or
+   * `\/` counts too; read so, it's taken whole (a value with `%20` for a space is caught past its
+   * first word). Each candidate is compared from the tail's end back, where values that share a
+   * start (tokens from one issuer) differ.
    */
   cutTail(text: string): Span[] {
     if (text.length < 8) return [];
-    // The earliest start found in any set: the longest tail hidden.
-    let best: Span | undefined;
-    for (const set of this.chain()) {
-      const found = set.cutTailOwn(text);
-      if (found && (!best || found.start < best.start)) best = found;
-    }
-    return best ? [best] : [];
-  }
-
-  /** `cutTail` in this set's own values. */
-  private cutTailOwn(text: string): Span | undefined {
-    if (this.values.size === 0) return undefined;
-    if (!this.headIndex) {
-      this.headIndex = new Map();
-      for (const value of this.values) indexBy(this.headIndex, value.slice(0, 8), value);
-    }
     let runStart = text.length;
     while (
       runStart > 0 &&
@@ -460,6 +459,31 @@ export class KnownValues implements ValueSink {
       !/[\s"'<>]/.test(text[runStart - 1]!)
     ) {
       runStart--;
+    }
+    // The earliest start found in any set and any view: the longest tail hidden.
+    let best: Span | undefined;
+    const consider = (found: Span | undefined): void => {
+      if (found && (!best || found.start < best.start)) best = found;
+    };
+    for (const set of this.chain()) consider(set.cutTailOwn(text, runStart));
+    // The run percent-decoded, or with JSON's escapes undone: each read as a whole, back to where
+    // the raw run starts.
+    for (const { decoded, rawAt } of decodedTails(text.slice(runStart))) {
+      for (const set of this.chain()) {
+        const found = set.cutTailOwn(decoded, 0);
+        if (found)
+          consider({ start: runStart + rawAt(found.start, false), end: text.length, kind: 'known value' });
+      }
+    }
+    return best ? [best] : [];
+  }
+
+  /** `cutTail` in this set's own values, in `text` from `runStart` (its last run) to its end. */
+  private cutTailOwn(text: string, runStart: number): Span | undefined {
+    if (this.values.size === 0 || text.length - runStart < 8) return undefined;
+    if (!this.headIndex) {
+      this.headIndex = new Map();
+      for (const value of this.values) indexBy(this.headIndex, value.slice(0, 8), value);
     }
     let budget = (text.length - runStart) * 16 + 100_000;
     for (let start = runStart; start <= text.length - 8; start++) {
@@ -628,6 +652,63 @@ export class KnownValues implements ValueSink {
     }
     return spans;
   }
+}
+
+/**
+ * How many bytes at the end of `bytes` begin a UTF-8 character without finishing it (0 to 3): a
+ * lead byte and fewer continuation bytes than it calls for. What a cut inside one leaves.
+ */
+export function cutUtf8(bytes: ArrayLike<number>): number {
+  for (let back = 1; back <= Math.min(3, bytes.length); back++) {
+    const byte = bytes[bytes.length - back]!;
+    if (byte >= 0x80 && byte < 0xc0) continue;
+    const needs =
+      byte >= 0xf0 && byte < 0xf5 ? 4 : byte >= 0xe0 && byte < 0xf0 ? 3 : byte >= 0xc2 && byte < 0xe0 ? 2 : 0;
+    if (needs <= back) return 0;
+    // The byte after the lead, if kept, must be one that lead allows (no overlong forms,
+    // surrogates or code points past U+10FFFF).
+    if (back > 1) {
+      const second = bytes[bytes.length - back + 1]!;
+      const [low, high] =
+        byte === 0xe0
+          ? [0xa0, 0xbf]
+          : byte === 0xed
+            ? [0x80, 0x9f]
+            : byte === 0xf0
+              ? [0x90, 0xbf]
+              : byte === 0xf4
+                ? [0x80, 0x8f]
+                : [0x80, 0xbf];
+      if (second < low || second > high) return 0;
+    }
+    return back;
+  }
+  return 0;
+}
+
+/**
+ * The last run of a cut body, read with its escapes undone, for `cutTail`: percent-decoded if it
+ * has a `%`, and with JSON's escapes undone if it has a backslash (each on its own, not one after
+ * the other). An escape the cut fell in is left out: `%`, `%2`, the first bytes of a character
+ * written as escapes (`%C3`), `\`, `\u00`. Each with a map back to the run.
+ */
+function decodedTails(run: string): Array<{ decoded: string; rawAt: (i: number, up: boolean) => number }> {
+  const views: Array<{ decoded: string; rawAt: (i: number, up: boolean) => number }> = [];
+  if (run.includes('%')) {
+    let kept = run.replace(/%[0-9A-Fa-f]?$/, '');
+    const escapes = /(?:%[0-9A-Fa-f]{2})+$/.exec(kept);
+    if (escapes) {
+      const bytes = escapes[0].match(/[0-9A-Fa-f]{2}/g)!.map((hex) => parseInt(hex, 16));
+      kept = kept.slice(0, kept.length - 3 * cutUtf8(bytes));
+    }
+    const view = decodeWithMap(kept);
+    if (view.decoded !== run) views.push(view);
+  }
+  if (run.includes('\\')) {
+    const view = undoEscapes(run, true);
+    if (view.decoded !== run) views.push(view);
+  }
+  return views;
 }
 
 /**
@@ -2444,7 +2525,85 @@ export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): 
       if (span.end > span.start) out.push([start + span.start, start + span.end]);
     }
   }
+  // As UTF-8, for values with letters beyond ASCII: only when its last run has one.
+  const utf8 = utf8Tail(bytes.length, at);
+  if (utf8) {
+    // A cut end's span is never empty: at least 8 characters, to the end.
+    for (const span of known.cutTail(utf8.text)) out.push([utf8.from[span.start]!, bytes.length]);
+  }
   return out;
+}
+
+/** Bytes of a cut end the UTF-8 view reads back at most: twice `cutTail`'s characters. */
+const CUT_END_UTF8_BYTES = 2 * CUT_END_CHARS;
+
+/** Where the UTF-8 view stops reading back: ASCII whitespace and other control bytes, a quote, an angle bracket. */
+const utf8Stop = (b: number): boolean =>
+  b < 0x20 || b === 0x7f || b === 0x20 || b === 0x22 || b === 0x27 || b === 0x3c || b === 0x3e;
+
+/**
+ * The last run of bytes read as UTF-8, for `startsAtCutEnd`: back to a stop byte (`utf8Stop`) or
+ * at most CUT_END_UTF8_BYTES, then decoded forward; bytes that aren't UTF-8 (a stray continuation
+ * byte, an overlong form, a surrogate) end what came before, and the first bytes of a character
+ * the cut fell in are left out. With the byte each UTF-16 unit of it starts at (both halves of a
+ * character beyond the BMP at its first byte). Undefined if what's left is all ASCII, which the
+ * printable view reads already, or under 8 units.
+ */
+function utf8Tail(length: number, at: (i: number) => number): { text: string; from: number[] } | undefined {
+  let start = length;
+  let high = false;
+  while (start > 0 && length - start < CUT_END_UTF8_BYTES && !utf8Stop(at(start - 1))) {
+    if (at(start - 1) >= 0x80) high = true;
+    start--;
+  }
+  // All ASCII: the printable view reads it already.
+  if (!high) return undefined;
+  let end = length;
+  const tail: number[] = [];
+  for (let i = Math.max(start, length - 3); i < length; i++) tail.push(at(i));
+  end -= cutUtf8(tail);
+  let units: number[] = [];
+  let from: number[] = [];
+  let beyond = false;
+  for (let i = start; i < end;) {
+    const b0 = at(i);
+    let code = -1;
+    let width = 1;
+    if (b0 < 0x80) code = b0;
+    else if (b0 >= 0xc2 && b0 < 0xe0) width = 2;
+    else if (b0 >= 0xe0 && b0 < 0xf0) width = 3;
+    else if (b0 >= 0xf0 && b0 < 0xf5) width = 4;
+    if (width > 1 && i + width <= end) {
+      let value = b0 & (0xff >> (width + 1));
+      let ok = true;
+      for (let k = 1; k < width; k++) {
+        const b = at(i + k);
+        if (b < 0x80 || b >= 0xc0) ok = false;
+        value = (value << 6) | (b & 0x3f);
+      }
+      const least = width === 2 ? 0x80 : width === 3 ? 0x800 : 0x10000;
+      if (ok && value >= least && value <= 0x10ffff && (value < 0xd800 || value > 0xdfff)) code = value;
+    }
+    if (code < 0) {
+      // Not UTF-8: the run starts again after this byte.
+      units = [];
+      from = [];
+      beyond = false;
+      i++;
+      continue;
+    }
+    if (code > 0x7f) beyond = true;
+    if (code > 0xffff) {
+      units.push(0xd800 + ((code - 0x10000) >> 10), 0xdc00 + ((code - 0x10000) & 0x3ff));
+      from.push(i, i);
+    } else {
+      units.push(code);
+      from.push(i);
+    }
+    i += width;
+  }
+  if (!beyond || units.length < 8) return undefined;
+  return { text: String.fromCharCode(...units), from };
 }
 
 /**
