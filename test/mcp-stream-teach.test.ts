@@ -28,6 +28,15 @@ vi.mock('../src/backend/masker', async (importOriginal) => {
       if (failing.on && args[0].startsWith(real.AGENT_GROUP)) return { failed: real.MASK_FAILED };
       return super.maskEvents(...args);
     }
+    // What the reader teaches first: taught, not masked.
+    override async learnMessages(...args: Parameters<RealMasker['learnMessages']>) {
+      if (failing.on && args[0].startsWith(real.AGENT_GROUP)) return { failed: real.MASK_FAILED };
+      return super.learnMessages(...args);
+    }
+    override async learnEvents(...args: Parameters<RealMasker['learnEvents']>) {
+      if (failing.on && args[0].startsWith(real.AGENT_GROUP)) return { failed: real.MASK_FAILED };
+      return super.learnEvents(...args);
+    }
   }
   return { ...real, Masker };
 });

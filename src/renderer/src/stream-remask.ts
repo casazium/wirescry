@@ -22,7 +22,9 @@
  *   less than what's shown (the worker lost what the stream taught) isn't shown: the entry says a
  *   value was left in it. One that can't be checked after a few asks says so.
  * - More text times values than a few milliseconds' worth is looked up in slices, off the render
- *   path, with every entry held meanwhile.
+ *   path, with every entry held meanwhile. The few milliseconds are one budget for everything
+ *   looked up at once until the next turn of the window's event loop (a page of entries, the
+ *   values an answer brought, those the window learned), not one each.
  */
 import type { LearnedSince, StreamLearned } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
@@ -56,7 +58,10 @@ interface Batch {
 const PAGE_CHARS = 1_000_000;
 /** Asks in a row that couldn't check an entry before it's shown as not checked. */
 export const MAX_TRIES = 3;
-/** Lookups per check done at once (runs × characters of text): about 5 ms. More go in slices. */
+/**
+ * Lookups done at once (runs × characters of text) until the next turn (a timer): about 5 ms. More
+ * go in slices.
+ */
 export const LOOKUP_BUDGET = 30_000_000;
 /** How long one slice may take. */
 const SLICE_MS = 8;
@@ -179,11 +184,6 @@ export function mayShow(entry: EntryText, batch: Batch): boolean {
     : startsAtCutEnd(text, batch.set).length > 0;
 }
 
-/** As `mayShow`, but found without looking past LOOKUP_BUDGET: never held up, never under-found. */
-function mayShowWithin(entry: EntryText, batch: Batch): boolean {
-  return cost(batch, entry) > LOOKUP_BUDGET || mayShow(entry, batch);
-}
-
 /**
  * Whether a value the window knows still stands alone in an entry's text, masked with everything
  * the backend knows: it didn't know it (its list was full, or it restarted and the stream couldn't
@@ -210,6 +210,15 @@ export interface StreamCovered {
   covered: number;
 }
 
+/**
+ * Values an entry waits to be looked up for, in slices: `hold` if one found holds it to be asked
+ * for again; `left` for values its stream's set lacks (orphans), which mark it left.
+ */
+interface Waiting {
+  batch: Batch;
+  kind: 'hold' | 'left';
+}
+
 interface Entry {
   text: EntryText;
   /** The window's values when it was asked for. */
@@ -223,14 +232,22 @@ export class StreamRemask {
   private readonly entries = new Map<number, Entry>();
   /** Entries a new value may show in: held until asked for again. */
   private readonly held = new Set<number>();
-  /** Entries a value the window knows was left in, asked for again. */
+  /** Entries a value the window knows was left in, asked for again (or kept as such: keepLeft). */
   private readonly left = new Set<number>();
+  /**
+   * Entries a value seen but now lacking from the stream's set (an orphan) may show in. Asked for
+   * again once an orphan is no longer lacking: the set caught up, or was taught it again.
+   */
+  private readonly leftByOrphan = new Set<number>();
   /** Entries that couldn't be checked after MAX_TRIES asks. */
   private readonly unchecked = new Set<number>();
   /** Asks in a row that couldn't check each entry. */
   private readonly tries = new Map<number, number>();
   /** Entries waiting to be looked up in slices: held meanwhile. */
-  private readonly pending = new Map<number, Batch[]>();
+  private readonly pending = new Map<number, Waiting[]>();
+  /** Lookups done at once this turn (see LOOKUP_BUDGET). */
+  private spent = 0;
+  private spending = false;
   /** The set, and how many of its values every entry has been looked up for. */
   private mark: { known: KnownValues; size: number };
   /**
@@ -251,12 +268,16 @@ export class StreamRemask {
    * entry as it lands, marking a hit left. Usually none.
    */
   private orphans: Batch | undefined;
+  /** The orphans' values. */
+  private orphaned = new Set<string>();
   /** Rises whenever what's held changes: for memos of what's shown. */
   changes = 0;
 
   constructor(
     masking: Masking,
     private readonly now: () => number = () => performance.now(),
+    /** Runs `fn` on a later turn (a timer, so between other work): when the budget starts again. */
+    private readonly later: (fn: () => void) => void = (fn) => void setTimeout(fn, 0),
   ) {
     this.mark = { known: masking.known, size: masking.known.size };
   }
@@ -264,8 +285,30 @@ export class StreamRemask {
   /** Whether an entry isn't shown for now, and why. */
   heldAs(index: number): 'checking' | 'left' | 'unchecked' | undefined {
     if (this.held.has(index) || this.pending.has(index)) return 'checking';
-    if (this.left.has(index)) return 'left';
+    if (this.left.has(index) || this.leftByOrphan.has(index)) return 'left';
     return this.unchecked.has(index) ? 'unchecked' : undefined;
+  }
+
+  /**
+   * Whether lookups costing this much can be done at once, within what's left of this turn's
+   * budget; if so, they're counted against it.
+   */
+  private afford(lookups: number): boolean {
+    if (this.spent + lookups > LOOKUP_BUDGET) return false;
+    this.spent += lookups;
+    if (!this.spending) {
+      this.spending = true;
+      this.later(() => {
+        this.spent = 0;
+        this.spending = false;
+      });
+    }
+    return true;
+  }
+
+  /** Values an entry waits to be looked up for, in slices, after any it waits for already. */
+  private wait(index: number, batch: Batch, kind: Waiting['kind']): void {
+    this.pending.set(index, [...(this.pending.get(index) ?? []), { batch, kind }]);
   }
 
   /** Whether any entry is waiting to be looked up in slices (see `work`). */
@@ -293,11 +336,18 @@ export class StreamRemask {
     this.pending.delete(index);
     this.unchecked.delete(index);
     this.tries.delete(index);
+    this.leftByOrphan.delete(index);
     if (again) {
       if (valueLeft(text, this.mark.known)) this.left.add(index);
       else this.left.delete(index);
     }
-    if (text.kind !== 'none' && this.orphans && mayShowWithin(text, this.orphans)) this.left.add(index);
+    if (text.kind !== 'none' && this.orphans) {
+      const lookups = cost(this.orphans, text);
+      // More than a budget's worth can't be told, so it counts as found.
+      if (lookups > LOOKUP_BUDGET) this.leftByOrphan.add(index);
+      else if (!this.afford(lookups)) this.wait(index, this.orphans, 'left');
+      else if (mayShow(text, this.orphans)) this.leftByOrphan.add(index);
+    }
     this.putStream(index, text, tries);
     this.putWindow(index, text, asked);
   }
@@ -325,7 +375,7 @@ export class StreamRemask {
     if (covered < mark.values.length) {
       const batch = batchOf(mark.values.slice(covered));
       entry.stream = { id: mark.id!, covered: mark.values.length };
-      if (cost(batch, text) > LOOKUP_BUDGET) this.pending.set(index, [batch]);
+      if (!this.afford(cost(batch, text))) this.wait(index, batch, 'hold');
       else if (mayShow(text, batch)) this.held.add(index);
     }
     if (entry.stream.covered < mark.size) this.held.add(index);
@@ -346,9 +396,8 @@ export class StreamRemask {
       return;
     }
     const batch = batchOf(values);
-    if (cost(batch, text) > LOOKUP_BUDGET || this.pending.has(index)) {
-      this.pending.set(index, [...(this.pending.get(index) ?? []), batch]);
-    } else if (mayShow(text, batch)) this.held.add(index);
+    if (this.pending.has(index) || !this.afford(cost(batch, text))) this.wait(index, batch, 'hold');
+    else if (mayShow(text, batch)) this.held.add(index);
   }
 
   /** What of the stream's values the window has, to send with an ask. */
@@ -386,15 +435,16 @@ export class StreamRemask {
     }
     let changed = looked.length > 0 || id !== mark.id;
     for (const value of looked) this.seen.add(value);
-    // Only a new set or new values change what's lacking. (An entry noted as left by them isn't
-    // looked up again when they change; one holding a value that comes back is held by the lookup
-    // below. One noted only because its text can't be told, escaped or over the budget, stays left.)
+    // Only a new set or new values change what's lacking. An entry noted as left by an orphan is
+    // asked for again once any orphan is no longer lacking (orphanize).
     if (changed) this.orphanize();
     const now = this.stream;
     const batch = looked.length > 0 ? batchOf(looked) : undefined;
     let total = 0;
     if (batch)
       for (const [index, { text }] of this.entries) if (!this.held.has(index)) total += cost(batch, text);
+    // All at once or none: each entry not done at once waits its turn, held meanwhile.
+    const atOnce = batch !== undefined && this.afford(total);
     for (const [index, entry] of this.entries) {
       const { text } = entry;
       if (text.kind === 'none' || this.held.has(index)) continue;
@@ -403,7 +453,7 @@ export class StreamRemask {
       // or given up as not checked is asked for again only when this answer brings news (a new set
       // or new values), not on every answer.
       if (!stream || (stream.id !== mark.id && stream.id !== now.id)) {
-        const parked = this.left.has(index) || this.unchecked.has(index);
+        const parked = this.left.has(index) || this.leftByOrphan.has(index) || this.unchecked.has(index);
         if (!parked || id !== mark.id || looked.length > 0) {
           this.held.add(index);
           changed = true;
@@ -413,8 +463,8 @@ export class StreamRemask {
       if (stream.id === now.id && stream.covered >= now.values.length) {
         // Masked with all of them already (it came in this answer or after it).
       } else if (batch) {
-        if (total > LOOKUP_BUDGET || this.pending.has(index)) {
-          this.pending.set(index, [...(this.pending.get(index) ?? []), batch]);
+        if (!atOnce || this.pending.has(index)) {
+          this.wait(index, batch, 'hold');
           changed = true;
         } else if (mayShow(text, batch)) {
           this.held.add(index);
@@ -435,11 +485,28 @@ export class StreamRemask {
     return changed;
   }
 
-  /** Works out the values seen that the stream's set lacks. */
+  /**
+   * Works out the values seen that the stream's set lacks. If one it lacked before no longer is,
+   * entries left only by the orphans are held, to be asked for again: what they show was masked
+   * with less, and what's lacking now may not be in them.
+   */
   private orphanize(): void {
     const { has } = this.stream;
     const lacking = [...this.seen].filter((value) => !has.has(value));
+    const before = this.orphaned;
+    // The same: kept as they are (an entry waiting for them is still looked up for them).
+    if (lacking.length === before.size && lacking.every((value) => before.has(value))) return;
+    this.orphaned = new Set(lacking);
     this.orphans = lacking.length > 0 ? batchOf(lacking) : undefined;
+    if (![...before].some((value) => !this.orphaned.has(value))) return;
+    for (const index of this.leftByOrphan) {
+      if (this.left.has(index)) continue;
+      this.leftByOrphan.delete(index);
+      // Held already (its set couldn't be told, say): its tries count on.
+      if (this.held.has(index)) continue;
+      this.held.add(index);
+      this.tries.delete(index);
+    }
   }
 
   /**
@@ -449,6 +516,7 @@ export class StreamRemask {
   keepLeft(index: number): void {
     this.changes++;
     this.held.delete(index);
+    this.pending.delete(index);
     this.tries.delete(index);
     this.left.add(index);
   }
@@ -474,6 +542,7 @@ export class StreamRemask {
       this.entries.delete(index);
       this.held.delete(index);
       this.left.delete(index);
+      this.leftByOrphan.delete(index);
       this.unchecked.delete(index);
       this.tries.delete(index);
       this.pending.delete(index);
@@ -486,6 +555,7 @@ export class StreamRemask {
     this.stream = { id: undefined, size: 0, values: [], has: new Set() };
     this.seen.clear();
     this.orphans = undefined;
+    this.orphaned = new Set();
   }
 
   /**
@@ -516,13 +586,13 @@ export class StreamRemask {
     const batch = batchOf(values);
     let total = 0;
     for (const [index, { text }] of this.entries) if (!this.held.has(index)) total += cost(batch, text);
+    const atOnce = this.afford(total);
     let changed = false;
     for (const [index, { text }] of this.entries) {
       if (this.held.has(index)) continue;
-      if (total > LOOKUP_BUDGET || this.pending.has(index)) {
+      if (!atOnce || this.pending.has(index)) {
         // Held while it waits its turn, with every batch it hasn't been looked up for.
-        const waiting = this.pending.get(index) ?? [];
-        this.pending.set(index, [...waiting, batch]);
+        this.wait(index, batch, 'hold');
         changed = true;
       } else if (mayShow(text, batch)) {
         this.held.add(index);
@@ -533,14 +603,25 @@ export class StreamRemask {
     return changed;
   }
 
-  /** Looks up waiting entries for up to SLICE_MS; whether any are still waiting. */
+  /**
+   * Looks up waiting entries for up to SLICE_MS (not counted against the budget: it runs on its
+   * own, between draws); whether any are still waiting. Orphans that changed meanwhile hold the
+   * entry, to be asked for again.
+   */
   work(): boolean {
     this.changes++;
     const until = this.now() + SLICE_MS;
-    for (const [index, batches] of this.pending) {
+    for (const [index, waiting] of this.pending) {
       const entry = this.entries.get(index);
       this.pending.delete(index);
-      if (entry && batches.some((batch) => mayShow(entry.text, batch))) this.held.add(index);
+      if (entry) {
+        for (const { batch, kind } of waiting) {
+          if (kind === 'hold') {
+            if (mayShow(entry.text, batch)) this.held.add(index);
+          } else if (batch !== this.orphans) this.held.add(index);
+          else if (mayShow(entry.text, batch)) this.leftByOrphan.add(index);
+        }
+      }
       if (this.now() >= until) break;
     }
     return this.pending.size > 0;

@@ -47,6 +47,8 @@ export type FieldsAnswer = Answered<'fields'> | { failed: string };
 export const AGENT_GROUP = 'mcp:';
 /** A page of Server-Sent Events items masked, or why it can't be shown. */
 export type EventsAnswer = Answered<'items'> | { failed: string };
+/** A page of a stream taught and not masked (nothing in it to show), or why it couldn't be. */
+export type LearnAnswer = Answered<'learnedOnly'> | { failed: string };
 
 /** Why a body isn't shown when checking it went wrong. */
 export const MASK_FAILED = 'Couldn’t check this body for secrets.';
@@ -183,6 +185,25 @@ export class Masker {
     return this.answer(await this.enqueue(group, { op: 'messages', ...job }), 'messages');
   }
 
+  /**
+   * A page of a WebSocket's messages taught to its stream's set, not masked: for a stream taught
+   * again from the start, of which nothing is shown. As `mask` otherwise.
+   */
+  async learnMessages(
+    group: string,
+    job: Omit<Extract<MaskJob, { op: 'learnMessages' }>, 'op'>,
+  ): Promise<LearnAnswer> {
+    return this.answer(await this.enqueue(group, { op: 'learnMessages', ...job }), 'learnedOnly');
+  }
+
+  /** As learnMessages, for a Server-Sent Events stream's items. */
+  async learnEvents(
+    group: string,
+    job: Omit<Extract<MaskJob, { op: 'learnEvents' }>, 'op'>,
+  ): Promise<LearnAnswer> {
+    return this.answer(await this.enqueue(group, { op: 'learnEvents', ...job }), 'learnedOnly');
+  }
+
   /** A page of a Server-Sent Events stream's items masked, in order; as `mask` otherwise. */
   async maskEvents(
     group: string,
@@ -192,7 +213,7 @@ export class Masker {
   }
 
   /** The worker's answer of the kind asked for; any other is a fault: the worker is stopped. */
-  private answer<K extends 'masked' | 'messages' | 'items' | 'fields' | 'stamp'>(
+  private answer<K extends 'masked' | 'messages' | 'items' | 'fields' | 'stamp' | 'learnedOnly'>(
     response: Reply | { failed: string },
     key: K,
   ): Answered<K> | { failed: string } {

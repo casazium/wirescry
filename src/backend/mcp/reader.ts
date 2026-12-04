@@ -17,7 +17,7 @@ import { visible } from '../../shared/visible';
 import { isEventStream, type SseItem } from '../../shared/sse';
 import { cutShort } from '../body-content';
 import type { MaskField } from '../mask-body';
-import type { EventsAnswer, FieldsAnswer, MessagesAnswer } from '../masker';
+import type { FieldsAnswer, LearnAnswer } from '../masker';
 import { collectResult, ResultError } from './plugin-result';
 import { messageCut } from '../../shared/message-cut';
 
@@ -79,7 +79,7 @@ export class StreamLost extends Error {
  * What an agent's teaching job did, checked: a stream the worker lost is StreamLost (the reader
  * teaches it again from the start), and one it couldn't check is an error, never counted as taught.
  */
-export function checkTaught(answer: MessagesAnswer | EventsAnswer): void {
+export function checkTaught(answer: LearnAnswer): void {
   if ('failed' in answer) throw new ReadError('Couldn’t check this stream for secrets. Try again.');
   if (answer.lost) throw new StreamLost();
 }

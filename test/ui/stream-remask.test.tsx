@@ -472,6 +472,31 @@ describe('WebSocket messages masked again', () => {
     expect(previews()).toEqual(['first', 'late [redacted]']);
   });
 
+  it('looks a page landing behind many new values up in slices past the budget, and shows the misses', async () => {
+    // 300 values the window learns while a page of big messages is out: 60% of the budget each.
+    const many = Array.from({ length: 300 }, (_, i) => `Vb${i.toString(36).padStart(4, '0')}Qx7Lw2Mz9`);
+    const big = (head: string) => `${head} ${'w'.repeat(60_000)}`;
+    const b = socket([{ text: 'first' }]);
+    let m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    b.messages.push({ text: big('one') }, { text: big(`two ${many[9]}`) }, { text: big('three') });
+    b.hold = true;
+    view.rerender(wsView(b, true, m));
+    await settle();
+    m = grow(m, many);
+    view.rerender(wsView(b, true, m));
+    // Masked before the worker knew them.
+    b.release();
+    await settle();
+    b.hold = false;
+    b.knows = many;
+    await later(1_000);
+    // The misses were looked up in slices and shown; the hit was asked for again and shown masked.
+    expect(previews().map((p) => p.replace(/ w+$/, ''))).toEqual(['first', 'one', 'two [redacted]', 'three']);
+    expect(b.asks()).toEqual([[2]]);
+  });
+
   it('asks one at a time, the next spaced from when the last landed', async () => {
     const b = socket([{ text: `a ${TOKEN}` }, { text: `b ${OTHER}` }]);
     let m = start();
@@ -1155,6 +1180,48 @@ describe('values the stream itself taught', () => {
     await later(60_000);
     expect(b.asks()).toEqual([[0, 1, 2]]);
     expect(sinces(b).at(-1)).toEqual({ id: 'set-1', since: 1 });
+  });
+
+  /**
+   * The token taught by message 0; then the backend lost the stream and made its set again, its
+   * list cut short before the token, and a message landed that the window can't tell holds it or
+   * not (an escaped letter): noted as left.
+   */
+  const leftByOrphan = async () => {
+    const b = socket([{ text: JSON.stringify({ token: TOKEN }) }]);
+    b.stream.values.push(TOKEN);
+    const m = start();
+    const view = render(wsView(b, true, m));
+    await settle();
+    b.stream = { id: 'set-2', values: [TOKEN] };
+    b.listCap = 0;
+    b.messages.push({ text: 'see %41bc' });
+    view.rerender(wsView(b, true, m));
+    await settle();
+    return { b, m, view };
+  };
+
+  it('asks again for a message noted as left once the set catches up, and shows it', async () => {
+    const { b, m, view } = await leftByOrphan();
+    expect(previews()[1]).not.toBe('see %41bc');
+    // A later page brings the rest of the list.
+    b.listCap = undefined;
+    b.messages.push({ text: 'more' });
+    view.rerender(wsView(b, true, m));
+    await settle();
+    await later(30_000);
+    expect(previews()).toEqual(['{"token":"[redacted]"}', 'see %41bc', 'more']);
+    expect(b.asks().flat()).toContain(1);
+    expect(everything()).not.toContain(TOKEN);
+  });
+
+  it('doesn’t ask again for a message noted as left while the set still lacks the value', async () => {
+    const { b } = await leftByOrphan();
+    await later(60_000);
+    expect(previews()[1]).not.toBe('see %41bc');
+    expect(screen.getByText(/holds a value Wirescry knows but couldn’t hide in it/)).toBeTruthy();
+    expect(b.asks().flat()).not.toContain(1);
+    expect(everything()).not.toContain(TOKEN);
   });
 
   it('takes the set an ask again was answered with: taught again meanwhile, its message is shown', async () => {
