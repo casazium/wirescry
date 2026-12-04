@@ -7,6 +7,10 @@
  * it answers none (Mockttp builds that socket without automatic pongs): a server's pings go to
  * the client, whose pongs are passed back.
  *
+ * Toward a peer that doesn't read, Wirescry's pongs are sent only once what it wrote before has
+ * gone; so the cut tests first fill the way to it (how much that takes varies by OS), and the
+ * cut comes at the 61st ping after that.
+ *
  * The steady pings come 5 at a time every 5 ms, so no read holds more than 60 (ws cuts that at
  * once, reading or not; the last test) unless 13 turns run together. That relies on the proxy
  * running in this process, as it does: each timer turn is followed by a poll that reads what
@@ -24,7 +28,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
-import { connectApi, TOKEN, UI_ORIGIN } from './helpers';
+import { apiClient, connectApi, httpViaProxy, TOKEN, UI_ORIGIN } from './helpers';
 
 function tunnel(proxyPort: number, target: string): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
@@ -67,6 +71,8 @@ async function serve(onConnection: (ws: WebSocket) => void, autoPong = true): Pr
   wss.on('connection', onConnection);
   return wss;
 }
+/** More than the OS holds between two sockets on one computer, written toward a peer that doesn't read. */
+const FILL = 24 * 1024 * 1024;
 const portOf = (wss: WebSocketServer) => (wss.address() as net.AddressInfo).port;
 const socketOf = (ws: WebSocket) => (ws as unknown as { _socket: net.Socket })._socket;
 
@@ -124,7 +130,12 @@ describe('a WebSocket peer that floods pings', () => {
 
   it('cuts a client that pings through the proxy without reading, and goes on working', async () => {
     let serverPings = 0;
-    const server = await serve((ws) => ws.on('ping', () => serverPings++), false);
+    // The server first sends more than the computer holds between Wirescry and a client that
+    // doesn't read, so Wirescry's pongs wait behind it from the start, whatever the OS.
+    const server = await serve((ws) => {
+      ws.on('ping', () => serverPings++);
+      ws.send(Buffer.alloc(FILL));
+    }, false);
     let client: WebSocket | undefined;
     try {
       let socket: net.Socket;
@@ -170,12 +181,28 @@ describe('a WebSocket peer that floods pings', () => {
   }, 60_000);
 
   it("cuts a client of Wirescry's own API that pings without reading, and the API goes on working", async () => {
+    // A 2 MB body to ask for: replies the client doesn't read fill the way to it, so Wirescry's
+    // pongs wait behind them from the start, whatever the OS.
+    const upstream = http.createServer((_req, res) => res.end(Buffer.alloc(2 * 1024 * 1024, 0x61)));
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const helper = await apiClient(backend.apiPort);
+    await httpViaProxy(
+      backend.proxyPort,
+      `http://127.0.0.1:${(upstream.address() as net.AddressInfo).port}/big`,
+    );
+    const exchangeId = await helper.completed('/big');
+    helper.close();
+    upstream.close();
+
     const hostile = connectApi(backend.apiPort, { token: TOKEN, origin: UI_ORIGIN });
     hostile.on('error', () => {});
     let next: WebSocket | undefined;
     try {
       await opened(hostile);
       socketOf(hostile).pause();
+      for (let id = 1; id <= FILL / (2 * 1024 * 1024); id++) {
+        hostile.send(JSON.stringify({ id, command: 'getBody', exchangeId, side: 'response' }));
+      }
       expect(await pingSteadily(hostile, 45_000)).toMatchObject({ cut: true });
 
       next = connectApi(backend.apiPort, { token: TOKEN, origin: UI_ORIGIN });
