@@ -217,6 +217,22 @@ export type MaskedMessage =
 export const MESSAGE_FAILED = 'Couldn’t check this message for secrets.';
 export const EVENT_FAILED = 'Couldn’t check this event for secrets.';
 
+const messageType = (binary: boolean): string => (binary ? 'application/octet-stream' : 'text/plain');
+
+/**
+ * What a page of messages teaches, learned into `known` without masking them: maskMessages' first
+ * pass, for a stream taught again (nothing of it is shown).
+ */
+export function learnMessages(messages: readonly MessageBytes[], known: KnownValues): void {
+  for (const { bytes, binary, cut } of messages) {
+    try {
+      learnFrom(bytes, messageType(binary), cut, known);
+    } catch {
+      // Learned nothing from it; masking it would hide it if it fails again.
+    }
+  }
+}
+
 /**
  * A page of WebSocket messages masked, in order, with the stream's known values. Read twice: once
  * to learn, so a value found in any message of the page is hidden in all of them, and in later
@@ -231,18 +247,11 @@ export function maskMessages(
   /** Called between learning from the messages and masking them. */
   afterLearn?: () => void,
 ): MaskedMessage[] {
-  const type = (binary: boolean): string => (binary ? 'application/octet-stream' : 'text/plain');
-  for (const { bytes, binary, cut } of messages) {
-    try {
-      learnFrom(bytes, type(binary), cut, known);
-    } catch {
-      // Learned nothing from it; it's hidden below if it fails again.
-    }
-  }
+  learnMessages(messages, known);
   afterLearn?.();
   return messages.map(({ bytes, binary, cut }): MaskedMessage => {
     try {
-      const result = maskOne(bytes, type(binary), cut, known);
+      const result = maskOne(bytes, messageType(binary), cut, known);
       if ('hidden' in result) return result;
       const { literals: _literals, ...masked } = result;
       void _literals;
@@ -258,6 +267,37 @@ export function maskString(text: string, known: KnownValues, cut = false): strin
   return applySpans(text, redactBody(text, 'text/plain', known, { cut }).spans);
 }
 
+/** One item masked with `known`, learning what it holds. */
+function maskSseItem(item: SseItem, known: KnownValues, maskText: typeof maskString): SseItem {
+  if (item.kind === 'comment') return { ...item, text: maskText(item.text, known) };
+  if (item.kind === 'retry') return item;
+  return {
+    ...item,
+    type: maskText(item.type, known),
+    data: maskText(item.data, known, item.cut === true),
+    ...(item.id !== undefined ? { id: maskText(item.id, known) } : {}),
+  };
+}
+
+/**
+ * What a page of items teaches, learned into `known` and nothing kept: maskSseItems' first pass,
+ * for a stream taught again (nothing of it is shown).
+ */
+export function learnSseItems(
+  items: readonly SseItem[],
+  known: KnownValues,
+  /** For tests: how one string is masked. */
+  maskText: typeof maskString = maskString,
+): void {
+  for (const item of items) {
+    try {
+      maskSseItem(item, known, maskText);
+    } catch {
+      // Learned nothing from it.
+    }
+  }
+}
+
 /**
  * Server-Sent Events items masked, in order, with the stream's known values: an event's data, type
  * and ID, and a comment's text. A retry is a number. One that can't be checked says so.
@@ -270,24 +310,9 @@ export function maskSseItems(
   /** Called between learning from the items and masking them. */
   afterLearn?: () => void,
 ): SseItem[] {
-  const each = (item: SseItem): SseItem => {
-    if (item.kind === 'comment') return { ...item, text: maskText(item.text, known) };
-    if (item.kind === 'retry') return item;
-    return {
-      ...item,
-      type: maskText(item.type, known),
-      data: maskText(item.data, known, item.cut === true),
-      ...(item.id !== undefined ? { id: maskText(item.id, known) } : {}),
-    };
-  };
+  const each = (item: SseItem): SseItem => maskSseItem(item, known, maskText);
   // Once to learn, so a value found in any item is hidden in all of them.
-  for (const item of items) {
-    try {
-      each(item);
-    } catch {
-      // Learned nothing from it.
-    }
-  }
+  learnSseItems(items, known, maskText);
   afterLearn?.();
   return items.map((item) => {
     try {

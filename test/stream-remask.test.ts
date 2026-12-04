@@ -602,3 +602,396 @@ describe('values the stream itself taught', () => {
     expect([r.heldAs(1), r.heldAs(2), r.heldAs(3)]).toEqual(['left', 'left', undefined]);
   });
 });
+
+describe('one lookup budget until the window draws', () => {
+  /** Values made at run time, each one run of letters and digits. */
+  const values = (n: number, tag: string): string[] =>
+    Array.from({ length: n }, (_, i) => `${tag}${i.toString(36).padStart(4, '0')}Qx7Lw2Mz9`);
+  // 600 values looked up in 30,000 characters: 60% of the budget.
+  const MANY = values(600, 'Vb');
+  const SIZE = Math.ceil((LOOKUP_BUDGET * 0.6) / MANY.length);
+  const filler = (tail = ''): EntryText => text(`${'w'.repeat(SIZE - tail.length - 1)} ${tail}`);
+  const L = (id: string, from: number, vals: string[], size = from + vals.length): StreamLearned => ({
+    id,
+    from,
+    values: vals,
+    size,
+    covered: size,
+  });
+  /** A StreamRemask whose budget starts again only when the test ends the turn. */
+  const turns = (m: Masking) => {
+    const queued: Array<() => void> = [];
+    const r = new StreamRemask(m, undefined, (fn) => queued.push(fn));
+    r.learn(L('A', 0, []));
+    return { r, end: () => queued.splice(0).forEach((fn) => fn()) };
+  };
+
+  it('shares one budget across a page of entries: the rest wait their turn, held, then misses are shown', () => {
+    const m = masking();
+    const before = askedNow(m);
+    const { r } = turns(m);
+    r.advance(grow(m, MANY));
+    // Each was masked before the window learned them: 60% of the budget each.
+    r.put(1, filler(), before, { id: 'A', covered: 0 });
+    expect(r.working).toBe(false);
+    r.put(2, filler(MANY[7]), before, { id: 'A', covered: 0 });
+    r.put(3, filler(), before, { id: 'A', covered: 0 });
+    expect(r.working).toBe(true);
+    expect([r.heldAs(1), r.heldAs(2), r.heldAs(3)]).toEqual([undefined, 'checking', 'checking']);
+    while (r.working) r.work();
+    expect([r.heldAs(2), r.heldAs(3)]).toEqual(['checking', undefined]);
+  });
+
+  it('gives each turn a budget of its own', () => {
+    const m = masking();
+    const before = askedNow(m);
+    const { r, end } = turns(m);
+    r.advance(grow(m, MANY));
+    for (let i = 1; i <= 3; i++) {
+      r.put(i, filler(), before, { id: 'A', covered: 0 });
+      end();
+    }
+    expect(r.working).toBe(false);
+    expect([r.heldAs(1), r.heldAs(2), r.heldAs(3)]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('starts the budget again once the window has had a chance to draw, by default', async () => {
+    const m = masking();
+    const before = askedNow(m);
+    const r = new StreamRemask(m);
+    r.learn(L('A', 0, []));
+    r.advance(grow(m, MANY));
+    r.put(1, filler(), before, { id: 'A', covered: 0 });
+    r.put(2, filler(), before, { id: 'A', covered: 0 });
+    expect(r.heldAs(2)).toBe('checking');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    r.put(3, filler(), before, { id: 'A', covered: 0 });
+    expect(r.heldAs(3)).toBeUndefined();
+  });
+
+  it('shares it between the window’s values, the stream’s and each entry', () => {
+    const m = masking();
+    const { r, end } = turns(m);
+    const asked = askedNow(m);
+    r.put(1, filler(), asked, { id: 'A', covered: 0 });
+    r.put(2, filler(), asked, { id: 'A', covered: 0 });
+    end();
+    // The window learns values: 2 × 60% at once is over the budget, so both wait.
+    r.advance(grow(m, MANY));
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', 'checking']);
+    while (r.working) r.work();
+    end();
+    // The stream's own values: 2 × 40% at once, then one more entry behind them, 40% more.
+    r.learn(L('A', 0, MANY.slice(0, 400)));
+    expect(r.working).toBe(false);
+    r.put(3, filler(), askedNow(m), { id: 'A', covered: 0 });
+    expect(r.working).toBe(true);
+    expect(r.heldAs(3)).toBe('checking');
+  });
+
+  it('doesn’t count lookups done in slices against the budget', () => {
+    const m = masking();
+    const before = askedNow(m);
+    const { r, end } = turns(m);
+    r.advance(grow(m, MANY));
+    for (let i = 1; i <= 4; i++) r.put(i, filler(), before, { id: 'A', covered: 0 });
+    end();
+    while (r.working) r.work();
+    r.put(5, filler(), before, { id: 'A', covered: 0 });
+    expect(r.working).toBe(false);
+    expect(r.heldAs(5)).toBeUndefined();
+  });
+
+  it('looks a seen value the set lacks up in slices past the budget: held meanwhile, never noted as left unfound', () => {
+    const m = masking();
+    const { r } = turns(m);
+    const asked = askedNow(m);
+    // Seen, then a new set without them: 600 orphans.
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.put(1, filler(), asked, { id: 'C', covered: 0 });
+    r.put(2, filler(), asked, { id: 'C', covered: 0 });
+    r.put(3, filler(MANY[5]), asked, { id: 'C', covered: 0 });
+    expect([r.heldAs(1), r.heldAs(2), r.heldAs(3)]).toEqual([undefined, 'checking', 'checking']);
+    while (r.working) r.work();
+    expect([r.heldAs(2), r.heldAs(3)]).toEqual([undefined, 'left']);
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('counts the window’s values learned after a page against the same turn’s budget', () => {
+    const m = masking();
+    const { r, end } = turns(m);
+    const asked = askedNow(m);
+    r.put(1, filler(), asked, { id: 'A', covered: 0 });
+    end();
+    // The stream's own values: 60% at once, then the window's, 60% more, in the same turn.
+    r.learn(L('A', 0, MANY));
+    expect(r.working).toBe(false);
+    r.advance(grow(m, values(600, 'Kc')));
+    expect(r.working).toBe(true);
+    expect(r.heldAs(1)).toBe('checking');
+    while (r.working) r.work();
+    expect(r.heldAs(1)).toBeUndefined();
+  });
+
+  it('keeps an entry waiting for orphans as it was when they didn’t change: not asked for again on a miss', () => {
+    const m = masking();
+    const { r } = turns(m);
+    const asked = askedNow(m);
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.put(1, filler(), asked, { id: 'C', covered: 0 });
+    r.put(2, filler(), asked, { id: 'C', covered: 0 });
+    expect(r.working).toBe(true);
+    // The set learns another value: the orphans are the same.
+    r.learn(L('C', 0, [THIRD]));
+    while (r.working) r.work();
+    expect(r.heldAs(2)).toBeUndefined();
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('notes an entry left at once when its orphans alone are more than the whole budget', () => {
+    const m = masking();
+    const { r } = turns(m);
+    const asked = askedNow(m);
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    // 600 orphans in 60,000 characters: 120% of the budget, so it can't be told.
+    r.put(1, text('w'.repeat(SIZE * 2)), asked, { id: 'C', covered: 0 });
+    expect(r.working).toBe(false);
+    expect(r.heldAs(1)).toBe('left');
+  });
+
+  it('notes an entry left when it’s waiting its turn and an answer hides less', () => {
+    const m = masking();
+    const before = askedNow(m);
+    const { r } = turns(m);
+    r.advance(grow(m, MANY));
+    r.put(1, filler(), before, { id: 'A', covered: 0 });
+    r.put(2, filler(), before, { id: 'A', covered: 0 });
+    expect(r.heldAs(2)).toBe('checking');
+    r.keepLeft(2);
+    expect(r.heldAs(2)).toBe('left');
+    while (r.working) r.work();
+    expect(r.heldAs(2)).toBe('left');
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('shares the budget between an entry’s own lookups: orphans at once, the window’s values after', () => {
+    const m = masking();
+    const before = askedNow(m);
+    const { r } = turns(m);
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.advance(grow(m, values(600, 'Kc')));
+    // One entry: 60% for the orphans, then 60% for the window's values, past the budget.
+    r.put(1, filler(), before, { id: 'C', covered: 0 });
+    expect(r.working).toBe(true);
+    expect(r.heldAs(1)).toBe('checking');
+    while (r.working) r.work();
+    expect(r.heldAs(1)).toBeUndefined();
+  });
+
+  it('works an entry waiting for both kinds: a window value found holds it, an orphan found notes it left', () => {
+    const m = masking();
+    const before = askedNow(m);
+    const { r } = turns(m);
+    const window = values(600, 'Kc');
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.advance(grow(m, window));
+    r.put(9, filler(), before, { id: 'C', covered: 0 });
+    // Past the budget: each waits for the orphans and the window's values.
+    r.put(1, filler(window[3]), before, { id: 'C', covered: 0 });
+    r.put(2, filler(MANY[3]), before, { id: 'C', covered: 0 });
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', 'checking']);
+    while (r.working) r.work();
+    expect([r.heldAs(1), r.heldAs(2)]).toEqual(['checking', 'left']);
+    expect(r.due(10)).toEqual([1]);
+  });
+
+  it('holds an entry waiting for orphans that are all gone meanwhile, to be asked for again', () => {
+    const m = masking();
+    const { r } = turns(m);
+    const asked = askedNow(m);
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.put(1, filler(), asked, { id: 'C', covered: 0 });
+    r.put(2, filler(), asked, { id: 'C', covered: 0 });
+    // The set is taught every one of them again: none lacking.
+    r.learn(L('C', 0, MANY));
+    while (r.working) r.work();
+    expect(r.heldAs(2)).toBe('checking');
+    expect(r.due(10)).toContain(2);
+  });
+
+  it('looks an entry put again afresh, not for what it waited for before', () => {
+    const m = masking();
+    const { r, end } = turns(m);
+    const asked = askedNow(m);
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.put(1, filler(), asked, { id: 'C', covered: 0 });
+    r.put(2, filler(MANY[1]), asked, { id: 'C', covered: 0 });
+    expect(r.heldAs(2)).toBe('checking');
+    end();
+    // Its answer, asked for again: masked, the orphan gone from it.
+    r.put(2, text('hello [redacted]'), asked, { id: 'C', covered: 0 }, true);
+    expect(r.working).toBe(false);
+    expect(r.heldAs(2)).toBeUndefined();
+  });
+
+  it('holds an entry waiting for orphans that changed meanwhile, to be asked for again', () => {
+    const m = masking();
+    const { r } = turns(m);
+    const asked = askedNow(m);
+    r.learn(L('B', 0, MANY));
+    r.learn(L('C', 0, []));
+    r.put(1, filler(), asked, { id: 'C', covered: 0 });
+    r.put(2, filler(), asked, { id: 'C', covered: 0 });
+    expect(r.working).toBe(true);
+    // The set is taught one of them again before the slice runs.
+    r.learn(L('C', 0, [MANY[0]!]));
+    while (r.working) r.work();
+    expect(r.heldAs(2)).toBe('checking');
+    expect(r.due(10)).toContain(2);
+  });
+});
+
+describe('an entry noted as left by a value the set lacked', () => {
+  const L = (id: string, from: number, vals: string[], size = from + vals.length): StreamLearned => ({
+    id,
+    from,
+    values: vals,
+    size,
+    covered: size,
+  });
+  /** Entry 2 masked when the set's list was cut before a value it had seen: noted as left. */
+  const leftEntry = () => {
+    const m = masking();
+    const r = new StreamRemask(m);
+    const asked = askedNow(m);
+    r.learn(L('A', 0, [TOKEN]));
+    // Lost, taught again: its list cut before the token.
+    r.learn(L('B', 0, [], 1));
+    r.put(2, text(`hello ${TOKEN}`), asked, { id: 'B', covered: 1 });
+    expect(r.heldAs(2)).toBe('left');
+    return { r, asked };
+  };
+
+  it('is asked for again once the set catches up, and shown when its answer is masked', () => {
+    const { r, asked } = leftEntry();
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('checking');
+    expect(r.due(10)).toEqual([2]);
+    r.put(2, text('hello [redacted]'), asked, { id: 'B', covered: 1 }, true);
+    expect(r.heldAs(2)).toBeUndefined();
+  });
+
+  it('is asked for again when a new set has the value back', () => {
+    const { r } = leftEntry();
+    r.learn(L('C', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('checking');
+  });
+
+  it('stays left while the set still lacks it: other values, or more lacking, don’t release it', () => {
+    const { r } = leftEntry();
+    r.learn(L('B', 0, [OTHER]));
+    expect(r.heldAs(2)).toBe('left');
+    // A new set lacking both: more orphans, none gone.
+    r.learn(L('C', 0, []));
+    expect(r.heldAs(2)).toBe('left');
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('stays left while another value it holds is still lacking... once one goes, it’s asked again', () => {
+    const m = masking();
+    const r = new StreamRemask(m);
+    const asked = askedNow(m);
+    r.learn(L('A', 0, [TOKEN, OTHER]));
+    r.learn(L('B', 0, [], 2));
+    r.put(2, text(`hello ${TOKEN} ${OTHER}`), asked, { id: 'B', covered: 2 });
+    expect(r.heldAs(2)).toBe('left');
+    r.learn(L('B', 0, [TOKEN]));
+    // One is back: asked for again; the answer still shows the other, so it's noted left again.
+    expect(r.heldAs(2)).toBe('checking');
+    r.put(2, text(`hello [redacted] ${OTHER}`), asked, { id: 'B', covered: 2 }, true);
+    expect(r.heldAs(2)).toBe('left');
+    r.learn(L('B', 1, [OTHER]));
+    expect(r.heldAs(2)).toBe('checking');
+  });
+
+  it('isn’t released when an answer kept it as left as well', () => {
+    const { r } = leftEntry();
+    r.keepLeft(2);
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('left');
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('stays left when the answer asked for again hides less', () => {
+    const { r } = leftEntry();
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('checking');
+    r.keepLeft(2);
+    expect(r.heldAs(2)).toBe('left');
+    r.learn(L('B', 1, [THIRD]));
+    expect(r.heldAs(2)).toBe('left');
+  });
+
+  it('is shown once an answer asked for again for another reason no longer holds the value', () => {
+    const { r, asked } = leftEntry();
+    // Asked for again (the window learned something, say) while the set still lacks the token.
+    r.put(2, text('hello [redacted]'), asked, { id: 'B', covered: 1 }, true);
+    expect(r.heldAs(2)).toBeUndefined();
+  });
+
+  it('notes the same value left again after a clear, when the set lacks it once more', () => {
+    const { r, asked } = leftEntry();
+    r.clear();
+    r.learn(L('D', 0, [TOKEN]));
+    r.learn(L('E', 0, []));
+    r.put(4, text(`again ${TOKEN}`), asked, { id: 'E', covered: 0 });
+    expect(r.heldAs(4)).toBe('left');
+  });
+
+  it('forgets why when dropped: a value back later asks for nothing', () => {
+    const { r } = leftEntry();
+    r.drop([2]);
+    expect(r.heldAs(2)).toBeUndefined();
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBeUndefined();
+    expect(r.due(10)).toEqual([]);
+  });
+
+  it('keeps counting the tries of an entry already held when it’s released', () => {
+    const m = masking();
+    const r = new StreamRemask(m);
+    const asked = askedNow(m);
+    r.learn(L('A', 0, [TOKEN]));
+    r.learn(L('B', 0, []));
+    // From a set the window doesn't know: held, one try counted; and the token lacking: left.
+    r.put(2, text(`hello ${TOKEN}`), asked, { id: 'Z', covered: 0 });
+    expect(r.heldAs(2)).toBe('checking');
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.heldAs(2)).toBe('checking');
+    // Two more asks that couldn't check it make three: given up.
+    r.failed([2]);
+    r.failed([2]);
+    expect(r.heldAs(2)).toBe('unchecked');
+  });
+
+  it('asks again for an entry given up as not checked, and left, once its orphan is back', () => {
+    const m = masking();
+    const r = new StreamRemask(m);
+    const asked = askedNow(m);
+    r.learn(L('A', 0, [TOKEN]));
+    r.learn(L('B', 0, []));
+    for (let i = 0; i < MAX_TRIES; i++) r.put(2, text(`hello ${TOKEN}`), asked, undefined);
+    // Given up, and left: it says left.
+    expect(r.heldAs(2)).toBe('left');
+    expect(r.due(10)).toEqual([]);
+    r.learn(L('B', 0, [TOKEN]));
+    expect(r.due(10)).toEqual([2]);
+  });
+});

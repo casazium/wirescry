@@ -15,6 +15,8 @@ import { KnownValues, OWN_URL_SHARE, REQUEST_BODY_SHARE, SHARED_URL_SHARE } from
 import { collectKnown } from './har-redact.ts';
 import {
   learnFrom,
+  learnMessages,
+  learnSseItems,
   maskBytes,
   maskFields,
   maskFormatted,
@@ -54,6 +56,12 @@ export type MaskJob =
   | { op: 'messages'; own: Json; stream: Stream; messages: MessageBytes[]; learnedSince?: LearnedSince }
   /** A page of a Server-Sent Events stream's items, in order. */
   | { op: 'events'; own: Json; stream: Stream; items: SseItem[]; learnedSince?: LearnedSince }
+  /**
+   * A page of a stream taught to its set and not masked: the stream is being taught again, from
+   * the start, and none of it is shown. Answered `learnedOnly`, with nothing to show.
+   */
+  | { op: 'learnMessages'; own: Json; stream: Stream; messages: MessageBytes[] }
+  | { op: 'learnEvents'; own: Json; stream: Stream; items: SseItem[] }
   /** Summary and header fields of one exchange, with its own values and the session's. */
   | { op: 'fields'; own: Json; fields: MaskField[] }
   /** The session's stamp as it is now (see `stamp`), after everything taught before it. */
@@ -90,6 +98,8 @@ export type MaskResponse =
    */
   | { id: number; ok: true; messages: MaskedMessage[]; full: boolean; lost: boolean; learned?: Learned }
   | { id: number; ok: true; items: SseItem[]; full: boolean; lost: boolean; learned?: Learned }
+  /** A page taught (learnMessages, learnEvents); `lost` as above. */
+  | { id: number; ok: true; learnedOnly: true; full: boolean; lost: boolean }
   | { id: number; ok: true; fields: string[]; full: boolean }
   | { id: number; ok: true; stamp: string }
   | { id: number; ok: false; error: string };
@@ -191,6 +201,12 @@ function handle(message: MaskRequest): MaskResponse {
     const messages = maskMessages(message.messages, known, undefined, () => (covered = known.size));
     const learned = learnedFor(message.stream, entry, message.learnedSince, covered);
     return { id: message.id, ok: true, messages, full: known.full, lost, ...learned };
+  }
+  if (message.op === 'learnMessages' || message.op === 'learnEvents') {
+    const { known, lost } = streamKnown(message.stream, message.own);
+    if (message.op === 'learnMessages') learnMessages(message.messages, known);
+    else learnSseItems(message.items, known);
+    return { id: message.id, ok: true, learnedOnly: true, full: known.full, lost };
   }
   if (message.op === 'events') {
     const entry = streamKnown(message.stream, message.own);

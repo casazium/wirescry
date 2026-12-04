@@ -447,10 +447,10 @@ describe('streams read from partway', () => {
     expect(() => checkTaught({ failed: 'boom' })).toThrow(
       'Couldn’t check this stream for secrets. Try again.',
     );
-    expect(() => checkTaught({ messages: [], lost: true } as never)).toThrow(StreamLost);
-    expect(() => checkTaught({ items: [], lost: true } as never)).toThrow(StreamLost);
-    expect(() => checkTaught({ messages: [] } as never)).not.toThrow();
-    expect(() => checkTaught({ items: [], lost: false } as never)).not.toThrow();
+    expect(() => checkTaught({ learnedOnly: true, full: false, lost: true })).toThrow(StreamLost);
+    expect(() => checkTaught({ learnedOnly: true, full: true, lost: true })).toThrow(StreamLost);
+    expect(() => checkTaught({ learnedOnly: true, full: false, lost: false })).not.toThrow();
+    expect(() => checkTaught({ learnedOnly: true, full: true, lost: false })).not.toThrow();
   });
 
   it('shows nothing of a stream cleared while it was read', async () => {

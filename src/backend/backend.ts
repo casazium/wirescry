@@ -50,6 +50,7 @@ import {
   Superseded,
   type EventsAnswer,
   type MaskAnswer,
+  type LearnAnswer,
   type MessagesAnswer,
 } from './masker';
 import { applySpans, redactHeaders } from '../shared/redact';
@@ -1044,6 +1045,23 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     };
   };
 
+  /** WebSocket messages as the mask worker takes them. */
+  const messageBytes = (messages: WebSocketMessages['messages']) =>
+    messages.map((m) => {
+      const bytes = Buffer.from(m.base64, 'base64');
+      return { bytes, binary: m.isBinary, cut: messageCut(m, bytes.length) };
+    });
+  /**
+   * The mask worker's group and stream key for a stream, the window's or an agent's: `ws:<id>`, or
+   * `sse:<id>:<serial>` for an event stream's body.
+   */
+  const streamOf = (exchange: ExchangeDetail, asker: StreamAsker, fromStart: boolean, serial?: number) => {
+    const id = exchange.summary.id;
+    const prefix = asker.agent ? AGENT_GROUP : '';
+    const key = serial === undefined ? `${prefix}ws:${id}` : `${prefix}sse:${id}:${serial}`;
+    return { group: `${prefix}${id}`, stream: { key, fresh: fromStart } };
+  };
+
   /** A page of WebSocket messages for the mask worker, as the window's job or an agent's. */
   const messagesJob = (
     exchange: ExchangeDetail,
@@ -1051,15 +1069,11 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     fromStart: boolean,
     asker: StreamAsker,
   ): Promise<MessagesAnswer> => {
-    const id = exchange.summary.id;
-    const prefix = asker.agent ? AGENT_GROUP : '';
-    return masker.maskMessages(`${prefix}${id}`, {
+    const { group, stream } = streamOf(exchange, asker, fromStart);
+    return masker.maskMessages(group, {
       own: maskPart(exchange),
-      stream: { key: `${prefix}ws:${id}`, fresh: fromStart },
-      messages: messages.map((m) => {
-        const bytes = Buffer.from(m.base64, 'base64');
-        return { bytes, binary: m.isBinary, cut: messageCut(m, bytes.length) };
-      }),
+      stream,
+      messages: messageBytes(messages),
       ...(!asker.agent && asker.learnedSince ? { learnedSince: asker.learnedSince } : {}),
     });
   };
@@ -1072,27 +1086,50 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     fromStart: boolean,
     asker: StreamAsker,
   ): Promise<EventsAnswer> => {
-    const id = exchange.summary.id;
-    const prefix = asker.agent ? AGENT_GROUP : '';
-    return masker.maskEvents(`${prefix}${id}`, {
+    const { group, stream } = streamOf(exchange, asker, fromStart, view.serial);
+    return masker.maskEvents(group, {
       own: maskPart(exchange),
-      stream: { key: `${prefix}sse:${id}:${view.serial}`, fresh: fromStart },
+      stream,
       items,
       ...(!asker.agent && asker.learnedSince ? { learnedSince: asker.learnedSince } : {}),
     });
   };
 
+  /** A page of WebSocket messages taught to the worker and not masked: none of it is shown. */
+  const learnMessagesJob = (
+    exchange: ExchangeDetail,
+    messages: WebSocketMessages['messages'],
+    fromStart: boolean,
+    asker: StreamAsker,
+  ): Promise<LearnAnswer> => {
+    const { group, stream } = streamOf(exchange, asker, fromStart);
+    return masker.learnMessages(group, { own: maskPart(exchange), stream, messages: messageBytes(messages) });
+  };
+
+  /** As learnMessagesJob, for an event stream's items. */
+  const learnEventsJob = (
+    exchange: ExchangeDetail,
+    view: SseEventsView,
+    items: SseItem[],
+    fromStart: boolean,
+    asker: StreamAsker,
+  ): Promise<LearnAnswer> => {
+    const { group, stream } = streamOf(exchange, asker, fromStart, view.serial);
+    return masker.learnEvents(group, { own: maskPart(exchange), stream, items });
+  };
+
   /**
    * Every message kept, taught to the worker from the oldest, a page at a time, for the window: a
-   * value any of them taught must be hidden in the ones shown. Whether all were (not if a job failed
-   * or the worker lost the stream partway, as when it restarts).
+   * value any of them taught must be hidden in the ones shown. Taught, not masked: none of it is
+   * shown. Whether all were (not if a job failed or the worker lost the stream partway, as when it
+   * restarts).
    */
   const teachAllMessages = async (exchange: ExchangeDetail): Promise<boolean> => {
     const id = exchange.summary.id;
     for (let after = -1, fresh = true; ; fresh = false) {
       const kept = websockets.get(id, after, TAUGHT_PER_JOB).messages;
       if (kept.length === 0) return true;
-      const taught = await messagesJob(exchange, kept, fresh, { agent: false });
+      const taught = await learnMessagesJob(exchange, kept, fresh, { agent: false });
       if ('failed' in taught || (!fresh && taught.lost)) return false;
       after = kept.at(-1)!.index;
     }
@@ -1109,17 +1146,44 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     if (!kept || kept.serial !== view.serial) return false;
     for (let at = 0; at < kept.items.length; at += TAUGHT_PER_JOB) {
       const items = kept.items.slice(at, at + TAUGHT_PER_JOB);
-      const taught = await eventsJob(exchange, view, items, at === 0, { agent: false });
+      const taught = await learnEventsJob(exchange, view, items, at === 0, { agent: false });
       if ('failed' in taught || (at > 0 && taught.lost)) return false;
     }
     return true;
   };
 
   /**
+   * A stream page's answer, run again after the whole stream is taught if the worker lost what its
+   * earlier pages taught (it restarted, say): for the window, every item kept is taught first; an
+   * agent's reader teaches it again itself (reader.ts), so StreamLost. Undefined if it can't be
+   * shown: teaching it failed, a job threw, or the stream was lost again (not all taught, so none
+   * shown). A masking job's failed answer is returned as it is: assembling it hides the page.
+   */
+  const withRelearn = async <A extends MessagesAnswer | EventsAnswer>(
+    first: () => Promise<A>,
+    again: () => Promise<A>,
+    teachAll: () => Promise<boolean>,
+    agent: boolean,
+  ): Promise<A | undefined> => {
+    try {
+      let answer: A | undefined = await first();
+      if (!('failed' in answer) && answer.lost) {
+        if (agent) throw new StreamLost();
+        answer = (await teachAll()) ? await again() : undefined;
+        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
+      }
+      return answer;
+    } catch (error) {
+      if (error instanceof Superseded || error instanceof StreamLost) throw error;
+      return undefined;
+    }
+  };
+
+  /**
    * A page of WebSocket messages as the window shows them while Hide Secrets is on, or as an agent
-   * reads them. Fails closed. If the worker lost what the stream's earlier pages taught (it
-   * restarted, say), the window's are taught again: every message kept. (An empty page runs no job,
-   * so it carries no `learned`: it shows nothing a value could be in.)
+   * reads them. Fails closed. If the worker lost what the stream's earlier pages taught, the
+   * window's are taught again: every message kept (withRelearn). (An empty page runs no job, so it
+   * carries no `learned`: it shows nothing a value could be in.)
    */
   const maskedMessages = async (
     exchange: ExchangeDetail,
@@ -1129,20 +1193,12 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
   ): Promise<WebSocketMessages> => {
     if (page.messages.length === 0) return page;
     const run = (fromStart: boolean) => messagesJob(exchange, page.messages, fromStart, asker);
-    let answer: MessagesAnswer | undefined;
-    try {
-      answer = await run(fresh);
-      if (!('failed' in answer) && answer.lost) {
-        // An agent's reader teaches the whole stream again itself (reader.ts).
-        if (asker.agent) throw new StreamLost();
-        answer = (await teachAllMessages(exchange)) ? await run(false) : undefined;
-        // Lost again: not all taught, so none shown.
-        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
-      }
-    } catch (error) {
-      if (error instanceof Superseded || error instanceof StreamLost) throw error;
-      answer = undefined;
-    }
+    const answer = await withRelearn(
+      () => run(fresh),
+      () => run(false),
+      () => teachAllMessages(exchange),
+      asker.agent,
+    );
     return assembleMessages(page, answer);
   };
 
@@ -1156,19 +1212,12 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     // No items, no job, no `learned` (as maskedMessages).
     if (view.items.length === 0) return assembleEvents(view, undefined, sweepText);
     const run = (fromStart: boolean) => eventsJob(exchange, view, view.items, fromStart, asker);
-    let answer: EventsAnswer | undefined;
-    try {
-      answer = await run(fresh);
-      if (!('failed' in answer) && answer.lost) {
-        // An agent's reader teaches the whole stream again itself (reader.ts).
-        if (asker.agent) throw new StreamLost();
-        answer = (await teachAllEvents(exchange, view)) ? await run(false) : undefined;
-        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
-      }
-    } catch (error) {
-      if (error instanceof Superseded || error instanceof StreamLost) throw error;
-      answer = undefined;
-    }
+    const answer = await withRelearn(
+      () => run(fresh),
+      () => run(false),
+      () => teachAllEvents(exchange, view),
+      asker.agent,
+    );
     return assembleEvents(view, answer, sweepText);
   };
 
@@ -1187,18 +1236,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
   ): Promise<WebSocketMessages> => {
     if (page.messages.length === 0) return page;
     const run = () => messagesJob(exchange, page.messages, false, { agent: false, learnedSince });
-    let answer: MessagesAnswer | undefined;
-    try {
-      answer = await run();
-      if (!('failed' in answer) && answer.lost) {
-        // Failed, or lost partway (the worker restarted): not all taught, so none shown.
-        answer = (await teachAllMessages(exchange)) ? await run() : undefined;
-        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
-      }
-    } catch (error) {
-      if (error instanceof Superseded) throw error;
-      answer = undefined;
-    }
+    const answer = await withRelearn(run, run, () => teachAllMessages(exchange), false);
     return assembleMessages(page, answer);
   };
 
@@ -1210,17 +1248,7 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
   ): Promise<SseEventsView> => {
     if (view.items.length === 0) return assembleEvents(view, undefined, sweepText);
     const run = () => eventsJob(exchange, view, view.items, false, { agent: false, learnedSince });
-    let answer: EventsAnswer | undefined;
-    try {
-      answer = await run();
-      if (!('failed' in answer) && answer.lost) {
-        answer = (await teachAllEvents(exchange, view)) ? await run() : undefined;
-        if (answer && !('failed' in answer) && answer.lost) answer = undefined;
-      }
-    } catch (error) {
-      if (error instanceof Superseded) throw error;
-      answer = undefined;
-    }
+    const answer = await withRelearn(run, run, () => teachAllEvents(exchange, view), false);
     return assembleEvents(view, answer, sweepText);
   };
 
@@ -1272,12 +1300,13 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
     wsPage: (id, after, limit) => websockets.get(id, after, limit),
     maskMessages: (exchange, page, fresh) => maskedMessages(exchange, page, fresh, AGENT),
     teachMessages: async (exchange, page, fresh) => {
-      if (page.messages.length > 0) checkTaught(await messagesJob(exchange, page.messages, fresh, AGENT));
+      if (page.messages.length > 0)
+        checkTaught(await learnMessagesJob(exchange, page.messages, fresh, AGENT));
     },
     sseRead: (id, after) => sse.read(id, after),
     maskEvents: (exchange, view, fresh) => maskedEvents(exchange, view, fresh, AGENT),
     teachEvents: async (exchange, view, fresh) => {
-      if (view.items.length > 0) checkTaught(await eventsJob(exchange, view, view.items, fresh, AGENT));
+      if (view.items.length > 0) checkTaught(await learnEventsJob(exchange, view, view.items, fresh, AGENT));
     },
     generation: () => masker.generation,
   });
