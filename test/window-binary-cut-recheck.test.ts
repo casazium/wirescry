@@ -67,6 +67,32 @@ function wholeViews(b: Uint8Array, known: KnownValues): Array<[number, number]> 
   const out: Array<[number, number]> = [];
   for (const s of known.cutTail(strings)) out.push([from[s.start]!, from[s.end - 1]! + 1]);
   for (const s of known.cutTail(new TextDecoder('latin1').decode(b))) out.push([s.start, s.end]);
+  // As UTF-8: the longest valid end after the last stop byte (or 8,192 bytes back), read by the
+  // platform's decoder, the first bytes of a character the cut fell in held back; if it has a
+  // letter beyond ASCII.
+  let stop = b.length;
+  const stops = (x: number) => x < 0x20 || x === 0x7f || ' "\'<>'.includes(String.fromCharCode(x));
+  while (stop > 0 && b.length - stop < 8192 && !stops(b[stop - 1]!)) stop--;
+  for (let s = stop; s < b.length; s++) {
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(b.subarray(s), {
+        stream: true,
+      });
+    } catch {
+      continue;
+    }
+    if (text.length >= 8 && /[\u0080-\uffff]/.test(text)) {
+      const from: number[] = [];
+      let at = s;
+      for (const c of text) {
+        for (let k = 0; k < c.length; k++) from.push(at);
+        at += Buffer.byteLength(c);
+      }
+      for (const span of known.cutTail(text)) out.push([from[span.start]!, b.length]);
+    }
+    break;
+  }
   return out;
 }
 
@@ -174,6 +200,23 @@ describe('startsAtCutEnd', () => {
           ]!,
         ),
       () => Buffer.from(`see ${TOKEN.slice(0, 10)}`, 'utf16le'),
+      () => Buffer.from('pässwörd-Zq9xTk7Lm2Pw'.slice(0, 6 + (randomBytes(1)[0]! % 16)), 'utf8'),
+      // Cut at any byte, even inside a character, and byte pairs UTF-8 never uses.
+      () => {
+        const b = Buffer.from('pässwörd-Zq9xTk7Lm2Pw', 'utf8');
+        return b.subarray(0, 6 + (randomBytes(1)[0]! % (b.length - 5)));
+      },
+      () =>
+        Buffer.from(
+          [
+            [0xe0, 0x80],
+            [0xed, 0xa0],
+            [0xf0, 0x8f],
+            [0xf4, 0x90],
+            [0xe0, 0xa0],
+            [0xf0, 0x90, 0x80],
+          ][randomBytes(1)[0]! % 6]!,
+        ),
       () => Buffer.from('w'.repeat(4090 + (randomBytes(1)[0]! % 12)), 'latin1'),
       () => Buffer.alloc(5000, 'x'),
     ];

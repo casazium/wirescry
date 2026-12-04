@@ -115,15 +115,22 @@ function cost(batch: Batch, entry: EntryText): number {
   for (const r of batch.runs) runs += r?.length ?? 1;
   // Bytes with NULs take three passes: as they are, dropping NULs, and without them.
   const passes = entry.kind === 'bytes' && hasNul(entry) ? 3 : 1;
-  // A cut end's last run is read back, in two views for bytes.
-  const cut = entry.cut ? lastRun(entry) * CUT_WEIGHT * (entry.kind === 'bytes' ? 2 : 1) : 0;
+  // A cut end's last run is read back, once for each way it's read (`lastRun`).
+  let cut = 0;
+  if (entry.cut) {
+    const { run, views } = lastRun(entry);
+    cut = run * CUT_WEIGHT * views;
+  }
   return runs * entry.text.length * passes + cut;
 }
 
-/** Per entry, worked out once: whether its bytes have a NUL, and how long its end's last run is. */
-const perEntry = new WeakMap<object, { nul?: boolean; run?: number }>();
+/**
+ * Per entry, worked out once: whether its bytes have a NUL, how long its end's last run is, and
+ * how many ways that run is read.
+ */
+const perEntry = new WeakMap<object, { nul?: boolean; run?: number; views?: number }>();
 
-function cachedFor(entry: object): { nul?: boolean; run?: number } {
+function cachedFor(entry: object): { nul?: boolean; run?: number; views?: number } {
   let found = perEntry.get(entry);
   if (!found) perEntry.set(entry, (found = {}));
   return found;
@@ -134,16 +141,26 @@ const hasNul = (entry: { text: string }): boolean => (cachedFor(entry).nul ??= e
 /**
  * About how far back a cut end's last run goes, as `cutTail` reads it: to whitespace, a quote or an
  * angle bracket, at most CUT_RUN characters (twice that for bytes, where UTF-16 takes two a
- * character). Never less than either view of bytes reads: a control byte or a NUL goes on.
+ * character, and the UTF-8 view reads as far). Never less than any view of bytes reads: a control
+ * byte or a NUL goes on, and for bytes so does 0xA0 (a UTF-8 continuation byte, as in `à`). Also
+ * notes how many ways the run is read: as written, and percent-decoded if it has a `%`, with JSON's
+ * escapes undone if it has a backslash; for bytes each of those in the printable and Latin-1 views,
+ * and in the UTF-8 view if it has a byte of 0x80 or above.
  */
-function lastRun(entry: { kind: 'text' | 'bytes'; text: string }): number {
+function lastRun(entry: { kind: 'text' | 'bytes'; text: string }): { run: number; views: number } {
   const found = cachedFor(entry);
-  if (found.run !== undefined) return found.run;
+  if (found.run !== undefined && found.views !== undefined) return { run: found.run, views: found.views };
   const { text } = entry;
   let i = text.length;
   const most = entry.kind === 'bytes' ? 2 * CUT_RUN : CUT_RUN;
+  let percent = false;
+  let backslash = false;
+  let high = false;
   while (i > 0 && text.length - i < most) {
     const c = text.charCodeAt(i - 1);
+    if (c === 0x25) percent = true;
+    else if (c === 0x5c) backslash = true;
+    else if (c >= 0x80) high = true;
     if (
       (c >= 0x09 && c <= 0x0d) ||
       c === 0x20 ||
@@ -151,12 +168,15 @@ function lastRun(entry: { kind: 'text' | 'bytes'; text: string }): number {
       c === 0x27 ||
       c === 0x3c ||
       c === 0x3e ||
-      c === 0xa0
+      (c === 0xa0 && entry.kind === 'text')
     )
       break;
     i--;
   }
-  return (found.run = text.length - i);
+  const decoded = 1 + (percent ? 1 : 0) + (backslash ? 1 : 0);
+  found.views = entry.kind === 'bytes' ? decoded * (high ? 3 : 2) : decoded;
+  found.run = text.length - i;
+  return { run: found.run, views: found.views };
 }
 
 const escapes = new WeakMap<object, boolean>();
