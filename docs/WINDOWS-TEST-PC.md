@@ -150,9 +150,43 @@ As **runner**:
    Compare the copy with the repository's only when you update it on purpose: the point is that
    pull requests can't change it.
 
-4. Start it at sign-in: press **Win+R**, open `shell:startup`, and put a shortcut to
-   `C:\actions-runner\run.cmd` there. Restart once to check it all comes back by itself
-   (Autologon signs in, Docker Desktop starts, the runner shows **Idle** on GitHub).
+4. **Start it at sign-in** with a scheduled task, not the Startup folder. Windows runs the
+   Startup folder (and Docker Desktop's own start at sign-in) only once Explorer gets to them,
+   and not in a disconnected session. Windows 11 Pro allows one session, so signing in over
+   Remote Desktop soon after a restart disconnects runner's session before Explorer has run
+   them, so neither starts. A scheduled task doesn't wait on Explorer, and checking every 10
+   minutes also brings the runner back if it stops on its own.
+
+   As the administrator, in **Terminal (Admin)**, from a copy of this repository: put
+   [`docs/windows-runner-start.ps1`](windows-runner-start.ps1) in
+   `C:\ProgramData\wirescry-runner`, where runner can read it but not change it, and add the
+   task. (A job can still change `C:\actions-runner`, as it can the guard; everything there runs
+   as runner, with no more rights.)
+
+   ```powershell
+   $dir = 'C:\ProgramData\wirescry-runner'
+   New-Item -ItemType Directory -Force $dir
+   Copy-Item docs\windows-runner-start.ps1 "$dir\start.ps1"
+   icacls $dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' "$env:COMPUTERNAME\runner:(OI)(CI)RX"
+   icacls "$dir\start.ps1"  # runner should have only (RX)
+   $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $dir\start.ps1"
+   $atSignIn = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\runner"
+   $every10 = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 10)
+   $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\runner" -LogonType Interactive
+   $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -Priority 4 `
+     -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+   Register-ScheduledTask -TaskName 'Wirescry GitHub runner' -Action $action `
+     -Trigger $atSignIn, $every10 -Principal $principal -Settings $settings
+   ```
+
+   It starts Docker Desktop and `C:\actions-runner\run.cmd` in runner's session when they
+   aren't running, and notes each start in runner's
+   `%LOCALAPPDATA%\wirescry-runner-start.log`. `-Priority 4` matters: a task's default (7) is
+   below normal, and the runner and its jobs would inherit it. If an older setup has a runner
+   shortcut in runner's `shell:startup`, delete it. Restart once to check it all comes back by
+   itself (Autologon signs in, Docker Desktop starts, the runner shows **Idle** on GitHub), even
+   if you sign in over Remote Desktop right away.
 
 ## 8. Turn the workflow on
 
@@ -168,10 +202,13 @@ to set Docker up.
    than `main`: it should fail at once with **Refused by the Windows test PC's guard**.
 
 To pause it, set the variable to `false` or stop the runner; jobs then wait or are skipped.
+To stop the runner for longer than 10 minutes, first create
+`C:\ProgramData\wirescry-runner\paused` as the administrator, or the task starts it again;
+delete that file to resume.
 
 ## Upkeep
 
-- **Windows and Docker Desktop updates:** let them install; Autologon and the startup shortcut
+- **Windows and Docker Desktop updates:** let them install; Autologon and the scheduled task
   bring the runner back. If a job waits for a runner, check the PC is signed in and Docker
   Desktop is running. An update prompt in Docker Desktop can stop its engine mid-job; install
   Docker updates when no job is running.
