@@ -38,10 +38,39 @@ const { version } = JSON.parse(readFileSync(path.join(import.meta.dirname, '..',
 
 const PROBE = `
 import java.io.*;
+import java.lang.management.ManagementFactory;
 import java.util.*;
 public class Probe {
   public static void main(String[] args) throws Exception {
     System.out.println("started");
+    // Asked with "watch=<folder>": prints the JVM's uptime when a status first shows there (the
+    // folder is the test's own, so any is this program's). Only looks for the file, never opens it
+    // (on Windows, that could hold up its rename), and doesn't ask for the pid: that can look up the
+    // host's name, which some machines take seconds over.
+    for (String arg : args) {
+      if (!arg.startsWith("watch=")) continue;
+      final File folder = new File(arg.substring("watch=".length()));
+      Thread watch = new Thread(() -> {
+        try {
+          while (true) {
+            File[] files = folder.listFiles();
+            if (files != null) {
+              for (File f : files) {
+                if (f.getName().endsWith(".properties")) {
+                  System.out.println("status at " + ManagementFactory.getRuntimeMXBean().getUptime());
+                  return;
+                }
+              }
+            }
+            Thread.sleep(10);
+          }
+        } catch (InterruptedException e) {
+          // The program is ending.
+        }
+      });
+      watch.setDaemon(true);
+      watch.start();
+    }
     // Programs dump their system properties; the agent must leave nothing there that breaks it.
     System.getProperties().list(new PrintStream(new ByteArrayOutputStream()));
     System.getProperties().store(new ByteArrayOutputStream(), null);
@@ -171,9 +200,24 @@ describe.skipIf(!buildJava)('the Java agent', () => {
         const agent = await agentFolder();
         // Lives through several of the agent's reads (a second apart). A 1.5 s program gets one status
         // write at most, which can land late or fail on a loaded Windows runner; it failed there twice.
-        const r = probe(java, 5000, [`-javaagent:${agent.stub}`]);
+        const r = probe(
+          java,
+          5000,
+          [`-javaagent:${agent.stub}`],
+          [`watch=${path.join(agent.dir, 'status')}`],
+        );
         await started(r);
-        const mainAt = Date.now();
+        // About a second in, as the settings ask (statusDelayMs 0), not after the default 5 s. The
+        // program times it by the JVM's own uptime: the agent counts its delay from when it started,
+        // after the JVM did, so with the default no status can show before 5,000 ms of uptime,
+        // however slow the machine. (Timed from here, a loaded Windows runner took 3.6 to 3.8 s.)
+        const line = /status at (\d+)\r?\n/;
+        await expect
+          .poll(() => line.test(r.stdout()) || r.child.exitCode !== null, { timeout: 10_000 })
+          .toBe(true);
+        const uptime = Number(line.exec(r.stdout())?.[1]);
+        expect(r.stdout(), 'no status before the program ended').toMatch(line);
+        expect(uptime).toBeLessThan(5000);
         await expect
           .poll(() => statusOf(agent.dir, r.child.pid), { timeout: 10_000 })
           .toMatchObject({
@@ -184,10 +228,8 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             port: 8000,
             agentVersion: version,
           });
-        // About a second in, as the settings ask (statusDelayMs 0), not after the default 5 s.
-        expect(Date.now() - mainAt).toBeLessThan(3500);
         expect(await r.exit).toBe(0);
-        expect(r.stdout()).toBe(`started${os.EOL}done${os.EOL}`);
+        expect(r.stdout()).toBe(`started${os.EOL}status at ${uptime}${os.EOL}done${os.EOL}`);
         expect(r.stderr()).toBe('');
       });
 
