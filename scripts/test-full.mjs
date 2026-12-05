@@ -168,6 +168,28 @@ export function summarize(lines) {
   };
 }
 
+/**
+ * The summary of a run from its two streams, each read on its own: lines from stdout and stderr
+ * arrive through separate pipes, and a stdout line can land in the middle of the report on
+ * stderr. Vitest prints its totals and × marks on stdout, its report and unhandled errors on
+ * stderr.
+ */
+export function summarizeStreams(outLines, errLines) {
+  const o = summarize(outLines);
+  const e = summarize(errLines);
+  const failures = [...e.failures];
+  for (const f of o.failures) if (!failures.some((g) => g.name === f.name)) failures.push(f);
+  const unhandled = [...e.unhandled, ...o.unhandled];
+  return {
+    // Vitest prints its totals only on stdout: a totals line on stderr is a test's own output.
+    totals: o.totals,
+    failures,
+    unhandledCount: e.unhandledCount + o.unhandledCount,
+    unhandled,
+    marked: failures.length === 0 ? o.marked : [],
+  };
+}
+
 /** The summary lines written at the end of the log and shown in the terminal. */
 export function footer({ code, signal, interrupted, seconds, summary, logFile }) {
   const out = ['', '──── test:full summary ────'];
@@ -233,10 +255,12 @@ export async function runSuite(
   const started = now();
   const git = gitInfo(cwd);
   const { file: logFile, fd } = openNew(dir, runName(started, git));
-  const lines = [];
-  const log = (line) => {
+  // Each stream's lines, kept apart for the summary; the log has them in arrival order.
+  const outLines = [];
+  const errLines = [];
+  const log = (line, into) => {
     const plain = stripAnsi(line);
-    lines.push(plain);
+    into?.push(plain);
     writeSync(fd, plain + '\n');
   };
   const command = [process.execPath, VITEST, 'run', ...args];
@@ -267,8 +291,8 @@ export async function runSuite(
     };
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
     for (const s of signals) signalSource.on(s, forward);
-    const stdout = lineSplitter(log);
-    const stderr = lineSplitter(log);
+    const stdout = lineSplitter((line) => log(line, outLines));
+    const stderr = lineSplitter((line) => log(line, errLines));
     child.stdout.on('data', (chunk) => {
       showOut(chunk);
       stdout.write(chunk);
@@ -293,7 +317,7 @@ export async function runSuite(
     signal: result.signal,
     interrupted,
     seconds,
-    summary: summarize(lines),
+    summary: summarizeStreams(outLines, errLines),
     logFile,
   });
   writeSync(fd, text);

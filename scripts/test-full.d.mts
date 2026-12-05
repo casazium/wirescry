@@ -31,6 +31,8 @@ export declare function lineSplitter(onLine: (line: string) => void): {
 };
 /** What the run's output says happened. */
 export declare function summarize(lines: string[]): Summary;
+/** The summary from stdout and stderr, each read on its own, then combined. */
+export declare function summarizeStreams(outLines: string[], errLines: string[]): Summary;
 /** The summary lines written at the end of the log and shown in the terminal. */
 export declare function footer(options: {
   code: number;

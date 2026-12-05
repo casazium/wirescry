@@ -20,6 +20,7 @@ import {
   runSuite,
   stripAnsi,
   summarize,
+  summarizeStreams,
 } from '../scripts/test-full.mjs';
 
 const script = path.join(import.meta.dirname, '..', 'scripts', 'test-full.mjs');
@@ -401,6 +402,95 @@ describe('summarize, harder output', () => {
   });
 });
 
+describe('summarizeStreams', () => {
+  // As Vitest's minimal reporter prints them: its file list on stdout, at the same time as its
+  // report on stderr.
+  const OUT = [
+    '',
+    ' RUN  v5.0.5 /p',
+    '',
+    ' ❯ t/hook.test.js (1 test | 1 skipped) 2ms',
+    ' ❯ t/ok.test.js (2 tests | 1 failed) 2ms',
+    '   ❯ group (1)',
+    '     × fails here 1ms',
+    '',
+    ' Test Files  2 failed (2)',
+    '      Tests  1 failed | 1 passed | 1 skipped (3)',
+  ];
+  const ERR = [
+    '',
+    '⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯',
+    '',
+    ' FAIL  t/hook.test.js > hooked',
+    'Error: hook broke',
+    '⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯',
+    '',
+    '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯',
+    '',
+    ' FAIL  t/ok.test.js > group > fails here',
+    'Error: boom one',
+    '⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯',
+  ];
+  const NAMED = [
+    { name: 't/hook.test.js > hooked', message: 'Error: hook broke' },
+    { name: 't/ok.test.js > group > fails here', message: 'Error: boom one' },
+  ];
+
+  it('names every failure even when stdout lines arrived in the middle of the report', () => {
+    // The order the lines reached the log in, as on a Windows runner: stdout's file list landed
+    // between the banner and the first FAIL line.
+    const merged = [...ERR.slice(0, 3), ...OUT, ...ERR.slice(3)];
+    expect(summarize(merged).failures).toEqual([NAMED[1]]);
+    const s = summarizeStreams(OUT, ERR);
+    expect(s.failures).toEqual(NAMED);
+    expect(s.totals).toEqual(['Test Files  2 failed (2)', 'Tests  1 failed | 1 passed | 1 skipped (3)']);
+    expect(s.marked).toEqual([]);
+    expect(s.unhandledCount).toBe(0);
+  });
+
+  it("takes the totals from stdout only: a look-alike on stderr is a test's own output", () => {
+    const fake = ['stderr | t/a.test.js > a', 'Tests  9 passed (9)'];
+    expect(summarizeStreams(OUT, [...ERR, ...fake]).totals).toEqual([
+      'Test Files  2 failed (2)',
+      'Tests  1 failed | 1 passed | 1 skipped (3)',
+    ]);
+    expect(summarizeStreams([], [...ERR, ' Test Files  1 failed (1)']).totals).toEqual([]);
+  });
+
+  it('lists a failure named on both streams once, and adds one named only on stdout', () => {
+    const onOut = ['⎯⎯ Failed Tests 2 ⎯⎯', ' FAIL  t/ok.test.js > group > fails here', 'Error: boom one'];
+    expect(summarizeStreams([...OUT, ...onOut], ERR).failures).toEqual(NAMED);
+    const other = ['⎯⎯ Failed Tests 1 ⎯⎯', ' FAIL  t/z.test.js > z', 'Error: zed'];
+    expect(summarizeStreams(other, ERR).failures).toEqual([
+      ...NAMED,
+      { name: 't/z.test.js > z', message: 'Error: zed' },
+    ]);
+  });
+
+  it('falls back to the × marks only when no failure was named, and adds up unhandled errors', () => {
+    const cut = summarizeStreams(OUT.slice(0, 7), []);
+    expect(cut.failures).toEqual([]);
+    expect(cut.marked).toEqual(['t/ok.test.js > fails here']);
+    // × marks come only on stdout: one on stderr is a test's own output.
+    expect(summarizeStreams([], [' ❯ t/a.test.js (1 test)', '   × ghost']).marked).toEqual([]);
+    const unhandled = [
+      'Vitest caught 2 unhandled errors during the test run.',
+      '⎯⎯⎯⎯ Uncaught Exception ⎯⎯⎯⎯',
+      'Error: late boom',
+      'This error originated in "t/late.test.js" test file.',
+    ];
+    const s = summarizeStreams(['⎯⎯ Unhandled Rejection ⎯⎯', 'Error: out'], unhandled);
+    expect(s.unhandled).toEqual([
+      { kind: 'Uncaught Exception', message: 'Error: late boom', file: 't/late.test.js' },
+      { kind: 'Unhandled Rejection', message: 'Error: out', file: undefined },
+    ]);
+    expect(s.unhandledCount).toBe(3);
+    expect(
+      summarizeStreams(['⎯⎯ Unhandled Rejection ⎯⎯', 'x'], ['⎯⎯ Uncaught Exception ⎯⎯', 'y']).unhandledCount,
+    ).toBe(2);
+  });
+});
+
 describe('shower', () => {
   it('stops writing after the stream fails, by an error event or by throwing', () => {
     const handlers: (() => void)[] = [];
@@ -621,6 +711,29 @@ describe('runSuite, end to end', () => {
       }),
     ).toBe(0);
     expect(logsIn(dir)).toHaveLength(1);
+  });
+
+  it("keeps Vitest's totals and marks from stdout when a test prints look-alikes to stderr", async () => {
+    const cwd = await project({
+      'ok.test.js': `it('prints', () => { console.error('Tests  9 passed (9)'); console.error(' × ghost 1ms'); });\n`,
+    });
+    expect(
+      await runSuite(['--globals'], {
+        cwd,
+        env: cleanEnv(),
+        logDir: work,
+        out: collector(),
+        err: collector(),
+      }),
+    ).toBe(0);
+    const log = onlyLog(work).text;
+    // The look-alike is in the log, from stderr, but the summary has the real totals.
+    expect(log).toContain('Tests  9 passed (9)');
+    const summary = log.slice(log.indexOf('test:full summary'));
+    expect(summary).toContain('Tests  1 passed (1)');
+    expect(summary).not.toContain('9 passed');
+    // A × look-alike on stderr isn't taken for a failed test, wherever it arrived.
+    expect(summary).not.toContain('ghost');
   });
 
   it("names the failures too when Vitest runs under an AI agent and uses its 'minimal' reporter", async () => {
