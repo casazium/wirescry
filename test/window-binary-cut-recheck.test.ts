@@ -393,16 +393,23 @@ describe('a stream’s binary entries', () => {
     expect(r.heldAs(7)).toBe('checking');
   });
 
-  it('stays quick on 2,000 cut 64 KB entries of random bytes', () => {
+  it('stays quick on 2,000 cut 64 KB entries of random bytes: quicker than reading 300 of them whole', () => {
     let m = masking();
     const r = remaskOf(m);
     const asked = askedNow(m);
-    for (let i = 0; i < 2_000; i++) r.put(i, entry(randomBytes(64 * 1024), true), asked, S);
+    const all = Array.from({ length: 2_000 }, () => randomBytes(64 * 1024));
+    all.forEach((b, i) => r.put(i, entry(b, true), asked, S));
     m = grow(m, [TOKEN]);
-    const startedAt = performance.now();
+    let startedAt = performance.now();
     r.advance(m);
     while (r.working) r.work();
-    expect(performance.now() - startedAt).toBeLessThan(400);
+    const rechecked = performance.now() - startedAt;
+    // Measured against the old way, reading each entry whole, timed here too, so a busy machine
+    // slows both: reading all 2,000 whole takes about 30 times as long as the re-check.
+    const known = knowing(TOKEN);
+    startedAt = performance.now();
+    for (let i = 0; i < 300; i++) wholeViews(all[i]!, known);
+    expect(rechecked).toBeLessThan(performance.now() - startedAt);
   });
 
   it('works through cut entries that end in a long run in slices, each short', () => {
@@ -417,13 +424,17 @@ describe('a stream’s binary entries', () => {
     // Too much to do at once: everything waits its turn.
     expect(performance.now() - startedAt).toBeLessThan(100);
     expect(r.working).toBe(true);
-    let longest = 0;
+    const slices: number[] = [];
     while (r.working) {
       startedAt = performance.now();
       r.work();
-      longest = Math.max(longest, performance.now() - startedAt);
+      slices.push(performance.now() - startedAt);
     }
-    expect(longest).toBeLessThan(100);
+    // A slice runs about 8 ms. Nine in ten must be short: a busy machine can stall one now and
+    // then (CI saw 120 ms), but not most of them.
+    expect(slices.length).toBeGreaterThan(10);
+    slices.sort((a, b) => a - b);
+    expect(slices[Math.floor(slices.length * 0.9)]).toBeLessThan(30);
     expect(r.heldAs(0)).toBeUndefined();
   });
 
@@ -516,13 +527,23 @@ describe('a shown binary body', () => {
     expect(shows(text('ab plain'), false)).toBe(false);
   });
 
-  it('stays quick on a 5 MB cut body', () => {
+  it('stays quick on a 5 MB cut body: about as quick as on the same body not cut', () => {
     const body = binaryBody(
       bytes(Buffer.from(randomBytes(5 * 1024 * 1024).map((x) => (x === 0 ? 1 : x))), ending),
     );
-    const startedAt = performance.now();
-    expect(shows(body, true)).toBe(true);
-    expect(performance.now() - startedAt).toBeLessThan(500);
+    // Both timed here, the best of three each, so a busy machine or one stall doesn't decide it.
+    // The cut end adds about a tenth; reading the whole body again for it would add more than half.
+    let cut = Infinity;
+    let whole = Infinity;
+    for (let i = 0; i < 3; i++) {
+      let startedAt = performance.now();
+      expect(shows(body, true)).toBe(true);
+      cut = Math.min(cut, performance.now() - startedAt);
+      startedAt = performance.now();
+      expect(shows(body, false)).toBe(false);
+      whole = Math.min(whole, performance.now() - startedAt);
+    }
+    expect(cut).toBeLessThan(whole * 1.6);
   });
 
   it('is cut when an imported file says so, as the backend counts it', () => {
