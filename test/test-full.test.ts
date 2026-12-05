@@ -35,11 +35,37 @@ afterEach(async () => {
   await rm(work, { recursive: true, force: true });
 });
 
-/** This process's environment without the outer Vitest run's variables. */
+/**
+ * Variables by which Vitest (through std-env) knows it runs under an AI agent, and then uses its
+ * plain `minimal` reporter instead of the `default` one a terminal and CI get.
+ */
+const AGENT_VARS = [
+  'AI_AGENT',
+  'CLAUDECODE',
+  'CLAUDE_CODE',
+  'REPL_ID',
+  'GEMINI_CLI',
+  'CODEX_SANDBOX',
+  'CODEX_THREAD_ID',
+  'OPENCODE',
+  'AUGMENT_AGENT',
+  'GOOSE_PROVIDER',
+  'JUNIE_DATA',
+  'JUNIE_SHIM_PATH',
+  'COPILOT_AGENT',
+  'COPILOT_CLI',
+  'CURSOR_AGENT',
+];
+
+/**
+ * This process's environment without the outer Vitest run's variables, and without an agent's,
+ * so the inner Vitest uses the reporter it uses in a terminal and on CI.
+ */
 function cleanEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('VITEST') && k !== 'TEST') env[k] = v;
   delete env.NODE_ENV;
+  for (const k of AGENT_VARS) delete env[k];
   return env;
 }
 
@@ -596,6 +622,25 @@ describe('runSuite, end to end', () => {
     ).toBe(0);
     expect(logsIn(dir)).toHaveLength(1);
   });
+
+  it("names the failures too when Vitest runs under an AI agent and uses its 'minimal' reporter", async () => {
+    const cwd = await project({ 'ok.test.js': PASSING + FAILING, 'hook.test.js': HOOK });
+    const out = collector();
+    const code = await runSuite(['--globals'], {
+      cwd,
+      env: { ...cleanEnv(), CLAUDECODE: '1' },
+      logDir: work,
+      out,
+      err: collector(),
+    });
+    expect(code).toBe(1);
+    const log = onlyLog(work).text;
+    const summary = log.slice(log.indexOf('test:full summary'));
+    expect(summary).toContain('Failed (2):');
+    expect(summary).toContain('t/ok.test.js > group > fails here\n      Error: boom one');
+    expect(summary).toContain('t/hook.test.js > hooked\n      Error: hook broke');
+    expect(summary).toContain('Tests  1 failed | 1 passed | 1 skipped (3)');
+  });
 });
 
 describe('runSuite, the less common paths', () => {
@@ -683,7 +728,8 @@ describe('runSuite, the less common paths', () => {
       err: collector(),
       signalSource: signals,
     });
-    await expect.poll(() => out.text().includes(' RUN  v'), { timeout: 15_000 }).toBe(true);
+    // Vitest may color its banner: match it without colors.
+    await expect.poll(() => stripAnsi(out.text()).includes(' RUN  v'), { timeout: 15_000 }).toBe(true);
     await new Promise((r) => setTimeout(r, 1_000));
     expect(signals.listenerCount('SIGINT')).toBe(1);
     // SIGINT alone doesn't stop Vitest: Ctrl-C reaches it from the terminal.
@@ -773,7 +819,7 @@ describe.skipIf(process.platform === 'win32')('the script, stopped while running
     const closed = new Promise<number | null>((r) => child.on('close', (c) => r(c)));
     let code: number | null;
     try {
-      await expect.poll(() => seen.includes(' RUN  v'), { timeout: 15_000 }).toBe(true);
+      await expect.poll(() => stripAnsi(seen).includes(' RUN  v'), { timeout: 15_000 }).toBe(true);
       // Let Vitest start the tests.
       await new Promise((r) => setTimeout(r, 1_500));
       process.kill(group ? -child.pid! : child.pid!, signal);
