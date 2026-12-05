@@ -9,6 +9,8 @@ release/
 
 # Test and coverage
 coverage/
+# Full-suite logs, written by scripts/test-full.mjs
+test-results/
 
 # Logs
 *.log
