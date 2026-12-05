@@ -32,6 +32,10 @@ import {
   SERVER_EDITS,
   SERVER_MARKERS,
   SERVER_TARGET,
+  SOCKET_EDITS,
+  SOCKET_LOOP_MARKER,
+  SOCKET_MARKERS,
+  SOCKET_TARGET,
   TARGET,
   TRACK_MARKER,
   TUNNEL_CERT_MARKER,
@@ -261,6 +265,7 @@ describe('the Mockttp patch script', () => {
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
     expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
     expect(URL_MARKERS).toEqual([IPV6_HOST_MARKER]);
+    expect(SOCKET_MARKERS).toEqual([SOCKET_LOOP_MARKER]);
     expect(MOCKTTP_PATCHED_FILES).toEqual({
       [TARGET]: MARKERS,
       [SERVER_TARGET]: SERVER_MARKERS,
@@ -269,6 +274,7 @@ describe('the Mockttp patch script', () => {
       [CERT_TARGET]: CERT_MARKERS,
       [PASSTHROUGH_TARGET]: PASSTHROUGH_MARKERS,
       [URL_TARGET]: URL_MARKERS,
+      [SOCKET_TARGET]: SOCKET_MARKERS,
     });
     const builder = readFileSync(
       path.resolve(path.dirname(require.resolve('mockttp')), '../../../electron-builder.cjs'),
@@ -300,12 +306,14 @@ describe('the Mockttp patch script', () => {
       write(CERT_TARGET, CERT_MARKERS);
       write(PASSTHROUGH_TARGET, PASSTHROUGH_MARKERS);
       write(URL_TARGET, URL_MARKERS);
+      write(SOCKET_TARGET, SOCKET_MARKERS);
       expect(() => checkMockttpPatched(dir)).not.toThrow();
       // The certificate and passthrough files, unpatched.
       for (const [target, markers] of [
         [CERT_TARGET, CERT_MARKERS],
         [PASSTHROUGH_TARGET, PASSTHROUGH_MARKERS],
         [URL_TARGET, URL_MARKERS],
+        [SOCKET_TARGET, SOCKET_MARKERS],
       ] as const) {
         write(target, []);
         expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
@@ -417,6 +425,14 @@ describe('the Mockttp patch script, for the listening address', () => {
           URL_TARGET,
           patchText(URL_EDITS.map((e) => `before\n${e.find}after\n`).join(''), URL_EDITS, URL_TARGET),
         ],
+        [
+          SOCKET_TARGET,
+          patchText(
+            SOCKET_EDITS.map((e) => `before\n${e.find}after\n`).join(''),
+            SOCKET_EDITS,
+            SOCKET_TARGET,
+          ),
+        ],
         [LISTEN_TARGET, pristineListen],
       ] as const;
       for (const [target, text] of files) {
@@ -424,7 +440,7 @@ describe('the Mockttp patch script, for the listening address', () => {
         writeFileSync(path.join(dir, target), text);
       }
       expect(patchMockttp(dir)).toBe('patched');
-      for (const [target, text] of files.slice(0, 6))
+      for (const [target, text] of files.slice(0, 7))
         expect(readFileSync(path.join(dir, target), 'utf8')).toBe(text);
       expect(readFileSync(path.join(dir, LISTEN_TARGET), 'utf8')).toBe(
         patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET),
@@ -461,6 +477,7 @@ describe('the Mockttp patch script, for the listening address', () => {
         [CERT_TARGET, pristineOf(CERT_EDITS)],
         [PASSTHROUGH_TARGET, pristineOf(PASSTHROUGH_EDITS)],
         [URL_TARGET, pristineOf(URL_EDITS)],
+        [SOCKET_TARGET, patchText(pristineOf(SOCKET_EDITS), SOCKET_EDITS, SOCKET_TARGET)],
         [TARGET, olderTarget],
       ] as const;
       for (const [target, text] of files) {

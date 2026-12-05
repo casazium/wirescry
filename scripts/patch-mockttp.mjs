@@ -40,6 +40,16 @@
 // makes one for the host the client asked the proxy for (CONNECT or SOCKS) when the client names
 // none, with an IP address as an IP address, not a DNS name.
 //
+// A sixth: Mockttp refuses a request as a loop when it comes from the same address and port as one
+// of its own connections to a server. On Linux one local port can serve connections to different
+// places at once, so a client's connection to the proxy and Mockttp's own to a server on the same
+// computer can share one, and the client's call failed ("Passthrough loop detected"). The patch
+// counts a loop only when the other ends match too: the client's connection reaches the address
+// and port Mockttp's own connection went to. When a socket doesn't say, the check is as before.
+// One loop it no longer catches: a firewall rule (iptables REDIRECT, pf rdr) that sends Mockttp's
+// own connection to a server back to the proxy changes where it arrives, so the ends differ.
+// Wirescry sets up no such rule.
+//
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
 // (and the postinstall entry) if so; otherwise update the patch.
@@ -67,6 +77,8 @@ export const IPV6_TLS_MARKER = 'Wirescry patch: IPv6 upstream TLS host';
 export const TUNNEL_CERT_MARKER = 'Wirescry patch: certificates for unnamed tunnels';
 /** Marks the part that reads "[::1]" with no port as an address (URL_TARGET). */
 export const IPV6_HOST_MARKER = 'Wirescry patch: IPv6 host with no port';
+/** Marks the part that checks both ends of a connection for a loop (SOCKET_TARGET). */
+export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -368,6 +380,30 @@ export const URL_EDITS = [
   },
 ];
 
+/** Mockttp's socket helpers, where a request is checked for a loop back to Mockttp. */
+export const SOCKET_TARGET = 'dist/util/socket-util.js';
+
+/** The edits to SOCKET_TARGET. */
+export const SOCKET_EDITS = [
+  {
+    name: 'loop-both-ends',
+    tag: `        // ${SOCKET_LOOP_MARKER}:`,
+    find:
+      '        return (0, ip_utils_1.normalizeIP)(outgoingSocket.localAddress) === (0, ip_utils_1.normalizeIP)(incomingSocket.remoteAddress) &&\n' +
+      '            outgoingSocket.localPort === incomingSocket.remotePort;\n',
+    replace:
+      `        // ${SOCKET_LOOP_MARKER}: a loop's two ends are both Mockttp's, so the incoming\n` +
+      "        // socket's own end is also where the outgoing one went. On Linux a local port can serve\n" +
+      "        // connections to different places at once, so a client's port alone can match one of\n" +
+      "        // Mockttp's own. A socket that doesn't say where it goes or arrives is checked as before.\n" +
+      '        return (0, ip_utils_1.normalizeIP)(outgoingSocket.localAddress) === (0, ip_utils_1.normalizeIP)(incomingSocket.remoteAddress) &&\n' +
+      '            outgoingSocket.localPort === incomingSocket.remotePort &&\n' +
+      '            (!outgoingSocket.remoteAddress || !outgoingSocket.remotePort || !incomingSocket.localAddress || !incomingSocket.localPort ||\n' +
+      '                ((0, ip_utils_1.normalizeIP)(outgoingSocket.remoteAddress) === (0, ip_utils_1.normalizeIP)(incomingSocket.localAddress) &&\n' +
+      '                    outgoingSocket.remotePort === incomingSocket.localPort));\n',
+  },
+];
+
 /** Mockttp's passthrough helpers, where the upstream TLS options are made. */
 export const PASSTHROUGH_TARGET = 'dist/rules/passthrough-handling.js';
 
@@ -549,6 +585,9 @@ export const PASSTHROUGH_MARKERS = [IPV6_TLS_MARKER];
 /** The same for URL_TARGET. */
 export const URL_MARKERS = [IPV6_HOST_MARKER];
 
+/** The same for SOCKET_TARGET. */
+export const SOCKET_MARKERS = [SOCKET_LOOP_MARKER];
+
 export const TARGET = 'dist/rules/requests/request-step-impls.js';
 
 /**
@@ -587,6 +626,7 @@ export function patchMockttp(packageDir) {
     [CERT_TARGET, CERT_EDITS],
     [PASSTHROUGH_TARGET, PASSTHROUGH_EDITS],
     [URL_TARGET, URL_EDITS],
+    [SOCKET_TARGET, SOCKET_EDITS],
   ].map(([target, edits]) => {
     const file = path.join(packageDir, target);
     const text = readFileSync(file, 'utf8');
@@ -603,7 +643,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 responses and callback replies, recorded response headers, upgrade offers, HTTP/2 per-connection headers, listening address, IPv6 upstream TLS host, certificates for unnamed tunnels, IPv6 host with no port).`,
+      `Mockttp: ${result} (headers-only HTTP/2 responses and callback replies, recorded response headers, upgrade offers, HTTP/2 per-connection headers, listening address, IPv6 upstream TLS host, certificates for unnamed tunnels, IPv6 host with no port, loops by both ends).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

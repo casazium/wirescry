@@ -32,6 +32,8 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/rules/passthrough-handling.js': ['Wirescry patch: IPv6 upstream TLS host'],
   // URL_MARKERS.
   'dist/util/url.js': ['Wirescry patch: IPv6 host with no port'],
+  // SOCKET_MARKERS.
+  'dist/util/socket-util.js': ['Wirescry patch: loops by both ends'],
 };
 
 /** Throws unless every patched file in Mockttp's package folder holds all its markers. */

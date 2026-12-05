@@ -21,6 +21,7 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:full": "node scripts/test-full.mjs",
     "test:coverage": "vitest run --coverage.enabled --coverage.provider=v8 --coverage.include=src --coverage.reporter=text-summary --coverage.reporter=html --coverage.reportOnFailure",
     "test:electron": "node scripts/test-electron.mjs",
     "smoke": "vitest run --config vitest.smoke.config.mts",

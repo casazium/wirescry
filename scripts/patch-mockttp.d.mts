@@ -16,6 +16,8 @@ export const IPV6_TLS_MARKER: string;
 export const TUNNEL_CERT_MARKER: string;
 /** Marks the part that reads "[::1]" with no port as an address (URL_TARGET). */
 export const IPV6_HOST_MARKER: string;
+/** Marks the part that checks both ends of a connection for a loop (SOCKET_TARGET). */
+export const SOCKET_LOOP_MARKER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */
 export const MARKERS: readonly string[];
 /** The same for SERVER_TARGET. */
@@ -30,6 +32,8 @@ export const CERT_MARKERS: readonly string[];
 export const PASSTHROUGH_MARKERS: readonly string[];
 /** The same for URL_TARGET. */
 export const URL_MARKERS: readonly string[];
+/** The same for SOCKET_TARGET. */
+export const SOCKET_MARKERS: readonly string[];
 /** One part of the patch: text found exactly once in Mockttp's file, what replaces it, and text only that part has. */
 export interface Edit {
   name: string;
@@ -51,6 +55,8 @@ export const CERT_EDITS: ReadonlyArray<Edit>;
 export const PASSTHROUGH_EDITS: ReadonlyArray<Edit>;
 /** The parts for URL_TARGET. */
 export const URL_EDITS: ReadonlyArray<Edit>;
+/** The parts for SOCKET_TARGET. */
+export const SOCKET_EDITS: ReadonlyArray<Edit>;
 /** The patched files, relative to Mockttp's package folder. */
 export const TARGET: string;
 export const SERVER_TARGET: string;
@@ -59,6 +65,7 @@ export const LISTEN_TARGET: string;
 export const CERT_TARGET: string;
 export const PASSTHROUGH_TARGET: string;
 export const URL_TARGET: string;
+export const SOCKET_TARGET: string;
 /** The code of wirescryDropConnectionHeaders, as added to UTILS_TARGET. */
 export const CONNECTION_HELPER: string;
 /** The code of wirescryDropUpgradeOffer, as added to TARGET. */
