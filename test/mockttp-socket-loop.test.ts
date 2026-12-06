@@ -20,6 +20,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { patchText, SOCKET_EDITS, SOCKET_LOOP_MARKER, SOCKET_TARGET } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import { loadOrCreateCA } from '../src/backend/ca';
+import type { ExchangeSummary } from '../src/shared/api';
 import {
   apiClient,
   exchangesIn,
@@ -267,10 +268,15 @@ describe('a request through Wirescry to its own proxy port', () => {
     expect(result.status).toBe(500);
     expect(result.body).toContain('Passthrough loop detected');
     // The request and its one trip back to the proxy, which Mockttp refused.
-    const recorded = () => exchangesIn(api.messages).filter((e) => e.path === '/loop-back');
-    await expect.poll(() => new Set(recorded().map((e) => e.id)).size, { timeout: 10_000 }).toBe(2);
+    // The backend sends an exchange again each time it changes, so an early copy can predate its
+    // status: read each exchange's newest copy.
+    const recorded = () => {
+      const byId = new Map<string, ExchangeSummary>();
+      for (const e of exchangesIn(api.messages)) if (e.path === '/loop-back') byId.set(e.id, e);
+      return [...byId.values()];
+    };
+    await expect.poll(() => recorded().map((e) => e.status), { timeout: 10_000 }).toEqual([500, 500]);
     await new Promise((r) => setTimeout(r, 500));
-    expect(new Set(recorded().map((e) => e.id)).size).toBe(2);
-    expect(new Set(recorded().map((e) => e.status))).toEqual(new Set([500]));
+    expect(recorded().map((e) => e.status)).toEqual([500, 500]);
   });
 });
