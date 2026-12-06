@@ -16,6 +16,7 @@ import {
   apiClient,
   exchangesIn,
   httpViaProxy,
+  latestExchange,
   NOTHING_LISTENS,
   requestViaProxy,
   TOKEN,
@@ -168,6 +169,37 @@ describe('upstream failures and WebSockets', () => {
     const detail = await api.send<ExchangeDetail>({ command: 'getExchange', exchangeId: exchange.id });
     expect(detail.responseHeaders).toBeUndefined();
     expect(detail.responseBody?.size ?? 0).toBe(0);
+    api.close();
+  });
+
+  // Over HTTP/2 Mockttp 4.7.0 reports 'abort' first, so the abort handler records this, not the
+  // handling of Mockttp's own error reply (that's the HTTP/1.1 case above).
+  it('marks a request an HTTP/2 client gave up on the same way, with no status or body', async () => {
+    const api = await apiClient(backend.apiPort);
+    const port = (silent.address() as net.AddressInfo).port;
+    const session = http2.connect(`http://127.0.0.1:${backend.proxyPort}`);
+    session.on('error', () => undefined);
+    const req = session.request(
+      { ':path': '/slow-h2', ':authority': `127.0.0.1:${port}` },
+      { endStream: true },
+    );
+    req.on('error', () => undefined);
+    await expect.poll(() => exchangesIn(api.messages).some((e) => e.path === '/slow-h2')).toBe(true);
+    req.close(http2.constants.NGHTTP2_CANCEL);
+    const exchange = await failureFor(api, (e) => e.path === '/slow-h2');
+    session.close();
+    expect(exchange.httpVersion).toBe('2.0');
+    expect(exchange.failure?.kind).toBe('client-closed');
+    expect(exchange.failure?.partial).toBeFalsy();
+    expect(exchange.status).toBeUndefined();
+    // Mockttp's error reply, which the client never got, isn't recorded as its body later either.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const detail = await api.send<ExchangeDetail>({ command: 'getExchange', exchangeId: exchange.id });
+    expect(detail.responseHeaders).toBeUndefined();
+    expect(detail.responseBody?.size ?? 0).toBe(0);
+    const latest = latestExchange(api.messages, (e) => e.id === exchange.id)!;
+    expect(latest.status).toBeUndefined();
+    expect(latest.failure?.kind).toBe('client-closed');
     api.close();
   });
 

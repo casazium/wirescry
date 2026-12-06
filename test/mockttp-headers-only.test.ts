@@ -7,22 +7,24 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { createRequire } from 'node:module';
+import * as mockttp from 'mockttp';
 import { generateCACertificate } from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  BEFORE_RESPONSE_MARKER,
   CALLBACK_MARKER,
   CERT_EDITS,
   CERT_MARKERS,
   CERT_TARGET,
   CONNECTION_MARKER,
   EDITS,
-  IPV6_HOST_MARKER,
+  H2_RESET_MARKER,
+  IPV6_AUTHORITY_MARKER,
   IPV6_TLS_MARKER,
   LISTEN_EDITS,
   LISTEN_MARKER,
   LISTEN_MARKERS,
   LISTEN_TARGET,
-  MARKER,
   MARKERS,
   PASSTHROUGH_EDITS,
   PASSTHROUGH_MARKERS,
@@ -37,7 +39,6 @@ import {
   SOCKET_MARKERS,
   SOCKET_TARGET,
   TARGET,
-  TRACK_MARKER,
   TUNNEL_CERT_MARKER,
   UPGRADE_HELPER,
   UPGRADE_MARKER,
@@ -51,8 +52,14 @@ import {
   WS_LOOP_MARKER,
   WS_MARKERS,
   WS_TARGET,
+  EXCHANGE_EDITS,
+  EXCHANGE_MARKERS,
+  EXCHANGE_TARGET,
+  PROXY_REFUSAL_MARKER,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
+import type { BackendPlugin } from '../src/plugin-api/backend';
+import { PLUGIN_API_VERSION } from '../src/plugin-api/version';
 import type { ExchangeDetail } from '../src/shared/api';
 import { apiClient, exchangesIn, TOKEN, UI_ORIGIN } from './helpers';
 
@@ -66,17 +73,13 @@ describe('the Mockttp patch script', () => {
 
   it('applies every part to text that has each place once', () => {
     const out = patchText(pristine);
-    expect(out).toContain(MARKER);
     expect(out).toContain(CALLBACK_MARKER);
+    expect(out).toContain(BEFORE_RESPONSE_MARKER);
     expect(EDITS.map((edit) => edit.name)).toEqual([
-      'helper',
-      'detect',
-      'callback-check',
       'callback',
-      'connection-callback',
+      'before-response-end',
       'upgrade-helper',
       'upgrade-forward',
-      'ipv6-no-h2-upstream',
     ]);
     for (const edit of EDITS) expect(out).toContain(edit.replace);
     expect(out).toContain('before\n');
@@ -85,25 +88,26 @@ describe('the Mockttp patch script', () => {
   it('leaves patched text alone, so running it twice is safe', () => {
     const once = patchText(pristine);
     expect(patchText(once)).toBe(once);
-    // Each part once: the helper, for one, keeps the text it was found by.
+    // Each part once: the upgrade helper, for one, keeps the text it was found by.
     for (const edit of EDITS) expect(once.split(edit.replace).length - 1).toBe(1);
   });
 
   it('adds the newer parts to an install patched by an older version of the script', () => {
-    const [helper, detect] = EDITS;
-    const older = pristine.replace(helper!.find, helper!.replace).replace(detect!.find, detect!.replace);
-    expect(older).toContain(MARKER);
+    const older = patchText(
+      pristine,
+      EDITS.filter((edit) => edit.tag.includes(UPGRADE_MARKER)),
+    );
+    expect(older).toContain(UPGRADE_MARKER);
     expect(older).not.toContain(CALLBACK_MARKER);
+    expect(older).not.toContain(BEFORE_RESPONSE_MARKER);
     const out = patchText(older);
     expect(out).toBe(patchText(pristine));
   });
 
-  it('adds the per-connection parts to an install patched before them, in both files', () => {
+  it('adds the per-connection parts to an install patched before them', () => {
     const isConnection = (edit: { tag: string }) => edit.tag.includes(CONNECTION_MARKER);
-    for (const [target, edits] of [
-      [TARGET, EDITS],
-      [UTILS_TARGET, UTILS_EDITS],
-    ] as const) {
+    expect(EDITS.some(isConnection)).toBe(false);
+    for (const [target, edits] of [[UTILS_TARGET, UTILS_EDITS]] as const) {
       const pristineText = edits.map((edit) => `before\n${edit.find}after\n`).join('');
       const older = patchText(
         pristineText,
@@ -152,25 +156,19 @@ describe('the Mockttp patch script', () => {
     expect(() => patchText(missing)).toThrow(/"callback" part of the patch matches 0 places/);
   });
 
-  it('sends a callback reply as headers alone only over HTTP/2, with no body and no trailers', () => {
+  it('ends a callback reply, or a server reply after beforeResponse, with no body when its body is empty', () => {
     const callback = part('callback').replace;
-    expect(callback).toContain('(0, request_utils_1.isHttp2)(response)');
-    expect(callback).toContain('!result.trailers');
-    expect(callback).toContain('!(result.rawBody?.length > 0)');
-    expect(callback).toMatch(
-      /wirescryHeadAndEnd\(response, result\.statusCode \|\| 200, result\.headers\)\) \{\n\s*return;/,
-    );
-    // A bare end(): end("") would send the headers before the end.
-    expect(part('callback-check').replace).toMatch(
-      /response\.setHeader\(name, value\);\n\s*\}\n\s*response\.end\(\);\n\s*return true;/,
-    );
-    // Otherwise, exactly as Mockttp did.
-    expect(callback.endsWith(part('callback').find)).toBe(true);
+    // An empty Buffer (or string) would be sent as a DATA frame after the headers.
+    expect(callback).toContain('response.end(result.rawBody?.length ? result.rawBody : undefined);\n}\n');
+    expect(callback).not.toContain('response.end(result.rawBody);');
+    const before = part('before-response-end').replace;
+    expect(before).toContain('clientRes.end(originalBody.length ? originalBody : undefined);\n');
+    expect(before).not.toContain('clientRes.end(originalBody);');
   });
 
   it('refuses when Mockttp has changed so a part no longer fits', () => {
     const missing = pristine.replace(EDITS[1]!.find, 'something else\n');
-    expect(() => patchText(missing)).toThrow(/"detect" part of the patch matches 0 places/);
+    expect(() => patchText(missing)).toThrow(/"before-response-end" part of the patch matches 0 places/);
   });
 
   it('refuses to patch over a part from another version of the script, rather than add a second', () => {
@@ -194,7 +192,7 @@ describe('the Mockttp patch script', () => {
 
   it('refuses when a place appears twice, rather than guess', () => {
     const twice = pristine + EDITS[1]!.find;
-    expect(() => patchText(twice)).toThrow(/"detect" part of the patch matches 2 places/);
+    expect(() => patchText(twice)).toThrow(/"before-response-end" part of the patch matches 2 places/);
   });
 
   it('patches the IP address parts in the server, certificate and passthrough files, once each', () => {
@@ -215,10 +213,7 @@ describe('the Mockttp patch script', () => {
     }
     expect(SERVER_EDITS.map((edit) => edit.name)).toEqual([
       'upgrade-websocket-only',
-      'tunnel-cert-pass',
-      'tunnel-cert-param',
-      'tunnel-cert-let',
-      'tunnel-cert-host',
+      'tunnel-cert-expose',
       'tunnel-cert-use',
     ]);
   });
@@ -248,13 +243,18 @@ describe('the Mockttp patch script', () => {
   it("swaps the server's certificate only around the one synchronous call, and puts it back", () => {
     const use = SERVER_EDITS.find((edit) => edit.name === 'tunnel-cert-use')!.replace;
     expect(use).toMatch(
-      /const shared = server\._sharedCreds;\n\s*server\._sharedCreds = wirescryContext;\n\s*try \{\n\s*tlsConnectionListener\.call\(server, socket\);\n\s*\}\n\s*finally \{\n\s*server\._sharedCreds = shared;/,
+      /const shared = caTlsServer\._sharedCreds;\n\s*caTlsServer\._sharedCreds = wirescryContext;\n\s*try \{\n\s*caTlsServer\.emit\('connection', socket\);\n\s*\}\n\s*finally \{\n\s*caTlsServer\._sharedCreds = shared;/,
     );
     // Made before the swap, so nothing waits while it's in place.
-    expect(use.indexOf('await wirescryContextFor')).toBeLessThan(
-      use.indexOf('server._sharedCreds = wirescryContext'),
+    expect(use.indexOf('await caTlsServer.wirescryContextFor')).toBeGreaterThan(-1);
+    expect(use.indexOf('await caTlsServer.wirescryContextFor')).toBeLessThan(
+      use.indexOf('caTlsServer._sharedCreds = wirescryContext'),
     );
-    expect(use.slice(use.indexOf('server._sharedCreds = wirescryContext'))).not.toContain('await');
+    expect(use.slice(use.indexOf('caTlsServer._sharedCreds = wirescryContext'))).not.toContain('await');
+    // A socket passed through untouched is never given to the TLS server.
+    expect(use).toMatch(/if \(passedThrough\)\n\s*return;/);
+    const expose = SERVER_EDITS.find((edit) => edit.name === 'tunnel-cert-expose')!.replace;
+    expect(expose).toContain('tlsServer.wirescryContextFor = getSecureContext;');
   });
 
   it('is checked again before packaging, by the same markers', () => {
@@ -262,15 +262,16 @@ describe('the Mockttp patch script', () => {
     const { MOCKTTP_PATCHED_FILES } = require('../scripts/check-mockttp-patched.cjs') as {
       MOCKTTP_PATCHED_FILES: Record<string, string[]>;
     };
-    expect(MARKERS).toEqual([MARKER, CALLBACK_MARKER, UPGRADE_MARKER, CONNECTION_MARKER, IPV6_TLS_MARKER]);
+    expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, UPGRADE_MARKER]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER]);
-    expect(UTILS_MARKERS).toEqual([TRACK_MARKER, CONNECTION_MARKER]);
-    expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER]);
+    expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER]);
+    expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
     expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
-    expect(URL_MARKERS).toEqual([IPV6_HOST_MARKER]);
+    expect(URL_MARKERS).toEqual([IPV6_AUTHORITY_MARKER]);
     expect(SOCKET_MARKERS).toEqual([SOCKET_LOOP_MARKER]);
     expect(WS_MARKERS).toEqual([WS_LOOP_MARKER]);
+    expect(EXCHANGE_MARKERS).toEqual([PROXY_REFUSAL_MARKER]);
     expect(MOCKTTP_PATCHED_FILES).toEqual({
       [TARGET]: MARKERS,
       [SERVER_TARGET]: SERVER_MARKERS,
@@ -281,6 +282,7 @@ describe('the Mockttp patch script', () => {
       [URL_TARGET]: URL_MARKERS,
       [SOCKET_TARGET]: SOCKET_MARKERS,
       [WS_TARGET]: WS_MARKERS,
+      [EXCHANGE_TARGET]: EXCHANGE_MARKERS,
     });
     const builder = readFileSync(
       path.resolve(path.dirname(require.resolve('mockttp')), '../../../electron-builder.cjs'),
@@ -314,6 +316,7 @@ describe('the Mockttp patch script', () => {
       write(URL_TARGET, URL_MARKERS);
       write(SOCKET_TARGET, SOCKET_MARKERS);
       write(WS_TARGET, WS_MARKERS);
+      write(EXCHANGE_TARGET, EXCHANGE_MARKERS);
       expect(() => checkMockttpPatched(dir)).not.toThrow();
       // The certificate and passthrough files, unpatched.
       for (const [target, markers] of [
@@ -322,6 +325,7 @@ describe('the Mockttp patch script', () => {
         [URL_TARGET, URL_MARKERS],
         [SOCKET_TARGET, SOCKET_MARKERS],
         [WS_TARGET, WS_MARKERS],
+        [EXCHANGE_TARGET, EXCHANGE_MARKERS],
       ] as const) {
         write(target, []);
         expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
@@ -340,9 +344,13 @@ describe('the Mockttp patch script', () => {
       write(UTILS_TARGET, []);
       expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
       write(UTILS_TARGET, UTILS_MARKERS);
-      // And the server file where Mockttp listens.
+      // And the server file where Mockttp listens, with either of its parts missing.
       write(LISTEN_TARGET, []);
       expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
+      for (const marker of LISTEN_MARKERS) {
+        write(LISTEN_TARGET, [marker]);
+        expect(() => checkMockttpPatched(dir)).toThrow(/Mockttp is not patched/);
+      }
       write(LISTEN_TARGET, LISTEN_MARKERS);
       // All of them, not any: an install patched by an older script has the first ones only.
       for (const missing of MARKERS) {
@@ -365,6 +373,12 @@ describe('the Mockttp patch script', () => {
       [SERVER_TARGET, SERVER_EDITS],
       [UTILS_TARGET, UTILS_EDITS],
       [LISTEN_TARGET, LISTEN_EDITS],
+      [URL_TARGET, URL_EDITS],
+      [CERT_TARGET, CERT_EDITS],
+      [PASSTHROUGH_TARGET, PASSTHROUGH_EDITS],
+      [SOCKET_TARGET, SOCKET_EDITS],
+      [WS_TARGET, WS_EDITS],
+      [EXCHANGE_TARGET, EXCHANGE_EDITS],
     ] as const) {
       const installed = readFileSync(path.join(packageDir, target), 'utf8');
       let original = installed;
@@ -386,6 +400,17 @@ describe('the Mockttp patch script', () => {
     for (const marker of UTILS_MARKERS) expect(utils).toContain(marker);
     const listen = readFileSync(path.join(packageDir, LISTEN_TARGET), 'utf8');
     for (const marker of LISTEN_MARKERS) expect(listen).toContain(marker);
+    for (const [target, markers] of [
+      [URL_TARGET, URL_MARKERS],
+      [CERT_TARGET, CERT_MARKERS],
+      [PASSTHROUGH_TARGET, PASSTHROUGH_MARKERS],
+      [SOCKET_TARGET, SOCKET_MARKERS],
+      [WS_TARGET, WS_MARKERS],
+      [EXCHANGE_TARGET, EXCHANGE_MARKERS],
+    ] as const) {
+      const text = readFileSync(path.join(packageDir, target), 'utf8');
+      for (const marker of markers) expect(text).toContain(marker);
+    }
   });
 });
 
@@ -393,10 +418,11 @@ describe('the Mockttp patch script, for the listening address', () => {
   const pristineListen = LISTEN_EDITS.map((edit) => `before\n${edit.find}after\n`).join('');
 
   it('applies its part once, and leaves it alone after', () => {
-    expect(LISTEN_EDITS.map((edit) => edit.name)).toEqual(['listen-host']);
+    expect(LISTEN_EDITS.map((edit) => edit.name)).toEqual(['listen-host', 'h2-unprocessable-reset']);
     const once = patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET);
-    expect(once).toContain('this.server.listen(port, this.wirescryListenHost);');
-    expect(once).not.toContain('this.server.listen(port);');
+    expect(once).toContain('server.listen(port, this.wirescryListenHost);');
+    expect(once).not.toContain('server.listen(port);');
+    for (const edit of LISTEN_EDITS) expect(once.split(edit.replace).length - 1).toBe(1);
     expect(patchText(once, LISTEN_EDITS, LISTEN_TARGET)).toBe(once);
   });
 
@@ -442,6 +468,14 @@ describe('the Mockttp patch script, for the listening address', () => {
           ),
         ],
         [WS_TARGET, patchText(WS_EDITS.map((e) => `before\n${e.find}after\n`).join(''), WS_EDITS, WS_TARGET)],
+        [
+          EXCHANGE_TARGET,
+          patchText(
+            EXCHANGE_EDITS.map((e) => `before\n${e.find}after\n`).join(''),
+            EXCHANGE_EDITS,
+            EXCHANGE_TARGET,
+          ),
+        ],
         [LISTEN_TARGET, pristineListen],
       ] as const;
       for (const [target, text] of files) {
@@ -449,7 +483,7 @@ describe('the Mockttp patch script, for the listening address', () => {
         writeFileSync(path.join(dir, target), text);
       }
       expect(patchMockttp(dir)).toBe('patched');
-      for (const [target, text] of files.slice(0, 8))
+      for (const [target, text] of files.slice(0, 9))
         expect(readFileSync(path.join(dir, target), 'utf8')).toBe(text);
       expect(readFileSync(path.join(dir, LISTEN_TARGET), 'utf8')).toBe(
         patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET),
@@ -460,7 +494,7 @@ describe('the Mockttp patch script, for the listening address', () => {
     }
   });
 
-  it('adds the IP address parts to an install patched before them, leaving the other files as they are', async () => {
+  it('adds the IP address and Mockttp 4.7.0 parts to an install patched before them, leaving the other files as they are', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-patch-'));
     const pristineOf = (edits: ReadonlyArray<{ find: string }>) =>
       edits.map((e) => `before\n${e.find}after\n`).join('');
@@ -470,25 +504,25 @@ describe('the Mockttp patch script, for the listening address', () => {
         SERVER_EDITS.filter((edit) => !edit.tag.includes(TUNNEL_CERT_MARKER)),
         SERVER_TARGET,
       );
-      const isIp = (edit: { tag: string }) =>
-        edit.tag.includes(TUNNEL_CERT_MARKER) ||
-        edit.tag.includes(IPV6_TLS_MARKER) ||
-        edit.tag.includes(IPV6_HOST_MARKER);
-      const olderTarget = patchText(
-        pristineOf(EDITS),
-        EDITS.filter((edit) => !isIp(edit)),
+      // Before the part for requests Mockttp can't read.
+      const olderListen = patchText(
+        pristineListen,
+        LISTEN_EDITS.filter((edit) => !edit.tag.includes(H2_RESET_MARKER)),
+        LISTEN_TARGET,
       );
-      expect(olderTarget).not.toContain(IPV6_TLS_MARKER);
+      expect(olderListen).toContain(LISTEN_MARKER);
+      expect(olderListen).not.toContain(H2_RESET_MARKER);
       const files = [
         [UTILS_TARGET, patchText(pristineOf(UTILS_EDITS), UTILS_EDITS, UTILS_TARGET)],
-        [LISTEN_TARGET, patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET)],
+        [TARGET, patchText(pristineOf(EDITS))],
         [SERVER_TARGET, olderServer],
+        [LISTEN_TARGET, olderListen],
         [CERT_TARGET, pristineOf(CERT_EDITS)],
         [PASSTHROUGH_TARGET, pristineOf(PASSTHROUGH_EDITS)],
         [URL_TARGET, pristineOf(URL_EDITS)],
         [SOCKET_TARGET, patchText(pristineOf(SOCKET_EDITS), SOCKET_EDITS, SOCKET_TARGET)],
         [WS_TARGET, pristineOf(WS_EDITS)],
-        [TARGET, olderTarget],
+        [EXCHANGE_TARGET, pristineOf(EXCHANGE_EDITS)],
       ] as const;
       for (const [target, text] of files) {
         mkdirSync(path.dirname(path.join(dir, target)), { recursive: true });
@@ -497,8 +531,14 @@ describe('the Mockttp patch script, for the listening address', () => {
       expect(patchMockttp(dir)).toBe('patched');
       for (const [target, text] of files.slice(0, 2))
         expect(readFileSync(path.join(dir, target), 'utf8')).toBe(text);
-      expect(readFileSync(path.join(dir, TARGET), 'utf8')).toBe(patchText(pristineOf(EDITS)));
-      expect(readFileSync(path.join(dir, URL_TARGET), 'utf8')).toContain(IPV6_HOST_MARKER);
+      expect(readFileSync(path.join(dir, SOCKET_TARGET), 'utf8')).toBe(files[7][1]);
+      expect(readFileSync(path.join(dir, URL_TARGET), 'utf8')).toBe(
+        patchText(pristineOf(URL_EDITS), URL_EDITS, URL_TARGET),
+      );
+      expect(readFileSync(path.join(dir, URL_TARGET), 'utf8')).toContain(IPV6_AUTHORITY_MARKER);
+      expect(readFileSync(path.join(dir, LISTEN_TARGET), 'utf8')).toBe(
+        patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET),
+      );
       expect(readFileSync(path.join(dir, SERVER_TARGET), 'utf8')).toBe(
         patchText(pristineOf(SERVER_EDITS), SERVER_EDITS, SERVER_TARGET),
       );
@@ -507,6 +547,10 @@ describe('the Mockttp patch script, for the listening address', () => {
       // An install from before the WebSocket loop part gets it too.
       expect(readFileSync(path.join(dir, WS_TARGET), 'utf8')).toBe(
         patchText(pristineOf(WS_EDITS), WS_EDITS, WS_TARGET),
+      );
+      // And the upstream proxy refusal part.
+      expect(readFileSync(path.join(dir, EXCHANGE_TARGET), 'utf8')).toBe(
+        patchText(pristineOf(EXCHANGE_EDITS), EXCHANGE_EDITS, EXCHANGE_TARGET),
       );
       expect(patchMockttp(dir)).toBe('already patched');
     } finally {
@@ -563,20 +607,17 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
     expect(patchText(once, UTILS_EDITS, UTILS_TARGET)).toBe(once);
   });
 
-  it('adds :status last, so it comes first, and copies repeated values before reversing them', () => {
-    const [later, copy, first] = UTILS_EDITS;
+  it('has the per-connection parts only: Mockttp 4.7.0 records response headers right itself', () => {
     expect(UTILS_EDITS.map((edit) => edit.name)).toEqual([
-      'track-status-later',
-      'track-copy',
-      'track-status-first',
       'connection-helper',
       'connection-trailers',
       'connection-write-head',
     ]);
-    expect(later!.replace).not.toContain("unshift([':status'");
-    expect(copy!.replace).toContain('[...value].reverse()');
-    expect(copy!.replace).not.toMatch(/(?<!\.\.\.)value\.reverse\(\)/);
-    expect(first!.replace).toMatch(/unshift\(\[':status'[^\n]*\n\s*\}\n\s*return originalWriteHeader\.apply/);
+    for (const edit of UTILS_EDITS) expect(edit.tag).toContain(CONNECTION_MARKER);
+    // HTTP/2 heads, from rules' replies (callbacks included) and Mockttp's own error replies.
+    expect(UTILS_EDITS[2]!.replace).toContain(
+      'const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers)',
+    );
   });
 
   it('gives every part a tag of its own, and refuses another version of one', () => {
@@ -595,10 +636,10 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
     }
   });
 
-  it("refuses when Mockttp's recording has changed, naming the file", () => {
+  it("refuses when Mockttp's request utilities have changed, naming the file", () => {
     const missing = pristineUtils.replace(UTILS_EDITS[1]!.find, 'something else\n');
     expect(() => patchText(missing, UTILS_EDITS, UTILS_TARGET)).toThrow(
-      /request-utils\.js has changed: the "track-copy" part of the patch matches 0 places/,
+      /request-utils\.js has changed: the "connection-trailers" part of the patch matches 0 places/,
     );
   });
 
@@ -615,7 +656,7 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
         mkdirSync(path.dirname(path.join(dir, target)), { recursive: true });
         writeFileSync(path.join(dir, target), text);
       }
-      expect(() => patchMockttp(dir)).toThrow(/track-status-later/);
+      expect(() => patchMockttp(dir)).toThrow(/connection-helper/);
       expect(readFileSync(path.join(dir, TARGET), 'utf8')).toBe(pristine);
       expect(readFileSync(path.join(dir, SERVER_TARGET), 'utf8')).toBe(pristineServer);
     } finally {
@@ -761,6 +802,9 @@ interface H2Result {
   rstCode?: number;
 }
 
+/** The request header that sends a request through the plugin's beforeResponse rule. */
+const BEFORE_RESPONSE_HEADER = 'x-wirescry-test-before-response';
+
 describe('HTTP/2 responses that end with their headers, through Wirescry', () => {
   let dataDir: string;
   let backend: RunningBackend;
@@ -813,11 +857,32 @@ describe('HTTP/2 responses that end with their headers, through Wirescry', () =>
     await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
     upstreamPort = (upstream.address() as net.AddressInfo).port;
 
+    // A plugin's rule that looks at each response and changes nothing (beforeResponse), for
+    // requests that ask for it with a header.
+    const plugin: BackendPlugin = {
+      name: 'before-response',
+      apiVersion: PLUGIN_API_VERSION,
+      async start(host) {
+        await host.setProxyRules([
+          {
+            id: 'before-response',
+            label: 'Before response',
+            matchers: [new mockttp.matchers.HeaderMatcher({ [BEFORE_RESPONSE_HEADER]: 'yes' })],
+            steps: [host.passThroughStep({ beforeResponse: () => undefined })],
+          },
+        ]);
+      },
+      async handle() {
+        return undefined;
+      },
+    };
     backend = await startBackend({
       dataDir,
       token: TOKEN,
       allowedOrigins: [UI_ORIGIN],
       upstreamCAs: [upstreamCA.cert],
+      plugins: [plugin],
+      pluginsEnabled: true,
     });
     ca = await readFile(backend.caCertPath, 'utf8');
   });
@@ -830,14 +895,24 @@ describe('HTTP/2 responses that end with their headers, through Wirescry', () =>
   });
 
   /** Sends one HTTP/2 request through Wirescry, noting how the response arrived. */
-  const viaWirescry = async (urlPath: string, onHeaders?: () => void): Promise<H2Result> => {
+  const viaWirescry = async (
+    urlPath: string,
+    onHeaders?: () => void,
+    extraHeaders: http2.OutgoingHttpHeaders = {},
+  ): Promise<H2Result> => {
     const socket = await tunnel(backend.proxyPort, `localhost:${upstreamPort}`);
     const secure = tls.connect({ socket, servername: 'localhost', ca, ALPNProtocols: ['h2'] });
     const session = http2.connect(`https://localhost:${upstreamPort}`, { createConnection: () => secure });
     try {
       return await new Promise<H2Result>((resolve, reject) => {
         const req = session.request(
-          { ':method': 'POST', ':path': urlPath, 'content-type': 'application/grpc', te: 'trailers' },
+          {
+            ':method': 'POST',
+            ':path': urlPath,
+            'content-type': 'application/grpc',
+            te: 'trailers',
+            ...extraHeaders,
+          },
           { endStream: true },
         );
         const result: H2Result = { headers: {}, headersEnded: false, body: '' };
@@ -934,5 +1009,38 @@ describe('HTTP/2 responses that end with their headers, through Wirescry', () =>
     expect(result.headersEnded).toBe(true);
     expect(result.headers[':status']).toBe(404);
     expect(result.body).toBe('');
+  });
+
+  describe("through a plugin's rule that looks at the response (beforeResponse)", () => {
+    const viaRule = (urlPath: string) => viaWirescry(urlPath, undefined, { [BEFORE_RESPONSE_HEADER]: 'yes' });
+
+    it('passes on a gRPC error sent as headers alone, still marked as the end', async () => {
+      // Mockttp reads the body for the rule, an empty Buffer, and sent it as a DATA frame.
+      const result = await viaRule('/trailers-only');
+      expect(result.headersEnded).toBe(true);
+      expect(result.headers[':status']).toBe(200);
+      expect(result.headers['grpc-status']).toBe('5');
+      expect(result.body).toBe('');
+      expect(result.rstCode).toBe(http2.constants.NGHTTP2_NO_ERROR);
+    });
+
+    it('passes on a 404 sent as headers alone the same way', async () => {
+      const result = await viaRule('/nothing-here');
+      expect(result.headersEnded).toBe(true);
+      expect(result.headers[':status']).toBe(404);
+    });
+
+    it('leaves a normal gRPC reply as it was: headers, message, then status in trailers', async () => {
+      const result = await viaRule('/ok');
+      expect(result.headersEnded).toBe(false);
+      expect(result.body).toBe('\0\0\0\0\0');
+      expect(result.trailers?.['grpc-status']).toBe('0');
+    });
+
+    it("doesn't lose a short body", async () => {
+      const result = await viaRule('/quick-body');
+      expect(result.headersEnded).toBe(false);
+      expect(result.body).toBe('all of it');
+    });
   });
 });

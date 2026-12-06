@@ -191,10 +191,11 @@ describe('Mockttp replies over HTTP/2 with per-connection headers', () => {
     expect(raw.headersEnded).toBe(true);
     expect(raw.headers['grpc-status']).toBe('5');
     expectNoneForbidden(raw.headers);
-    // A repeated header (other than Set-Cookie) goes the usual way, which leaves them out too:
+    // A repeated header (other than Set-Cookie) goes Mockttp's own way, which leaves them out too,
+    // and (from Mockttp 4.7.0) also sends a reply with no body as one block of headers:
     const repeated = await h2Request(server.url, '/repeated');
     expect(repeated.timedOut).toBeUndefined();
-    expect(repeated.headersEnded).toBe(false);
+    expect(repeated.headersEnded).toBe(true);
     expect(repeated.headers.vary).toBe('a, b');
     expectNoneForbidden(repeated.headers);
   });
