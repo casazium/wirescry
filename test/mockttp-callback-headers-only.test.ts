@@ -69,6 +69,11 @@ const REPLIES: Record<string, () => Reply> = {
     } as unknown as Record<string, string>,
   }),
   '/vary-twice': () => ({ statusCode: 200, headers: { ...NOT_FOUND, vary: ['a', 'b'] } }),
+  '/vary-twice-empty-raw-body': () => ({
+    statusCode: 200,
+    headers: { ...NOT_FOUND, vary: ['a', 'b'] },
+    rawBody: Buffer.alloc(0),
+  }),
   '/raw-cookies': () => ({
     statusCode: 200,
     headers: [
@@ -335,11 +340,13 @@ describe('HTTP/2 replies from plugin rules, through Wirescry', () => {
       expect(withBody.rstCode).toBe(http2.constants.NGHTTP2_NO_ERROR);
     });
 
-    it.each(['/type-twice', '/vary-twice', '/raw-vary-twice'])(
-      'sends %s, with a header other than Set-Cookie repeated, with the headers first, as before',
+    // Mockttp 4.7.0 holds an HTTP/2 head back until the body or the end, so a reply that repeats
+    // a header (which goes Mockttp's own way, not the patch's) ends with its headers too.
+    it.each(['/type-twice', '/vary-twice', '/raw-vary-twice', '/vary-twice-empty-raw-body'])(
+      'sends %s, with a header other than Set-Cookie repeated, as one block of headers too',
       async (urlPath) => {
         const result = await viaWirescry(urlPath);
-        expect(result.headersEnded).toBe(false);
+        expect(result.headersEnded).toBe(true);
         expect(result.headers[':status']).toBe(200);
         expect(result.headers['grpc-status']).toBe('5');
         expect(result.rstCode).toBe(http2.constants.NGHTTP2_NO_ERROR);

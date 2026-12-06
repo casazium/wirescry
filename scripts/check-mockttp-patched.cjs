@@ -8,11 +8,9 @@ const path = require('node:path');
 const MOCKTTP_PATCHED_FILES = {
   // MARKERS in scripts/patch-mockttp.mjs.
   'dist/rules/requests/request-step-impls.js': [
-    'Wirescry patch: headers-only HTTP/2 responses',
     'Wirescry patch: headers-only HTTP/2 callback replies',
+    'Wirescry patch: headers-only HTTP/2 replies after beforeResponse',
     'Wirescry patch: non-WebSocket upgrade offers',
-    'Wirescry patch: HTTP/2 per-connection headers',
-    'Wirescry patch: IPv6 upstream TLS host',
   ],
   // SERVER_MARKERS.
   'dist/server/http-combo-server.js': [
@@ -20,22 +18,24 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: certificates for unnamed tunnels',
   ],
   // UTILS_MARKERS.
-  'dist/util/request-utils.js': [
-    'Wirescry patch: recorded response headers',
-    'Wirescry patch: HTTP/2 per-connection headers',
-  ],
+  'dist/util/request-utils.js': ['Wirescry patch: HTTP/2 per-connection headers'],
   // LISTEN_MARKERS.
-  'dist/server/mockttp-server.js': ['Wirescry patch: listening address'],
+  'dist/server/mockttp-server.js': [
+    'Wirescry patch: listening address',
+    'Wirescry patch: HTTP/2 requests it cannot read',
+  ],
+  // URL_MARKERS.
+  'dist/util/url.js': ['Wirescry patch: IPv6 authority with a port'],
   // CERT_MARKERS.
   'dist/util/certificates.js': ['Wirescry patch: certificates for unnamed tunnels'],
   // PASSTHROUGH_MARKERS.
   'dist/rules/passthrough-handling.js': ['Wirescry patch: IPv6 upstream TLS host'],
-  // URL_MARKERS.
-  'dist/util/url.js': ['Wirescry patch: IPv6 host with no port'],
   // SOCKET_MARKERS.
   'dist/util/socket-util.js': ['Wirescry patch: loops by both ends'],
   // WS_MARKERS.
   'dist/rules/websockets/websocket-step-impls.js': ['Wirescry patch: WebSocket loops'],
+  // EXCHANGE_MARKERS.
+  'dist/rules/upstream/h1-exchange.js': ['Wirescry patch: upstream proxy refusals'],
 };
 
 /** Throws unless every patched file in Mockttp's package folder holds all its markers. */

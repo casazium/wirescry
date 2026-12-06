@@ -320,7 +320,22 @@ describe('What a device may reach', () => {
           steps: [
             plugin.host!.passThroughStep({
               transformRequest: {
-                matchReplaceHost: { replacements: [[/^match\.example/, `127.0.0.1:${plainPort}`]] },
+                // Mockttp matches host and port together ("match.example:80").
+                matchReplaceHost: { replacements: [[/^match\.example(:\d+)?$/, `127.0.0.1:${plainPort}`]] },
+              },
+            }),
+          ],
+        },
+        {
+          id: 'match-replace-loose',
+          label: 'Rewrite the host, leaving the port',
+          matchers: [new mockttp.matchers.HostnameMatcher('loose.example')],
+          steps: [
+            plugin.host!.passThroughStep({
+              transformRequest: {
+                // Makes "127.0.0.1:<port>:80", which Mockttp 4.7.0 refuses as no URL (4.6.5 dropped
+                // the ":80"). Still never sent.
+                matchReplaceHost: { replacements: [[/^loose\.example/, `127.0.0.1:${plainPort}`]] },
               },
             }),
           ],
@@ -348,6 +363,7 @@ describe('What a device may reach', () => {
       expect((await getVia(port, 'http://direct.example/')).status).toBe(403);
       expect((await getVia(port, 'http://match.example/')).status).toBe(403);
       expect((await getVia(port, 'http://callback.example/')).status).toBe(403);
+      expect((await getVia(port, 'http://loose.example/')).status).toBe(500);
       expect(seen).toEqual([]);
       // A pass-through to a public site still goes, changed as the rule says.
       expect((await getVia(port, `http://api.example:${plainPort}/tagged`)).status).toBe(200);

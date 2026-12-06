@@ -334,6 +334,11 @@ function rawHeader(headers: mockttp.RawHeaders, name: string): string | undefine
 
 /** How often a response's size so far is reported while it arrives, at most. */
 const RECEIVED_EVERY_MS = 250;
+/**
+ * How long a response that broke off keeps its body open for its last bytes, if they haven't come
+ * yet. Mockttp sends them when the response closes, just after its 'abort' event.
+ */
+const LATE_BODY_MS = 500;
 
 /** Ports a proxy without a fixed one tries when another program has 127.0.0.1 on its choice. */
 const LOOPBACK_TAKEN_ATTEMPTS = 5;
@@ -630,6 +635,9 @@ async function startListener(
   // writes its error text after the real bytes; the value is that text, when known,
   // so it can be removed.
   const brokenMidBody = new Map<string, string | undefined>();
+  // Exchanges whose client went away before the response started. Mockttp 4.7.0 then reports
+  // its own error reply (500, tagged ABORT_ERR) as the response: the client never got it.
+  const clientGone = new Set<string>();
   // Response heads as sent to the client, for every rule (pass-through or not). Only used
   // to describe a response the client cut off: Mockttp's own 502 is sent this way too.
   const sentHeads = new Map<string, ResponseHead>();
@@ -696,6 +704,12 @@ async function startListener(
       // The client went away and Mockttp dropped the upstream request: not the server's
       // fault, and the 'abort' event records it. Only Mockttp's error text is left to remove.
       if (answered.has(id) || brokenMidBody.has(id)) brokenMidBody.set(id, tail);
+      else {
+        clientGone.add(id);
+        // Mockttp's error reply normally follows at once and clears it; this is in case it never
+        // comes (the client left while a breakpoint held the request, and 'abort' came first).
+        setTimeout(() => clientGone.delete(id), 60_000).unref();
+      }
       return;
     }
     upstreamErrors.set(id, error);
@@ -773,6 +787,8 @@ async function startListener(
   const onBodyData = (side: BodySide, data: mockttp.BodyData): void => {
     // Skip exchanges that weren't recorded, e.g. while paused.
     if (!store.get(data.id)) return;
+    // Mockttp's error reply to a client that had already gone.
+    if (side === 'response' && clientGone.has(data.id)) return;
     const key = `${data.id}:${side}`;
     let writer = writers.get(key);
     let content = data.content;
@@ -850,6 +866,30 @@ async function startListener(
     const errorCode = upstreamErrorCode(res.tags);
     const upstream = upstreamErrors.get(res.id);
     upstreamErrors.delete(res.id);
+    // The client went away before the response started: what's reported is Mockttp's own error
+    // reply, which never reached it. Recorded as the client closing, with no status or body.
+    if (clientGone.has(res.id)) {
+      setTimeout(() => clientGone.delete(res.id), 5000).unref();
+      answered.delete(res.id);
+      sentHeads.delete(res.id);
+      stopReceived(res.id);
+      respondingIds.delete(res.id);
+      finishBody(res.id, 'response', false);
+      update(res.id, (existing) => ({
+        ...existing,
+        summary: {
+          ...existing.summary,
+          failure: describeFailure('CLIENT_CLOSED', existing.summary.host, upstream?.message),
+          status: undefined,
+          statusMessage: undefined,
+          contentType: undefined,
+          responding: undefined,
+          responseReceived: undefined,
+        },
+        timing: timingOf(res.timingEvents),
+      }));
+      return;
+    }
     // Either the server never answered and Mockttp sent a 502 of its own, or the server
     // answered and then broke off. HTTP/1.1 says which through a rule event; over
     // HTTP/2 there are none, but a status other than 502 must have come from the server.
@@ -939,13 +979,17 @@ async function startListener(
     // What the client got: the server's head, or a non-pass-through rule's (a streaming mock).
     const shown = head ?? sent;
     finishBody(req.id, 'request', false);
-    // When the client left mid-body, the last chunk is still to come, with Mockttp's
-    // error text after it: the body-data handler stores it as incomplete, minus that text.
-    // Its bytes can come after this event even if none have yet, so make sure they're kept.
+    // When the response had started (the server broke off, or the client left), its last
+    // bytes can still come after this event, even if none have yet: Mockttp sends them in one
+    // batch when the response closes. The body-data handler stores that batch as incomplete
+    // (minus any error text); if none comes, the body is finished after a moment.
     const responseKey = `${req.id}:response`;
-    if (!clientLeftMidBody) finishBody(req.id, 'response', false);
-    else if (!writers.has(responseKey) && store.get(req.id)) {
-      writers.set(responseKey, bodies.open(req.id, 'response'));
+    if (!partial) finishBody(req.id, 'response', false);
+    else {
+      if (!writers.has(responseKey) && store.get(req.id)) {
+        writers.set(responseKey, bodies.open(req.id, 'response'));
+      }
+      setTimeout(() => finishBody(req.id, 'response', false), LATE_BODY_MS).unref();
     }
     // Either way, ignore what Mockttp writes to the closed connection from here on.
     if (!brokenMidBody.has(req.id)) brokenMidBody.set(req.id, undefined);
@@ -953,6 +997,7 @@ async function startListener(
       finishBody(req.id, 'response', false);
       brokenMidBody.delete(req.id);
       sentHeads.delete(req.id);
+      clientGone.delete(req.id);
     }, 5000).unref();
     update(req.id, (existing) => {
       const rule = handledBy(req.matchedRuleId) ?? existing.summary.handledBy;
@@ -990,6 +1035,10 @@ async function startListener(
               : partial
                 ? describePartialFailure(upstream.code, existing.summary.host, upstream.message)
                 : describeFailure(upstream.code, existing.summary.host, upstream.message),
+          // When the server broke off part way: how long the response ran.
+          ...(partial && !clientLeftMidBody && abortedTimestamp !== undefined
+            ? { durationMs: Math.round(abortedTimestamp - startTimestamp) }
+            : {}),
           // A head recorded early for a response the server never really started (none should
           // be): not what the client got.
           ...(!partial && existing.summary.responding
