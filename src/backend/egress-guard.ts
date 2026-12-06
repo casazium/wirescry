@@ -162,8 +162,9 @@ export async function startEgressGuard(options: EgressGuardOptions): Promise<Egr
     }
     // Back to the listener this guard serves (after the check above, so a device that may not
     // reach this computer still hears that): Mockttp's own loop check can't see it, as the
-    // connection comes from this guard. Only loopback and unspecified addresses reach the
-    // listener (it takes connections from loopback alone), so an empty list of own addresses.
+    // connection comes from this guard. A device listener takes connections from loopback alone
+    // (it has no acceptConnection), so this computer's network addresses can't come back to it:
+    // an empty list of own addresses. Loopback and 0.0.0.0/8 can, or fail to connect.
     if (
       port === loopPort &&
       addresses.some((address) => refusedAddress(address, [])?.kind === 'this-computer')

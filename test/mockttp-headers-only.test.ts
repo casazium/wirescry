@@ -43,14 +43,14 @@ import {
   UPGRADE_MARKER,
   UTILS_EDITS,
   UTILS_MARKERS,
-  WS_EDITS,
-  WS_LOOP_MARKER,
-  WS_MARKERS,
-  WS_TARGET,
   UTILS_TARGET,
   URL_EDITS,
   URL_MARKERS,
   URL_TARGET,
+  WS_EDITS,
+  WS_LOOP_MARKER,
+  WS_MARKERS,
+  WS_TARGET,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import type { ExchangeDetail } from '../src/shared/api';

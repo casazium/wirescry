@@ -1216,6 +1216,7 @@ async function startListener(
       ? await holdIpv6Loopback(server, options.port !== undefined && options.port !== 0)
       : await holdLoopback(server);
   } catch (error) {
+    guard?.setLoopPort(undefined);
     restriction?.stop();
     await server.stop();
     throw error;

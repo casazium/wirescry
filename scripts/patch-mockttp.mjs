@@ -54,8 +54,11 @@
 // WebSocket sent to the proxy's own port was passed to itself without end (thousands a second,
 // until local ports ran out). The patch keeps Mockttp's own WebSocket connections to servers in one
 // set, and refuses an incoming WebSocket that is one of them coming back, with the same error as
-// HTTP (the both-ends check above). One set for the whole file: Mockttp makes WebSocket steps
-// without running their constructor, so a field set there would never exist.
+// HTTP (the both-ends check above). One set for the whole file, shared by every Mockttp server in
+// this process: Mockttp makes WebSocket steps without running their constructor, so a field set
+// there would never exist, and a loop can come back through a different rule (the Docker host
+// one). So a WebSocket one of Wirescry's proxies passes straight to another's port (the main proxy
+// to a device listener) is refused there too, with the loop error.
 //
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
@@ -424,7 +427,8 @@ export const WS_EDITS = [
     find: 'class PassThroughWebSocketStepImpl extends websocket_step_definitions_1.PassThroughWebSocketStep {\n',
     replace:
       `// ${WS_LOOP_MARKER}: Mockttp's own WebSocket connections to servers, to catch one coming\n` +
-      '// back. One set for the file: WebSocket steps are made without running their constructor.\n' +
+      '// back. One set for the file, so for every Mockttp server in this process: WebSocket steps are\n' +
+      '// made without running their constructor, and a loop may come back through another rule.\n' +
       'const wirescryWebSocketOutgoingSockets = new Set();\n' +
       'class PassThroughWebSocketStepImpl extends websocket_step_definitions_1.PassThroughWebSocketStep {\n',
   },
