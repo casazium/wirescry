@@ -279,11 +279,12 @@ describe('HTTPS to an IP address through the proxy', () => {
     expect(result.body).not.toContain('ip-ok');
   });
 
-  it('goes on to an HTTP/2 server at an IPv6 address over HTTP/1.1, and to an IPv4 one over HTTP/2', async () => {
-    // Mockttp's HTTP/2 client can't make a URL of an IPv6 address once TLS names no host.
+  it('goes on to an HTTP/2 server over HTTP/2, at an IPv6 address and at an IPv4 one', async () => {
+    // Mockttp 4.7.0 makes a proper URL of an IPv6 address for its HTTP/2 client ("https://[::1]:…"),
+    // so Wirescry no longer sends those requests over HTTP/1.1.
     expect(await getH2('[::1]', v6h2.port, '::1')).toEqual({ status: 200, body: 'ip-ok' });
     expect(await getH2('127.0.0.1', v4h2.port, '127.0.0.1')).toEqual({ status: 200, body: 'ip-ok' });
-    expect(await seenBy.get(v6h2)!()).toEqual(['1.1']);
+    expect(await seenBy.get(v6h2)!()).toEqual(['2.0']);
     expect(await seenBy.get(v4h2)!()).toEqual(['2.0']);
   });
 
