@@ -34,6 +34,8 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/util/url.js': ['Wirescry patch: IPv6 host with no port'],
   // SOCKET_MARKERS.
   'dist/util/socket-util.js': ['Wirescry patch: loops by both ends'],
+  // WS_MARKERS.
+  'dist/rules/websockets/websocket-step-impls.js': ['Wirescry patch: WebSocket loops'],
 };
 
 /** Throws unless every patched file in Mockttp's package folder holds all its markers. */

@@ -42,6 +42,11 @@ export interface EgressGuard {
    * reach this computer: connections already open would otherwise keep being reused.
    */
   recheck(): void;
+  /**
+   * The port of the listener this guard serves, once it listens. A connection to that port on
+   * this computer would bring the request back to the listener, round and round, so it's refused.
+   */
+  setLoopPort(port: number | undefined): void;
   stop(): Promise<void>;
 }
 
@@ -69,6 +74,7 @@ export async function startEgressGuard(options: EgressGuardOptions): Promise<Egr
   const verdicts = new Map<string, GuardVerdict>();
   const sockets = new Set<Duplex>();
   const tunnels = new Set<{ address: string; client: Duplex; upstream: net.Socket }>();
+  let loopPort: number | undefined;
 
   const track = (socket: Duplex): void => {
     sockets.add(socket);
@@ -154,6 +160,23 @@ export async function startEgressGuard(options: EgressGuardOptions): Promise<Egr
         }
       }
     }
+    // Back to the listener this guard serves (after the check above, so a device that may not
+    // reach this computer still hears that): Mockttp's own loop check can't see it, as the
+    // connection comes from this guard. A device listener takes connections from loopback alone
+    // (it has no acceptConnection), so this computer's network addresses can't come back to it:
+    // an empty list of own addresses. Loopback and 0.0.0.0/8 can, or fail to connect.
+    if (
+      port === loopPort &&
+      addresses.some((address) => refusedAddress(address, [])?.kind === 'this-computer')
+    ) {
+      answer(
+        client,
+        500,
+        'Internal Server Error',
+        `Wirescry: Passthrough loop detected. This request was sent to Wirescry's own proxy port (${port}) as if it were the server, so it would come back to Wirescry without end. Send it to the server's own address, through the proxy.`,
+      );
+      return;
+    }
     let lastError: NodeJS.ErrnoException | undefined;
     for (const address of addresses) {
       if (gone) return;
@@ -232,6 +255,9 @@ export async function startEgressGuard(options: EgressGuardOptions): Promise<Egr
       const verdict = verdicts.get(id);
       verdicts.delete(id);
       return verdict;
+    },
+    setLoopPort(port) {
+      loopPort = port;
     },
     recheck() {
       if (options.allowLocal()) return;

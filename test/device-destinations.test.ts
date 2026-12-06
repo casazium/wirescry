@@ -358,6 +358,135 @@ describe('What a device may reach', () => {
     });
   });
 
+  describe('refuses a loop back to its own listener, even when it may reach this computer', () => {
+    const LOOP_TEXT = 'Passthrough loop detected';
+    /** Each recorded exchange at `wanted`, newest copy. */
+    const rows = (api: Awaited<ReturnType<typeof apiClient>>, wanted: string) => {
+      const byId = new Map<string, ExchangeSummary>();
+      for (const e of exchangesIn(api.messages)) if (e.path === wanted) byId.set(e.id, e);
+      return [...byId.values()];
+    };
+    /** Rows at `wanted` once they have a status, after a moment for any more to come. */
+    const settled = async (api: Awaited<ReturnType<typeof apiClient>>, wanted: string) => {
+      await expect
+        .poll(() => rows(api, wanted).length > 0 && rows(api, wanted).every((r) => r.status !== undefined))
+        .toBe(true);
+      await new Promise((r) => setTimeout(r, 500));
+      return rows(api, wanted);
+    };
+
+    it('over HTTP, to 127.0.0.1 and to localhost: one 500 saying so, one row', async () => {
+      const api = await apiClient(backend.apiPort);
+      const { port } = await backend.listeners.open(PIXEL);
+      backend.listeners.setLocalAccess(PIXEL.id, true);
+      for (const [host, wanted] of [
+        ['127.0.0.1', '/loop-v4'],
+        ['localhost', '/loop-name'],
+      ] as const) {
+        const reply = await getVia(port, `http://${host}:${port}${wanted}`);
+        expect(reply.status).toBe(500);
+        expect(reply.body).toContain(LOOP_TEXT);
+        expect((await settled(api, wanted)).map((r) => [r.status, r.source?.id])).toEqual([[500, PIXEL.id]]);
+      }
+      api.close();
+    });
+
+    it('over HTTPS and WebSockets', async () => {
+      const api = await apiClient(backend.apiPort);
+      const { port } = await backend.listeners.open(PIXEL);
+      backend.listeners.setLocalAccess(PIXEL.id, true);
+      const secure = await requestViaProxy(port, `https://localhost:${port}/loop-tls`, await caCert());
+      expect(secure.status).toBe(500);
+      expect(secure.body).toContain(LOOP_TEXT);
+      expect((await settled(api, '/loop-tls')).length).toBe(1);
+      expect(await upgradeVia(port, `ws://127.0.0.1:${port}/loop-ws`)).toBe(500);
+      expect((await settled(api, '/loop-ws')).length).toBe(1);
+      api.close();
+    });
+
+    it("stops a device sent to another device's listener at that listener, and the computer's own request to a listener", async () => {
+      const api = await apiClient(backend.apiPort);
+      const pixel = await backend.listeners.open(PIXEL);
+      const tablet = await backend.listeners.open(TABLET);
+      backend.listeners.setLocalAccess(PIXEL.id, true);
+      backend.listeners.setLocalAccess(TABLET.id, true);
+      const across = await getVia(pixel.port, `http://127.0.0.1:${tablet.port}/loop-across`);
+      expect(across.status).toBe(500);
+      expect(across.body).toContain(LOOP_TEXT);
+      // The pixel's request, and the tablet listener's own trip that its guard refused.
+      expect((await settled(api, '/loop-across')).map((r) => r.source?.id).sort()).toEqual(
+        [PIXEL.id, TABLET.id].sort(),
+      );
+      const fromHere = await getVia(backend.proxyPort, `http://127.0.0.1:${tablet.port}/loop-from-here`);
+      expect(fromHere.status).toBe(500);
+      expect((await settled(api, '/loop-from-here')).length).toBe(2);
+      api.close();
+    });
+
+    it("stops a device's request to the main proxy's port there, over HTTP and WebSockets", async () => {
+      const api = await apiClient(backend.apiPort);
+      const { port } = await backend.listeners.open(PIXEL);
+      backend.listeners.setLocalAccess(PIXEL.id, true);
+      const reply = await getVia(port, `http://127.0.0.1:${backend.proxyPort}/device-to-main`);
+      expect(reply.status).toBe(500);
+      expect(reply.body).toContain(LOOP_TEXT);
+      // The device's request, then the main proxy's, and its one trip back.
+      expect((await settled(api, '/device-to-main')).map((r) => r.status)).toEqual([500, 500, 500]);
+      expect(await upgradeVia(port, `ws://127.0.0.1:${backend.proxyPort}/device-to-main-ws`)).toBe(500);
+      expect((await settled(api, '/device-to-main-ws')).length).toBe(3);
+      api.close();
+    });
+
+    it("stops a WebSocket the main proxy passes to a listener's port at that listener, as a loop", async () => {
+      // One set of Mockttp's own WebSocket connections for every proxy in Wirescry: the main
+      // proxy's connection arriving at the listener is refused there, local access or not.
+      const api = await apiClient(backend.apiPort);
+      const { port } = await backend.listeners.open(PIXEL);
+      expect(await upgradeVia(backend.proxyPort, `ws://127.0.0.1:${port}/main-to-listener-ws`)).toBe(500);
+      expect((await settled(api, '/main-to-listener-ws')).map((r) => r.status)).toEqual([500, 500]);
+      api.close();
+    });
+
+    it("doesn't reach the listener at this computer's network address: the listener takes loopback only", async (context) => {
+      const address = Object.values(os.networkInterfaces())
+        .flat()
+        .find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
+      if (!address) return context.skip();
+      const api = await apiClient(backend.apiPort);
+      const { port } = await backend.listeners.open(PIXEL);
+      backend.listeners.setLocalAccess(PIXEL.id, true);
+      const reply = await getVia(port, `http://${address}:${port}/own-address`);
+      expect(reply.status).not.toBe(200);
+      expect(reply.body).not.toContain(LOOP_TEXT);
+      expect((await settled(api, '/own-address')).length).toBe(1);
+      api.close();
+    });
+
+    it('is still blocked, not a loop, when the device may not reach this computer', async () => {
+      const { port } = await backend.listeners.open(PIXEL);
+      const reply = await getVia(port, `http://127.0.0.1:${port}/loop-blocked`);
+      expect(reply.status).toBe(403);
+      expect(reply.body).not.toContain(LOOP_TEXT);
+      expect(await upgradeVia(port, `ws://127.0.0.1:${port}/loop-blocked-ws`)).toBe(403);
+    });
+
+    it("still reaches this computer's other ports, over HTTP, HTTPS and WebSockets", async () => {
+      const { port } = await backend.listeners.open(PIXEL);
+      backend.listeners.setLocalAccess(PIXEL.id, true);
+      expect(await getVia(port, `http://127.0.0.1:${plainPort}/not-a-loop`)).toMatchObject({
+        status: 200,
+        body: 'plain /not-a-loop',
+      });
+      expect(
+        await requestViaProxy(port, `https://localhost:${httpsUpstream.port}/hello`, await caCert()),
+      ).toEqual({
+        status: 200,
+        body: 'hello from upstream',
+      });
+      expect(await upgradeVia(port, `ws://127.0.0.1:${wsPort}/not-a-loop`)).toBe(101);
+    });
+  });
+
   it('lets a device reach this computer once allowed, and only that device', async () => {
     const pixel = await backend.listeners.open(PIXEL);
     const tablet = await backend.listeners.open(TABLET);

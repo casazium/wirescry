@@ -1203,6 +1203,8 @@ async function startListener(
     (server as unknown as { wirescryListenHost?: string }).wirescryListenHost = '127.0.0.1';
   }
   await server.start(port);
+  // Right away: a device's request to this listener's own port is a loop from now on.
+  guard?.setLoopPort(server.port);
   let restriction: { stop(): void } | undefined;
   let loopback: net.Server | undefined;
   try {
@@ -1214,6 +1216,7 @@ async function startListener(
       ? await holdIpv6Loopback(server, options.port !== undefined && options.port !== 0)
       : await holdLoopback(server);
   } catch (error) {
+    guard?.setLoopPort(undefined);
     restriction?.stop();
     await server.stop();
     throw error;
