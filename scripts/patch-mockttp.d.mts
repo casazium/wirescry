@@ -77,3 +77,10 @@ export const UPGRADE_HELPER: string;
 export function patchText(text: string, edits?: ReadonlyArray<Edit>, target?: string): string;
 /** Patches Mockttp in the given package folder: all its files, or none. */
 export function patchMockttp(packageDir: string): 'patched' | 'already patched';
+/** Marks the parts that check a WebSocket for a loop (WS_TARGET). */
+export const WS_LOOP_MARKER: string;
+/** The same for WS_TARGET. */
+export const WS_MARKERS: readonly string[];
+/** The parts for WS_TARGET. */
+export const WS_EDITS: ReadonlyArray<Edit>;
+export const WS_TARGET: string;

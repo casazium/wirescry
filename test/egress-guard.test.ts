@@ -372,6 +372,88 @@ describe('Egress guard', () => {
     });
   });
 
+  describe('a loop back to the listener it serves', () => {
+    const LOOP_TEXT = 'Passthrough loop detected';
+
+    it.each([
+      ['127.0.0.1', undefined],
+      ['127.0.0.5', undefined],
+      ['[::1]', undefined],
+      ['0.0.0.0', undefined],
+      ['[::]', undefined],
+      ['[::ffff:127.0.0.1]', undefined],
+      ['localhost', ['::1', '127.0.0.1']],
+      ['mixed.example', [PUBLIC, '127.0.0.1']],
+    ] as const)('is refused for %s, with a 500 saying so, connecting nowhere', async (host, names) => {
+      const g = await start();
+      allowLocal = true;
+      if (names) dns[host] = [...names];
+      g.setLoopPort(echoPort);
+      const reply = await connectTo(g, `${host}:${echoPort}`);
+      expect(reply.status).toBe(500);
+      expect(reply.body).toContain(LOOP_TEXT);
+      expect(reply.body).toContain(String(echoPort));
+      // Not a verdict: the window shows it as the main proxy shows its own loops.
+      expect(reply.headers[GUARD_HEADER]).toBeUndefined();
+      expect(connects).toEqual([]);
+    });
+
+    it('is still refused as blocked when the device may not reach this computer', async () => {
+      const g = await start();
+      g.setLoopPort(echoPort);
+      const reply = await connectTo(g, `127.0.0.1:${echoPort}`);
+      expect(reply.status).toBe(403);
+      expect(reply.headers[GUARD_HEADER]).toBeDefined();
+      expect(connects).toEqual([]);
+    });
+
+    it('lets through the same port elsewhere, other ports here, and anything before the listener has a port', async () => {
+      // This computer's network address and a private one lead to the echo server here too.
+      const g = await start({
+        connect: (address, port) => {
+          connects.push([address, port]);
+          const local = /^(203\.0\.113\.|192\.0\.2\.77$|10\.0\.0\.7$)/.test(address) ? '127.0.0.1' : address;
+          return net.connect({ host: local, port: port === 443 ? echoPort : port });
+        },
+      });
+      allowLocal = true;
+      dns['api.example'] = [PUBLIC];
+      // The same port at a public address.
+      g.setLoopPort(443);
+      let reply = await connectTo(g, 'api.example:443');
+      expect(reply.status).toBe(200);
+      expect(await echo(reply.socket, 'public')).toBe('public');
+      reply.socket.destroy();
+      // The same port at this computer's own network address: the listener takes only loopback.
+      g.setLoopPort(echoPort);
+      reply = await connectTo(g, `${own[0]}:${echoPort}`);
+      expect(reply.status).toBe(200);
+      reply.socket.destroy();
+      // The same port at a private network address that isn't this computer's.
+      reply = await connectTo(g, `10.0.0.7:${echoPort}`);
+      expect(reply.status).toBe(200);
+      reply.socket.destroy();
+      // Another port on loopback.
+      g.setLoopPort(echoPort + 1 > 65535 ? echoPort - 1 : echoPort + 1);
+      reply = await connectTo(g, `127.0.0.1:${echoPort}`);
+      expect(reply.status).toBe(200);
+      expect(await echo(reply.socket, 'other port')).toBe('other port');
+      reply.socket.destroy();
+      // No port yet.
+      g.setLoopPort(undefined);
+      reply = await connectTo(g, `127.0.0.1:${echoPort}`);
+      expect(reply.status).toBe(200);
+      reply.socket.destroy();
+      expect(connects).toEqual([
+        [PUBLIC, 443],
+        [own[0], echoPort],
+        ['10.0.0.7', echoPort],
+        ['127.0.0.1', echoPort],
+        ['127.0.0.1', echoPort],
+      ]);
+    });
+  });
+
   it('listens on loopback only, and closes open tunnels when stopped', async () => {
     const g = await start();
     expect(new URL(g.url).hostname).toBe('127.0.0.1');

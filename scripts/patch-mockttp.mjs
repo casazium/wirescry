@@ -50,6 +50,13 @@
 // own connection to a server back to the proxy changes where it arrives, so the ends differ.
 // Wirescry sets up no such rule.
 //
+// A seventh: Mockttp checks for a loop only in its HTTP pass-through, not its WebSocket one, so a
+// WebSocket sent to the proxy's own port was passed to itself without end (thousands a second,
+// until local ports ran out). The patch keeps Mockttp's own WebSocket connections to servers in one
+// set, and refuses an incoming WebSocket that is one of them coming back, with the same error as
+// HTTP (the both-ends check above). One set for the whole file: Mockttp makes WebSocket steps
+// without running their constructor, so a field set there would never exist.
+//
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
 // (and the postinstall entry) if so; otherwise update the patch.
@@ -79,6 +86,8 @@ export const TUNNEL_CERT_MARKER = 'Wirescry patch: certificates for unnamed tunn
 export const IPV6_HOST_MARKER = 'Wirescry patch: IPv6 host with no port';
 /** Marks the part that checks both ends of a connection for a loop (SOCKET_TARGET). */
 export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
+/** Marks the parts that check a WebSocket for a loop (WS_TARGET). */
+export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -404,6 +413,56 @@ export const SOCKET_EDITS = [
   },
 ];
 
+/** Mockttp's WebSocket steps, where a WebSocket is passed through to its server. */
+export const WS_TARGET = 'dist/rules/websockets/websocket-step-impls.js';
+
+/** The edits to WS_TARGET. */
+export const WS_EDITS = [
+  {
+    name: 'ws-loop-set',
+    tag: `// ${WS_LOOP_MARKER}: Mockttp's own`,
+    find: 'class PassThroughWebSocketStepImpl extends websocket_step_definitions_1.PassThroughWebSocketStep {\n',
+    replace:
+      `// ${WS_LOOP_MARKER}: Mockttp's own WebSocket connections to servers, to catch one coming\n` +
+      '// back. One set for the file: WebSocket steps are made without running their constructor.\n' +
+      'const wirescryWebSocketOutgoingSockets = new Set();\n' +
+      'class PassThroughWebSocketStepImpl extends websocket_step_definitions_1.PassThroughWebSocketStep {\n',
+  },
+  {
+    name: 'ws-loop-check',
+    tag: `        // ${WS_LOOP_MARKER}: refuse`,
+    find: '        this.initializeWsServer();\n        let reqUrl = req.url;\n',
+    replace:
+      '        this.initializeWsServer();\n' +
+      `        // ${WS_LOOP_MARKER}: refuse one of Mockttp's own WebSockets coming back, as HTTP does.\n` +
+      '        if ((0, socket_util_1.isSocketLoop)(wirescryWebSocketOutgoingSockets, socket)) {\n' +
+      '            throw new Error("Passthrough loop detected. This probably means you\'re sending a request directly " +\n' +
+      '                "to a passthrough endpoint, which is forwarding it to the target URL, which is a " +\n' +
+      '                "passthrough endpoint, which is forwarding it to the target URL, which is a " +\n' +
+      '                "passthrough endpoint...\\n\\nYou should either explicitly mock a response for this URL (" +\n' +
+      '                req.url + "), or use the server as a proxy, instead of making requests to it directly.");\n' +
+      '        }\n' +
+      '        let reqUrl = req.url;\n',
+  },
+  {
+    name: 'ws-loop-track',
+    tag: `        // ${WS_LOOP_MARKER}: keep`,
+    find: '        const upstreamReq = httpModule.request(upstreamReqOptions);\n',
+    replace:
+      '        const upstreamReq = httpModule.request(upstreamReqOptions);\n' +
+      `        // ${WS_LOOP_MARKER}: keep this connection, once it has its ports, until it closes.\n` +
+      "        upstreamReq.once('socket', (socket) => {\n" +
+      '            if (wirescryWebSocketOutgoingSockets.has(socket))\n' +
+      '                return;\n' +
+      '            if (socket.connecting)\n' +
+      "                socket.once('connect', () => wirescryWebSocketOutgoingSockets.add(socket));\n" +
+      '            else if (socket.localPort !== undefined)\n' +
+      '                wirescryWebSocketOutgoingSockets.add(socket);\n' +
+      "            socket.once('close', () => wirescryWebSocketOutgoingSockets.delete(socket));\n" +
+      '        });\n',
+  },
+];
+
 /** Mockttp's passthrough helpers, where the upstream TLS options are made. */
 export const PASSTHROUGH_TARGET = 'dist/rules/passthrough-handling.js';
 
@@ -588,6 +647,9 @@ export const URL_MARKERS = [IPV6_HOST_MARKER];
 /** The same for SOCKET_TARGET. */
 export const SOCKET_MARKERS = [SOCKET_LOOP_MARKER];
 
+/** The same for WS_TARGET. */
+export const WS_MARKERS = [WS_LOOP_MARKER];
+
 export const TARGET = 'dist/rules/requests/request-step-impls.js';
 
 /**
@@ -627,6 +689,7 @@ export function patchMockttp(packageDir) {
     [PASSTHROUGH_TARGET, PASSTHROUGH_EDITS],
     [URL_TARGET, URL_EDITS],
     [SOCKET_TARGET, SOCKET_EDITS],
+    [WS_TARGET, WS_EDITS],
   ].map(([target, edits]) => {
     const file = path.join(packageDir, target);
     const text = readFileSync(file, 'utf8');
@@ -643,7 +706,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 responses and callback replies, recorded response headers, upgrade offers, HTTP/2 per-connection headers, listening address, IPv6 upstream TLS host, certificates for unnamed tunnels, IPv6 host with no port, loops by both ends).`,
+      `Mockttp: ${result} (headers-only HTTP/2 responses and callback replies, recorded response headers, upgrade offers, HTTP/2 per-connection headers, listening address, IPv6 upstream TLS host, certificates for unnamed tunnels, IPv6 host with no port, loops by both ends, WebSocket loops).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);
