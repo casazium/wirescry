@@ -431,6 +431,7 @@ const FAILURE_KINDS: FailureKind[] = [
   'client-closed',
   'rule',
   'blocked',
+  'invalid',
   'other',
 ];
 

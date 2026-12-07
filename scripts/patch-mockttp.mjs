@@ -91,6 +91,8 @@ export const CONNECTION_MARKER = 'Wirescry patch: HTTP/2 per-connection headers'
 export const LISTEN_MARKER = 'Wirescry patch: listening address';
 /** Marks the part that resets an HTTP/2 request Mockttp can't read, rather than leave it waiting (LISTEN_TARGET). */
 export const H2_RESET_MARKER = 'Wirescry patch: HTTP/2 requests it cannot read';
+/** Marks the parts that pass on why a request couldn't be read, with its client error (LISTEN_TARGET). */
+export const CLIENT_ERROR_REASON_MARKER = 'Wirescry patch: client error reasons';
 /** Marks the part that reads an IPv6 authority without brackets, with a port, as Node's HTTP/2 client sends it (URL_TARGET). */
 export const IPV6_AUTHORITY_MARKER = 'Wirescry patch: IPv6 authority with a port';
 /** Marks the part that takes an IPv6 host's brackets off for upstream TLS (PASSTHROUGH_TARGET). */
@@ -510,6 +512,25 @@ export const LISTEN_EDITS = [
       '            }\n' +
       '        }\n',
   },
+  {
+    name: 'client-error-reason-h1',
+    tag: `            // ${CLIENT_ERROR_REASON_MARKER}: HTTP/1`,
+    find: '            this.announceClientErrorAsync(emitter, socket, { errorCode, request, response });\n',
+    replace:
+      `            // ${CLIENT_ERROR_REASON_MARKER}: HTTP/1. The event has the code only; the\n` +
+      '            // message says more, e.g. "Invalid port: abc" for a request whose host has none.\n' +
+      '            this.announceClientErrorAsync(emitter, socket, { errorCode, errorMessage: error.message, request, response });\n',
+  },
+  {
+    name: 'client-error-reason-h2',
+    tag: `            // ${CLIENT_ERROR_REASON_MARKER}: HTTP/2`,
+    find: '        this.announceClientErrorAsync(this.eventEmitter, session.initialSocket, {\n            errorCode: error.code,\n',
+    replace:
+      '        this.announceClientErrorAsync(this.eventEmitter, session.initialSocket, {\n' +
+      '            errorCode: error.code,\n' +
+      `            // ${CLIENT_ERROR_REASON_MARKER}: HTTP/2, as for HTTP/1.\n` +
+      '            errorMessage: error.message,\n',
+  },
 ];
 
 /** Mockttp's URL helpers, where a host a client names is split into host and port. */
@@ -553,7 +574,7 @@ export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER];
 export const UTILS_MARKERS = [CONNECTION_MARKER];
 
 /** The same for LISTEN_TARGET. */
-export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER];
+export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
 
 /** The same for URL_TARGET. */
 export const URL_MARKERS = [IPV6_AUTHORITY_MARKER];
@@ -630,7 +651,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

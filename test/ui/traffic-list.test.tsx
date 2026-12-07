@@ -35,6 +35,21 @@ describe('TrafficList', () => {
     expect(rows[2]!.textContent).toContain('DNS');
   });
 
+  it('shows a request Wirescry could not read as Invalid, colored as an error', () => {
+    list({
+      rows: [
+        summary('i', {
+          status: 400,
+          failure: { kind: 'invalid', code: 'HPE_INVALID_METHOD', message: 'x' } as never,
+        }),
+      ],
+    });
+    const row = screen.getByTestId('exchange-row');
+    expect(row.textContent).toContain('Invalid');
+    expect(row.textContent).not.toContain('400');
+    expect(row.querySelector('.status.error')).toBeTruthy();
+  });
+
   it("shows a failed gRPC call's status by name instead of HTTP's 200, colored as an error", () => {
     const grpc = { grpc: true as const, contentType: 'application/grpc' };
     list({

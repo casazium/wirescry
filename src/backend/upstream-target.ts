@@ -50,7 +50,11 @@ export function upstreamTargetOf(
     };
   }
   if (summary.websocket) return { refused: 'It is a WebSocket connection.' };
-  if (summary.failure?.kind === 'blocked' || summary.failure?.kind === 'rule') {
+  if (
+    summary.failure?.kind === 'blocked' ||
+    summary.failure?.kind === 'rule' ||
+    summary.failure?.kind === 'invalid'
+  ) {
     return { refused: "It didn't reach a server." };
   }
   // A rule that handles it is known only once its request has arrived (a streaming call's may

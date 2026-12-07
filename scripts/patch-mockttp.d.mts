@@ -12,6 +12,8 @@ export const CONNECTION_MARKER: string;
 export const LISTEN_MARKER: string;
 /** Marks the part that resets an HTTP/2 request Mockttp can't read (LISTEN_TARGET). */
 export const H2_RESET_MARKER: string;
+/** Marks the parts that pass on why a request couldn't be read (LISTEN_TARGET). */
+export const CLIENT_ERROR_REASON_MARKER: string;
 /** Marks the part that reads an IPv6 authority without brackets, with a port (URL_TARGET). */
 export const IPV6_AUTHORITY_MARKER: string;
 /** Marks the part that takes an IPv6 host's brackets off for upstream TLS (PASSTHROUGH_TARGET). */

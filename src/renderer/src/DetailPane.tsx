@@ -452,7 +452,9 @@ export function DetailPane({
                 <span className="muted">
                   {shown.failure.kind === 'blocked'
                     ? `Wirescry replied to the device with ${summary.status}.`
-                    : `The server never answered, so Wirescry replied to the client with ${summary.status}.`}
+                    : shown.failure.kind === 'invalid'
+                      ? `Wirescry replied to the client with ${summary.status}.`
+                      : `The server never answered, so Wirescry replied to the client with ${summary.status}.`}
                 </span>
               )
             )}

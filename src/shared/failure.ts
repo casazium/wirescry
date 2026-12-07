@@ -9,6 +9,7 @@ export type FailureKind =
   | 'client-closed'
   | 'rule'
   | 'blocked'
+  | 'invalid'
   | 'other';
 
 export interface ExchangeFailure {
@@ -33,6 +34,7 @@ export const FAILURE_LABELS: Record<FailureKind, string> = {
   'client-closed': 'Closed',
   rule: 'Rule',
   blocked: 'Blocked',
+  invalid: 'Invalid',
   other: 'Failed',
 };
 
@@ -142,5 +144,56 @@ export function describeRuleEnded(label: string): ExchangeFailure {
     kind: 'rule',
     code: 'RULE',
     message: `The rule "${label}" ended this request without a response.`,
+  };
+}
+
+/** Why Wirescry couldn't read a request, by the error code Node or Mockttp gave. */
+const INVALID_REASONS: Record<string, string> = {
+  HPE_INVALID_METHOD: "its method isn't valid HTTP",
+  HPE_INVALID_URL: "its URL isn't valid",
+  HPE_INVALID_VERSION: "its HTTP version isn't valid",
+  HPE_INVALID_HEADER_TOKEN: "a header has a character HTTP doesn't allow",
+  HPE_INVALID_CONSTANT: "it isn't valid HTTP",
+  HPE_LF_EXPECTED: "its line endings aren't valid HTTP",
+  HPE_CR_EXPECTED: "its line endings aren't valid HTTP",
+  HPE_HEADER_OVERFLOW: 'its headers are larger than 16 KB, the most Wirescry accepts',
+  HPE_INVALID_CONTENT_LENGTH: "its Content-Length isn't valid",
+  HPE_UNEXPECTED_CONTENT_LENGTH: 'it has both Content-Length and Transfer-Encoding',
+  HPE_INVALID_TRANSFER_ENCODING: "its Transfer-Encoding isn't valid",
+  HPE_INVALID_CHUNK_SIZE: "its body's chunk sizes aren't valid",
+  HPE_CHUNK_EXTENSIONS_OVERFLOW: "its body's chunk extensions are too long",
+  ERR_HTTP2_ERROR: "the client agreed to use HTTP/2, then didn't",
+};
+
+/** Codes for a request whose destination couldn't be worked out (its host, port or scheme). */
+const UNROUTABLE = new Set(['PREPROCESSING_FAILED', 'ERR_INVALID_URL']);
+
+/**
+ * A request Wirescry couldn't read, so it wasn't sent on: Node's parser or Mockttp refused it.
+ * `detail` is the error's own message, when Mockttp gave it. `partway`: only the rest of the
+ * request couldn't be read (its body), so some of it may have been sent.
+ */
+export function describeInvalidRequest(
+  code: string | undefined,
+  detail?: string,
+  partway = false,
+): ExchangeFailure {
+  const text = detail?.trim() || undefined;
+  const known = code ? INVALID_REASONS[code] : undefined;
+  const unroutable = !known && !!code && UNROUTABLE.has(code);
+  const reason =
+    known ??
+    (unroutable
+      ? `its destination isn't valid${text ? ` (${text})` : ''}`
+      : `it isn't valid HTTP${code ? ` (${code})` : ''}`);
+  // Where the message already quotes the error's text, it isn't repeated as the detail.
+  const shownDetail = unroutable ? undefined : usefulDetail(text, code ?? '');
+  return {
+    kind: 'invalid',
+    code: code || 'UNKNOWN',
+    message: partway
+      ? `Wirescry couldn't read the rest of this request, so it stopped there: ${reason}.`
+      : `Wirescry couldn't read this request, so it didn't send it on: ${reason}.`,
+    ...(shownDetail ? { detail: shownDetail } : {}),
   };
 }

@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ExchangeDetail, WebSocketMessages } from '../../src/shared/api';
 import { DetailPane } from '../../src/renderer/src/DetailPane';
 import { KnownSecrets, SecretsHidden, type Masking } from '../../src/renderer/src/secrets';
+import { describeInvalidRequest } from '../../src/shared/failure';
 import { KnownValues } from '../../src/shared/redact-body';
 import { deferred, detail, summary } from './fixtures';
 
@@ -163,6 +164,33 @@ describe('DetailPane with known values', () => {
     expect(document.querySelector('.detail-url')?.textContent).toBe('https://api.test/u/[redacted]/x');
     expect(screen.getByText('hello-world')).toBeTruthy();
     expect(screen.getByText('text/html')).toBeTruthy();
+  });
+
+  it('hides them in a request Wirescry could not read: its headers, URL and failure detail', async () => {
+    const invalid = summary('inv', {
+      url: `https://api.test/u/${TOKEN}`,
+      path: `/u/${TOKEN}`,
+      status: 431,
+      failure: {
+        ...describeInvalidRequest('HPE_HEADER_OVERFLOW'),
+        detail: `Parse Error near ${TOKEN}`,
+      },
+    });
+    const invalidDetail: ExchangeDetail = {
+      ...detail(invalid, 'm'),
+      requestHeaders: [
+        ['cookie', `session=${TOKEN}`],
+        ['authorization', `Bearer ${TOKEN}`],
+      ],
+      responseHeaders: [['Connection', 'close']],
+    };
+    const sendInvalid = vi.fn(async (command: { command: string }) =>
+      command.command === 'getExchange' ? invalidDetail : null,
+    );
+    render(pane(true, { summary: invalid, send: sendInvalid }, masking([TOKEN])));
+    await settle();
+    expect(everything()).not.toContain(TOKEN);
+    expect(screen.getByText(/couldn't read this request/)).toBeTruthy();
   });
 
   it('shows them with the switch off', async () => {
