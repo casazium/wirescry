@@ -1,0 +1,544 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import http2 from 'node:http2';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+import os from 'node:os';
+import path from 'node:path';
+import { generateCACertificate } from 'mockttp';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startBackend, type RunningBackend } from '../src/backend/backend';
+import { MAX_HEADER_BYTES, MAX_PATH } from '../src/backend/invalid-request';
+import type { ExchangeSummary } from '../src/shared/api';
+import {
+  apiClient,
+  localhostCertificate,
+  exchangesIn,
+  latestExchange,
+  TOKEN,
+  tunnelThroughProxy,
+  UI_ORIGIN,
+} from './helpers';
+
+// Requests Wirescry's proxy can't read (Mockttp's 'client-error' event) are shown in Traffic as
+// "Invalid", with what could be read of them and why. Requests that are part of one already shown
+// mark that one instead; connections with nothing usable in them aren't shown.
+
+type Client = Awaited<ReturnType<typeof apiClient>>;
+
+/** Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back. */
+function rawExchange(port: number, chunks: (string | Buffer)[], gapMs = 150): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, '127.0.0.1', async () => {
+      for (const chunk of chunks) {
+        if (socket.destroyed) break;
+        socket.write(chunk);
+        await new Promise((r) => setTimeout(r, gapMs));
+      }
+    });
+    let answer = '';
+    socket.setEncoding('latin1');
+    socket.on('data', (data: string) => (answer += data));
+    socket.on('error', () => undefined);
+    socket.on('close', () => resolve(answer));
+    setTimeout(() => socket.destroy(), 2000);
+  });
+}
+
+describe('requests the proxy cannot read', () => {
+  let dataDir: string;
+  let backend: RunningBackend;
+  let upstream: http.Server;
+  let upstreamPort: number;
+  let secure: https.Server;
+  let securePort: number;
+  let client: Client;
+  /** What the server received: method and path. */
+  const seen: string[] = [];
+
+  beforeAll(async () => {
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-invalid-'));
+    upstream = http.createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      req.resume();
+      req.on('end', () => {
+        if (req.url!.startsWith('/slow')) setTimeout(() => res.end(`ok ${req.url}`), 700);
+        else if (req.url!.startsWith('/stream')) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.write('part1-');
+          setTimeout(() => res.end('part2'), 700);
+        } else res.end(`ok ${req.url}`);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    upstreamPort = (upstream.address() as net.AddressInfo).port;
+    // An HTTPS server for requests inside a TLS tunnel, signed by a CA Wirescry trusts.
+    const upstreamCA = await generateCACertificate();
+    secure = https.createServer(await localhostCertificate(upstreamCA), (req, res) => {
+      seen.push(`${req.method} ${req.url} (https)`);
+      req.resume();
+      req.on('end', () => res.end('ok'));
+    });
+    await new Promise<void>((resolve) => secure.listen(0, '127.0.0.1', resolve));
+    securePort = (secure.address() as net.AddressInfo).port;
+    backend = await startBackend({
+      dataDir,
+      token: TOKEN,
+      allowedOrigins: [UI_ORIGIN],
+      upstreamCAs: [upstreamCA.cert],
+    });
+    client = await apiClient(backend.apiPort);
+  });
+
+  afterAll(async () => {
+    client?.close();
+    await backend?.stop();
+    upstream?.close();
+    secure?.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const target = () => `127.0.0.1:${upstreamPort}`;
+  const rowsFor = (pathPrefix: string): ExchangeSummary[] => {
+    const byId = new Map<string, ExchangeSummary>();
+    for (const e of exchangesIn(client.messages)) if (e.path.startsWith(pathPrefix)) byId.set(e.id, e);
+    return [...byId.values()];
+  };
+  const invalidAt = async (pathPrefix: string): Promise<ExchangeSummary> => {
+    await expect
+      .poll(() => latestExchange(client.messages, (e) => e.path.startsWith(pathPrefix))?.failure?.kind)
+      .toBe('invalid');
+    return latestExchange(client.messages, (e) => e.path.startsWith(pathPrefix))!;
+  };
+  /** Sends a good request and waits for it: anything sent before it has been handled by then. */
+  const settle = async (name: string): Promise<void> => {
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/settle-${name} HTTP/1.1\r\nHost: ${target()}\r\nConnection: close\r\n\r\n`,
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 200/);
+    await client.completed(`/settle-${name}`);
+    // Mockttp announces client errors after a tick; a last moment for any stray one.
+    await new Promise((r) => setTimeout(r, 200));
+  };
+  const rowCount = () => new Set(exchangesIn(client.messages).map((e) => e.id)).size;
+
+  it('shows a request with a header HTTP does not allow, answered 400', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/bad-header?q=1 HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/bad-header');
+    expect(row).toMatchObject({
+      method: 'GET',
+      protocol: 'http',
+      httpVersion: '1.1',
+      host: target(),
+      path: '/bad-header?q=1',
+      url: `http://${target()}/bad-header?q=1`,
+      status: 400,
+      responseSize: 0,
+    });
+    expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_INVALID_HEADER_TOKEN' });
+    expect(row.failure!.message).toContain("a header has a character HTTP doesn't allow");
+    expect(row.durationMs).toBeUndefined();
+    expect(Math.abs(row.startedAt - Date.now())).toBeLessThan(10_000);
+    const detail = await client.send<{ requestHeaders: [string, string][]; fromThisComputer?: true }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.requestHeaders).toContainEqual(['Host', target()]);
+    expect(detail.fromThisComputer).toBe(true);
+  });
+
+  it('shows headers too large as 431, keeping only the first 16 KB of them', async () => {
+    const big = 'a'.repeat(40_000);
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/too-big HTTP/1.1\r\nHost: ${target()}\r\nX-Small: 1\r\nCookie: ${big}\r\n\r\n`,
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 431/);
+    const row = await invalidAt('/too-big');
+    expect(row.status).toBe(431);
+    expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
+    expect(row.failure!.message).toContain('larger than 16 KB');
+    expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+    // Node's own text stays the detail, apart.
+    expect(row.failure!.detail).not.toContain('16 KB');
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    const bytes = detail.requestHeaders.reduce((sum, [n, v]) => sum + n.length + v.length, 0);
+    expect(bytes).toBeLessThanOrEqual(MAX_HEADER_BYTES);
+    expect(detail.requestHeaders).toContainEqual(['X-Small', '1']);
+    expect(detail.requestHeaders.some(([n]) => n === 'Cookie')).toBe(false);
+  });
+
+  it('says why a request whose host has no valid port was refused', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      'GET /bad-port HTTP/1.1\r\nHost: example.com:abc\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/bad-port');
+    expect(row).toMatchObject({ method: 'GET', host: 'example.com:abc', status: 400 });
+    expect(row.failure).toMatchObject({ kind: 'invalid', code: 'PREPROCESSING_FAILED' });
+    // The reason, from Wirescry's patch ("client error reasons").
+    expect(row.failure!.message).toMatch(/its destination isn't valid \(.*abc.*\)/);
+  });
+
+  it('shows an HTTP/2 request it cannot read as answered 400, the method from :method', async () => {
+    const session = http2.connect('http://example.com', {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = session.request({
+          ':method': 'DELETE',
+          ':path': '/h2-bad',
+          ':authority': 'example.com:abc',
+        });
+        req.on('response', (h) => resolve(Number(h[':status'])));
+        req.on('error', reject);
+        req.resume();
+        req.end();
+      });
+      expect(status).toBe(400);
+    } finally {
+      session.close();
+    }
+    const row = await invalidAt('/h2-bad');
+    expect(row).toMatchObject({ method: 'DELETE', httpVersion: '2.0', host: 'example.com:abc', status: 400 });
+    expect(row.failure!.message).toContain('abc');
+  });
+
+  it('leaves a good HTTP/2 request alone on a session with a bad one', async () => {
+    const session = http2.connect(`http://${target()}`, {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    const ask = (headers: http2.OutgoingHttpHeaders) =>
+      new Promise<number>((resolve, reject) => {
+        const req = session.request(headers);
+        req.on('response', (h) => resolve(Number(h[':status'])));
+        req.on('error', reject);
+        req.resume();
+        req.end();
+      });
+    try {
+      expect(await ask({ ':path': '/h2-good-1', ':authority': target() })).toBe(200);
+      expect(await ask({ ':path': '/h2-mixed-bad', ':authority': 'example.com:abc' })).toBe(400);
+      expect(await ask({ ':path': '/h2-good-2', ':authority': target() })).toBe(200);
+    } finally {
+      session.close();
+    }
+    await client.completed('/h2-good-2');
+    await invalidAt('/h2-mixed-bad');
+    for (const p of ['/h2-good-1', '/h2-good-2']) {
+      const good = latestExchange(client.messages, (e) => e.path === p)!;
+      expect(good).toMatchObject({ status: 200, httpVersion: '2.0' });
+      expect(good.failure).toBeUndefined();
+      expect(rowsFor(p)).toHaveLength(1);
+    }
+    expect(rowsFor('/h2-mixed-bad')).toHaveLength(1);
+  });
+
+  it('marks an upload with a bad chunk as invalid, in one row, not as closed by the client', async () => {
+    const head = `POST http://${target()}/bad-chunk HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\n`;
+    // In the same packet as the head, and in a later one.
+    for (const chunks of [[`${head}ZZZ\r\n`], [head, 'ZZZ\r\n']]) {
+      const before = rowCount();
+      const answer = await rawExchange(backend.proxyPort, chunks);
+      expect(answer).toMatch(/^HTTP\/1\.1 400/);
+      await settle(`chunk-${chunks.length}`);
+      // The upload's row and the settling request's: no row for the bad chunk alone.
+      expect(rowCount()).toBe(before + 2);
+      const row = latestExchange(client.messages, (e) => e.path === '/bad-chunk')!;
+      expect(row.method).toBe('POST');
+      expect(row.status).toBe(400);
+      expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_INVALID_CHUNK_SIZE' });
+      expect(rowsFor('/bad-chunk').every((e) => e.method === 'POST')).toBe(true);
+      expect(exchangesIn(client.messages).some((e) => e.method === 'ZZZ')).toBe(false);
+    }
+  });
+
+  it('leaves a good request alone when junk follows it on the same connection', async () => {
+    const before = rowCount();
+    await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/good-first HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+      'JUNK JUNK\r\n\r\n',
+    ]);
+    await settle('junk');
+    expect(rowCount()).toBe(before + 2);
+    const good = latestExchange(client.messages, (e) => e.path === '/good-first')!;
+    expect(good.status).toBe(200);
+    expect(good.failure).toBeUndefined();
+  });
+
+  it('leaves a request waiting for its response alone when junk follows it', async () => {
+    const before = rowCount();
+    await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/slow-then-junk HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+      'JUNK JUNK\r\n\r\n',
+    ]);
+    await settle('slow-junk');
+    expect(seen).toContain('GET /slow-then-junk');
+    const first = latestExchange(client.messages, (e) => e.path === '/slow-then-junk')!;
+    expect(first.failure?.kind).not.toBe('invalid');
+    expect(rowCount()).toBe(before + 2);
+  });
+
+  it('shows a bad second request on its own row while the first waits for its response', async () => {
+    await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/slow-first HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+      `GET http://${target()}/second-bad HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    const second = await invalidAt('/second-bad');
+    expect(second.failure!.code).toBe('HPE_INVALID_HEADER_TOKEN');
+    await settle('slow-second');
+    expect(seen).toContain('GET /slow-first');
+    expect(latestExchange(client.messages, (e) => e.path === '/slow-first')!.failure?.kind).not.toBe(
+      'invalid',
+    );
+    expect(rowsFor('/second-bad')).toHaveLength(1);
+  });
+
+  it("keeps a streaming response's real status when junk arrives during it", async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/stream-junk HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+      'JUNK JUNK\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 200/);
+    await settle('stream-junk');
+    const row = latestExchange(client.messages, (e) => e.path === '/stream-junk')!;
+    expect(row.status).toBe(200);
+    expect(row.failure?.kind).not.toBe('invalid');
+  });
+
+  it('shows a bad request that repeats an earlier, finished one on the same connection', async () => {
+    const good = `GET http://${target()}/repeat-me HTTP/1.1\r\nHost: ${target()}\r\n\r\n`;
+    const bad = `GET http://${target()}/repeat-me HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`;
+    // The first is answered before the second is sent.
+    await rawExchange(backend.proxyPort, [good, bad], 400);
+    await settle('repeat');
+    const rows = rowsFor('/repeat-me');
+    expect(rows).toHaveLength(2);
+    expect(
+      rows.map((r) => latestExchange(client.messages, (e) => e.id === r.id)!.failure?.kind).sort(),
+    ).toEqual(['invalid', undefined]);
+  });
+
+  it('adds no row for bytes after a body as long as its Content-Length', async () => {
+    const before = rowCount();
+    await rawExchange(backend.proxyPort, [
+      `POST http://${target()}/long-body HTTP/1.1\r\nHost: ${target()}\r\nContent-Length: 5\r\n\r\nhello world`,
+    ]);
+    await settle('long-body');
+    expect(rowsFor('/long-body')).toHaveLength(1);
+    expect(rowCount()).toBe(before + 2);
+  });
+
+  it('marks the right request when two good ones were pipelined and the second has a bad chunk', async () => {
+    const before = rowCount();
+    await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/pipe-one HTTP/1.1\r\nHost: ${target()}\r\n\r\n` +
+        `POST http://${target()}/pipe-two HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\n`,
+      'ZZZ\r\n',
+    ]);
+    await settle('pipe');
+    expect(latestExchange(client.messages, (e) => e.path === '/pipe-one')).toMatchObject({ status: 200 });
+    expect(latestExchange(client.messages, (e) => e.path === '/pipe-one')!.failure).toBeUndefined();
+    expect(latestExchange(client.messages, (e) => e.path === '/pipe-two')!.failure).toMatchObject({
+      kind: 'invalid',
+      code: 'HPE_INVALID_CHUNK_SIZE',
+    });
+    expect(latestExchange(client.messages, (e) => e.path === '/pipe-two')!.failure!.message).toMatch(
+      /^Wirescry couldn't read the rest of this request, so it stopped there:/,
+    );
+    expect(rowCount()).toBe(before + 3);
+  });
+
+  it('marks the upload, not a new row, when its bad chunk looks like a request of its own', async () => {
+    const before = rowCount();
+    await rawExchange(backend.proxyPort, [
+      `POST http://${target()}/chunk-lookalike HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\n`,
+      `GET http://${target()}/lookalike-inner HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+    ]);
+    await settle('lookalike');
+    expect(latestExchange(client.messages, (e) => e.path === '/chunk-lookalike')!.failure).toMatchObject({
+      kind: 'invalid',
+      code: 'HPE_INVALID_CHUNK_SIZE',
+    });
+    expect(rowsFor('/lookalike-inner')).toEqual([]);
+    expect(rowCount()).toBe(before + 2);
+  });
+
+  it('marks a bad chunk inside a TLS tunnel on the one request', async () => {
+    const before = rowCount();
+    const outer = await tunnelThroughProxy(backend.proxyPort, `localhost:${securePort}`);
+    const inner = tls.connect({ socket: outer, servername: 'localhost', rejectUnauthorized: false });
+    await new Promise((resolve) => inner.once('secureConnect', resolve));
+    inner.on('error', () => undefined);
+    inner.write(
+      `POST /tls-chunk HTTP/1.1\r\nHost: localhost:${securePort}\r\nTransfer-Encoding: chunked\r\n\r\n`,
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    inner.write('ZZZ\r\n');
+    await new Promise((r) => setTimeout(r, 300));
+    inner.destroy();
+    await settle('tls-chunk');
+    expect(rowsFor('/tls-chunk')).toHaveLength(1);
+    expect(latestExchange(client.messages, (e) => e.path === '/tls-chunk')!.failure).toMatchObject({
+      kind: 'invalid',
+      code: 'HPE_INVALID_CHUNK_SIZE',
+    });
+    expect(rowCount()).toBe(before + 2);
+  });
+
+  it('over an HTTP/2 proxy connection, marks neither of two uploads when it cannot tell whose chunk was bad', async () => {
+    const session = http2.connect(`http://127.0.0.1:${backend.proxyPort}`);
+    session.on('error', () => undefined);
+    try {
+      await new Promise((r) => session.once('connect', r));
+      const open = () =>
+        new Promise<http2.ClientHttp2Stream>((resolve) => {
+          const stream = session.request({ ':method': 'CONNECT', ':authority': target() });
+          stream.on('response', () => resolve(stream));
+          stream.on('error', () => undefined);
+        });
+      const one = await open();
+      const two = await open();
+      one.on('data', () => undefined);
+      two.on('data', () => undefined);
+      const head = (p: string) =>
+        `POST ${p} HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\n`;
+      one.write(head('/h2-up-one'));
+      two.write(head('/h2-up-two'));
+      await expect.poll(() => rowsFor('/h2-up-').length).toBe(2);
+      two.write('ZZZ\r\n');
+      await new Promise((r) => setTimeout(r, 500));
+    } finally {
+      session.destroy();
+    }
+    await settle('h2-uploads');
+    for (const p of ['/h2-up-one', '/h2-up-two'])
+      expect(latestExchange(client.messages, (e) => e.path === p)!.failure?.kind).not.toBe('invalid');
+    expect(exchangesIn(client.messages).some((e) => e.method === 'ZZZ')).toBe(false);
+  });
+
+  it('over an HTTP/2 proxy connection, leaves an upload alone when another tunnel sends bytes that are not HTTP', async () => {
+    const session = http2.connect(`http://127.0.0.1:${backend.proxyPort}`);
+    session.on('error', () => undefined);
+    let got = '';
+    try {
+      await new Promise((r) => session.once('connect', r));
+      const open = () =>
+        new Promise<http2.ClientHttp2Stream>((resolve) => {
+          const stream = session.request({ ':method': 'CONNECT', ':authority': target() });
+          stream.on('response', () => resolve(stream));
+          stream.on('error', () => undefined);
+        });
+      const one = await open();
+      const two = await open();
+      one.on('data', (d: Buffer) => (got += d.toString('latin1')));
+      two.on('data', () => undefined);
+      one.write(`POST /h2-upload-kept HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\n`);
+      await expect.poll(() => rowsFor('/h2-upload-kept').length).toBe(1);
+      two.write(Buffer.from([0, 1, 2, 3, 13, 10, 13, 10]));
+      await new Promise((r) => setTimeout(r, 300));
+      one.write('5\r\nhello\r\n0\r\n\r\n');
+      await expect.poll(() => got, { timeout: 3000 }).toMatch(/^HTTP\/1\.1 200/);
+    } finally {
+      session.destroy();
+    }
+    await expect
+      .poll(() => latestExchange(client.messages, (e) => e.path === '/h2-upload-kept')?.status)
+      .toBe(200);
+    await settle('h2-upload-kept');
+    const row = latestExchange(client.messages, (e) => e.path === '/h2-upload-kept')!;
+    expect(row.status).toBe(200);
+    expect(row.failure).toBeUndefined();
+  });
+
+  it('over an HTTP/2 proxy connection, marks neither tunnel when a bad request comes on another', async () => {
+    const session = http2.connect(`http://127.0.0.1:${backend.proxyPort}`);
+    session.on('error', () => undefined);
+    try {
+      await new Promise((r) => session.once('connect', r));
+      const open = () =>
+        new Promise<http2.ClientHttp2Stream>((resolve) => {
+          const stream = session.request({ ':method': 'CONNECT', ':authority': target() });
+          stream.on('response', () => resolve(stream));
+          stream.on('error', () => undefined);
+        });
+      const one = await open();
+      const two = await open();
+      let got = '';
+      one.on('data', (d: Buffer) => (got += d.toString('latin1')));
+      two.on('data', () => undefined);
+      one.write(`GET /slow-h2-one HTTP/1.1\r\nHost: ${target()}\r\n\r\n`);
+      await new Promise((r) => setTimeout(r, 200));
+      two.write(`GET /h2-two-bad HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`);
+      await expect.poll(() => got, { timeout: 3000 }).toMatch(/^HTTP\/1\.1 200/);
+      await invalidAt('/h2-two-bad');
+      await expect
+        .poll(() => latestExchange(client.messages, (e) => e.path === '/slow-h2-one')?.status)
+        .toBe(200);
+      expect(latestExchange(client.messages, (e) => e.path === '/slow-h2-one')!.failure).toBeUndefined();
+    } finally {
+      session.destroy();
+    }
+  });
+
+  it.each([
+    ['text that is not HTTP', ['NOT HTTP AT ALL\r\n\r\n']],
+    ['an SSH banner', ['SSH-2.0-OpenSSH_9.6\r\n']],
+    ['binary bytes', [Buffer.from([0, 1, 2, 3, 0x16, 3, 1, 0, 9, 10, 13, 10, 13, 10])]],
+    ['a method with no host', ['AUTH hunter2secret HTTP/1.1\r\n\r\n']],
+    ['a request cut off part way through its head', ['GET http://example.com/ HTTP/1.1\r\nHost: exa']],
+    ['nothing at all', []],
+  ])('shows nothing for %s', async (name, chunks) => {
+    const before = rowCount();
+    await rawExchange(backend.proxyPort, chunks as (string | Buffer)[]);
+    await settle(`nothing-${name.replace(/\W+/g, '-')}`);
+    expect(rowCount()).toBe(before + 1);
+    expect(
+      exchangesIn(client.messages).some((e) => e.failure?.kind === 'invalid' && e.path.includes('hunter2')),
+    ).toBe(false);
+  });
+
+  it('keeps at most 2,000 characters of a very long path', async () => {
+    const longPath = `/long-${'p'.repeat(50_000)}`;
+    await rawExchange(backend.proxyPort, [
+      `GET http://${target()}${longPath} HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    const row = await invalidAt('/long-');
+    expect(row.path.length).toBe(MAX_PATH);
+    expect(row.url.length).toBeLessThan(MAX_PATH + 100);
+  });
+
+  it('records nothing while recording is paused, and again once it resumes', async () => {
+    await client.send({ command: 'setPaused', paused: true });
+    try {
+      await rawExchange(backend.proxyPort, [
+        `GET http://${target()}/while-paused HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+      ]);
+      await new Promise((r) => setTimeout(r, 500));
+      expect(rowsFor('/while-paused')).toEqual([]);
+    } finally {
+      await client.send({ command: 'setPaused', paused: false });
+    }
+    await rawExchange(backend.proxyPort, [
+      `GET http://${target()}/after-paused HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    await invalidAt('/after-paused');
+    expect(rowsFor('/while-paused')).toEqual([]);
+  });
+
+  it('still records good requests normally after invalid ones', async () => {
+    await settle('after-invalid');
+    const good = latestExchange(client.messages, (e) => e.path === '/settle-after-invalid')!;
+    expect(good.failure).toBeUndefined();
+    expect(good.status).toBe(200);
+  });
+});

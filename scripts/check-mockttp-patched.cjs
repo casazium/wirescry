@@ -24,6 +24,7 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/server/mockttp-server.js': [
     'Wirescry patch: listening address',
     'Wirescry patch: HTTP/2 requests it cannot read',
+    'Wirescry patch: client error reasons',
   ],
   // URL_MARKERS.
   'dist/util/url.js': ['Wirescry patch: IPv6 authority with a port'],

@@ -191,7 +191,7 @@ describe('calls whose server a plugin mustn’t contact', () => {
   });
 
   it('refuses a call that didn’t reach a server', () => {
-    for (const kind of ['blocked', 'rule'] as const) {
+    for (const kind of ['blocked', 'rule', 'invalid'] as const) {
       expect(refusal(call('https://api.example.com/x', { failure: { kind, code: 'X', message: 'x' } }))).toBe(
         "It didn't reach a server.",
       );

@@ -1,0 +1,359 @@
+import { describe, expect, it } from 'vitest';
+import { harEntry, parseHar } from '../src/backend/har';
+import {
+  invalidAnswer,
+  invalidExchange,
+  isBodyError,
+  MAX_HEADER_BYTES,
+  MAX_PATH,
+  parseClientError,
+  type ClientErrorEvent,
+} from '../src/backend/invalid-request';
+import { upstreamTargetOf } from '../src/backend/upstream-target';
+import type { ExchangeSummary } from '../src/shared/api';
+import { describeFailure, describeInvalidRequest, FAILURE_LABELS } from '../src/shared/failure';
+import { compileQuery } from '../src/shared/query';
+
+/** A client-error event as Mockttp sends one, with only the fields given. */
+const event = (request: Record<string, unknown>, rest: Partial<ClientErrorEvent> = {}): ClientErrorEvent =>
+  ({
+    errorCode: 'HPE_INVALID_HEADER_TOKEN',
+    request: {
+      id: 'e1',
+      timingEvents: {},
+      tags: [],
+      httpVersion: '1.1',
+      headers: {},
+      rawHeaders: [],
+      ...request,
+    },
+    response: { statusCode: 400, statusMessage: 'Bad Request', rawHeaders: [['Connection', 'close']] },
+    ...rest,
+  }) as unknown as ClientErrorEvent;
+
+const options = { now: 1_700_000_000_000, startTimestamp: 1234 };
+
+describe('describing a request the proxy could not read', () => {
+  it('labels the kind "Invalid"', () => {
+    expect(FAILURE_LABELS.invalid).toBe('Invalid');
+  });
+
+  it.each([
+    ['HPE_INVALID_METHOD', "its method isn't valid HTTP"],
+    ['HPE_INVALID_HEADER_TOKEN', "a header has a character HTTP doesn't allow"],
+    ['HPE_HEADER_OVERFLOW', 'its headers are larger than 16 KB, the most Wirescry accepts'],
+    ['HPE_INVALID_CONTENT_LENGTH', "its Content-Length isn't valid"],
+    ['HPE_INVALID_CHUNK_SIZE', "its body's chunk sizes aren't valid"],
+    ['HPE_INVALID_VERSION', "its HTTP version isn't valid"],
+    ['ERR_HTTP2_ERROR', "the client agreed to use HTTP/2, then didn't"],
+  ])('says why for %s', (code, reason) => {
+    expect(describeInvalidRequest(code)).toEqual({
+      kind: 'invalid',
+      code,
+      message: `Wirescry couldn't read this request, so it didn't send it on: ${reason}.`,
+    });
+  });
+
+  it('quotes the reason for a request with nowhere to go, and does not repeat it as the detail', () => {
+    for (const code of ['PREPROCESSING_FAILED', 'ERR_INVALID_URL']) {
+      const failure = describeInvalidRequest(code, 'Invalid port: abc');
+      expect(failure.message).toBe(
+        "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: abc).",
+      );
+      expect(failure.detail).toBeUndefined();
+      expect(describeInvalidRequest(code).message).toMatch(/its destination isn't valid\.$/);
+    }
+  });
+
+  it("keeps Node's message as the detail for a known code, and names an unknown code", () => {
+    expect(
+      describeInvalidRequest('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered').detail,
+    ).toBe('Parse Error: Invalid method encountered');
+    expect(describeInvalidRequest('HPE_SOMETHING_NEW').message).toMatch(
+      /isn't valid HTTP \(HPE_SOMETHING_NEW\)\.$/,
+    );
+    expect(describeInvalidRequest(undefined)).toMatchObject({ code: 'UNKNOWN' });
+    expect(describeInvalidRequest(undefined).message).toMatch(/isn't valid HTTP\.$/);
+    expect(describeInvalidRequest('HPE_INVALID_METHOD', '   ').detail).toBeUndefined();
+  });
+});
+
+describe('the rest of a request already under way', () => {
+  it("says only the rest couldn't be read, not that none was sent", () => {
+    expect(describeInvalidRequest('HPE_INVALID_CHUNK_SIZE', undefined, true).message).toBe(
+      "Wirescry couldn't read the rest of this request, so it stopped there: its body's chunk sizes aren't valid.",
+    );
+    expect(
+      invalidAnswer(event({}, { errorCode: 'HPE_INVALID_CHUNK_SIZE' }), false, true).failure.message,
+    ).toMatch(/^Wirescry couldn't read the rest of this request/);
+  });
+
+  it('tells errors in a body from errors in a head', () => {
+    for (const code of ['HPE_INVALID_CHUNK_SIZE', 'HPE_CHUNK_EXTENSIONS_OVERFLOW', 'HPE_INVALID_EOF_STATE'])
+      expect(isBodyError(code)).toBe(true);
+    for (const code of [
+      'HPE_INVALID_METHOD',
+      'HPE_INVALID_HEADER_TOKEN',
+      'HPE_HEADER_OVERFLOW',
+      'PREPROCESSING_FAILED',
+    ])
+      expect(isBodyError(code)).toBe(false);
+    expect(isBodyError(undefined)).toBe(false);
+    expect(isBodyError(7)).toBe(false);
+  });
+});
+
+describe('reading a client-error event', () => {
+  it('builds an entry from what was parsed', () => {
+    const e = invalidExchange(
+      event({
+        method: 'POST',
+        url: 'http://api.test:8080/v1/x?y=1',
+        rawHeaders: [['Host', 'api.test:8080']],
+        destination: { hostname: 'api.test', port: 8080 },
+        remoteIpAddress: '127.0.0.1',
+      }),
+      options,
+    )!;
+    expect(e.summary).toEqual({
+      id: 'e1',
+      method: 'POST',
+      protocol: 'http',
+      httpVersion: '1.1',
+      host: 'api.test:8080',
+      path: '/v1/x?y=1',
+      url: 'http://api.test:8080/v1/x?y=1',
+      startedAt: options.now,
+      status: 400,
+      statusMessage: 'Bad Request',
+      responseSize: 0,
+      failure: describeInvalidRequest('HPE_INVALID_HEADER_TOKEN'),
+    });
+    expect(e.requestHeaders).toEqual([['Host', 'api.test:8080']]);
+    expect(e.responseHeaders).toEqual([['Connection', 'close']]);
+    expect(e.timing).toEqual({ startTimestamp: 1234 });
+    expect(e.destination).toEqual({ hostname: 'api.test', port: 8080 });
+    expect(e.fromThisComputer).toBe(true);
+  });
+
+  it('sets the source and leaves out fromThisComputer for another machine', () => {
+    const source = { kind: 'android' as const, id: 'p', label: 'Pixel' };
+    const e = invalidExchange(event({ method: 'GET', url: 'http://a.test/', remoteIpAddress: '10.0.0.9' }), {
+      ...options,
+      source,
+    })!;
+    expect(e.summary.source).toEqual(source);
+    expect(e.fromThisComputer).toBeUndefined();
+  });
+
+  it('finds the host in the Host header, :authority, or the destination, and the method in :method', () => {
+    expect(
+      parseClientError(event({ method: 'GET', url: '/p', rawHeaders: [['host', 'h.test:abc']] })),
+    ).toMatchObject({
+      host: 'h.test:abc',
+      path: '/p',
+    });
+    expect(
+      parseClientError(
+        event({
+          url: '/h2',
+          httpVersion: '2.0',
+          rawHeaders: [
+            [':method', 'DELETE'],
+            [':scheme', 'https'],
+            [':authority', 'h2.test'],
+            [':path', '/h2'],
+          ],
+        }),
+      ),
+    ).toMatchObject({ method: 'DELETE', host: 'h2.test', protocol: 'https', httpVersion: '2.0' });
+    expect(
+      parseClientError(
+        event({ method: 'GET', protocol: 'https', destination: { hostname: 'd.test', port: 443 } }),
+      ),
+    ).toMatchObject({ host: 'd.test:443', path: '/', protocol: 'https' });
+    expect(parseClientError(event({ method: 'GET', url: 'https://u.test/a' }))?.httpVersion).toBe('1.1');
+    expect(
+      parseClientError(event({ method: 'GET', url: 'https://u.test/a', httpVersion: '2' }))?.httpVersion,
+    ).toBe('2.0');
+  });
+
+  it.each([
+    ['no method', { url: 'http://a.test/' }],
+    ['a method that is not a token', { method: 'SSH-2.0 OpenSSH', url: 'http://a.test/' }],
+    ['a method of control characters', { method: '\u0000\u0001\t', url: 'http://a.test/' }],
+    ['a method too long', { method: 'A'.repeat(33), url: 'http://a.test/' }],
+    ['no host anywhere', { method: 'AUTH', url: 'hunter2secret' }],
+    ['an empty host (https:///)', { method: 'GET', url: 'https:///' }],
+    ['a host with spaces', { method: 'GET', url: '/', rawHeaders: [['Host', 'a b']] }],
+    ['a host too long', { method: 'GET', url: '/', rawHeaders: [['Host', `${'a'.repeat(300)}.test`]] }],
+    ['nothing at all', {}],
+  ])('shows nothing for %s', (_name, request) => {
+    expect(invalidExchange(event(request), options)).toBeUndefined();
+  });
+
+  it('never throws, whatever is missing or of the wrong type', () => {
+    const odd: unknown[] = [
+      { request: undefined },
+      { request: null },
+      { request: { id: 'x' } },
+      { request: { id: 'x', method: 'GET', rawHeaders: 'nope', url: 42, destination: 'x' } },
+      { request: { id: 'x', method: 'GET', rawHeaders: [null, [1, 2], ['Host']], url: 'http://[bad/' } },
+      {
+        errorCode: 7,
+        request: { id: 'x', method: 'GET', url: 'http://a.test/' },
+        response: { statusCode: 'x' },
+      },
+    ];
+    for (const e of odd) expect(() => invalidExchange(e as ClientErrorEvent, options)).not.toThrow();
+  });
+
+  it('needs an id', () => {
+    expect(
+      invalidExchange(event({ id: undefined, method: 'GET', url: 'http://a.test/' }), options),
+    ).toBeUndefined();
+  });
+
+  it('cleans control characters out of the path and headers', () => {
+    const e = invalidExchange(
+      event({
+        method: 'GET',
+        url: '/a\u0000b',
+        rawHeaders: [
+          ['Host', 'a.test'],
+          ['X\u0001', 'v\u0007'],
+        ],
+      }),
+      options,
+    )!;
+    expect(e.summary.path).toBe('/a�b');
+    expect(e.requestHeaders).toEqual([
+      ['Host', 'a.test'],
+      ['X�', 'v�'],
+    ]);
+  });
+
+  it('caps the path and the headers, and says the headers were cut', () => {
+    const e = invalidExchange(
+      event(
+        {
+          method: 'GET',
+          url: `http://a.test/${'p'.repeat(10_000)}`,
+          rawHeaders: [
+            ['Host', 'a.test'],
+            ['Cookie', 'c'.repeat(MAX_HEADER_BYTES)],
+            ['After', '1'],
+          ],
+        },
+        { errorCode: 'HPE_HEADER_OVERFLOW' },
+      ),
+      options,
+    )!;
+    expect(e.summary.path).toHaveLength(MAX_PATH);
+    expect(e.requestHeaders).toEqual([['Host', 'a.test']]);
+    expect(e.summary.failure!.message).toMatch(
+      /the most Wirescry accepts\. Only the first 16 KB of its headers are shown\.$/,
+    );
+    expect(e.summary.failure!.detail).toBeUndefined();
+    // Exactly at the limit is kept whole.
+    const exact = invalidExchange(
+      event({
+        method: 'GET',
+        url: 'http://a.test/',
+        rawHeaders: [['Host', 'a'.repeat(MAX_HEADER_BYTES - 4)]],
+      }),
+      options,
+    );
+    expect(exact?.summary.failure!.message).not.toContain('Only the first 16 KB');
+  });
+
+  it('shows no status when the client got no answer, except the 400 Wirescry gives HTTP/2', () => {
+    const aborted = invalidAnswer(
+      event({ method: 'GET' }, { response: 'aborted', errorCode: 'HPE_INVALID_EOF_STATE' }),
+    );
+    expect(aborted.status).toBeUndefined();
+    const h2 = invalidAnswer(
+      event({ httpVersion: '2.0' }, { response: 'aborted', errorCode: 'PREPROCESSING_FAILED' }),
+    );
+    expect(h2.status).toBe(400);
+    // Not for another HTTP/2 error (a bad preface gets no answer), nor PREPROCESSING_FAILED over HTTP/1.
+    expect(
+      invalidAnswer(event({ httpVersion: '2' }, { response: 'aborted', errorCode: 'ERR_HTTP2_ERROR' }))
+        .status,
+    ).toBeUndefined();
+    expect(
+      invalidAnswer(event({}, { response: 'aborted', errorCode: 'PREPROCESSING_FAILED' })).status,
+    ).toBeUndefined();
+    const e = invalidExchange(
+      event({ method: 'GET', url: 'http://a.test/' }, { response: 'aborted' }),
+      options,
+    )!;
+    expect(e.summary.status).toBeUndefined();
+    expect(e.summary.responseSize).toBeUndefined();
+    expect(e.responseHeaders).toBeUndefined();
+  });
+
+  it("uses the patch's reason when there is one, and works without it", () => {
+    const withReason = invalidAnswer(
+      event({}, { errorCode: 'PREPROCESSING_FAILED', errorMessage: 'Invalid port: abc' }),
+    );
+    expect(withReason.failure.message).toContain('(Invalid port: abc)');
+    expect(invalidAnswer(event({}, { errorCode: 'PREPROCESSING_FAILED' })).failure.message).toMatch(
+      /its destination isn't valid\.$/,
+    );
+  });
+});
+
+describe('an invalid request elsewhere in Wirescry', () => {
+  const invalid = invalidExchange(
+    event({
+      method: 'GET',
+      url: 'http://a.test/x',
+      rawHeaders: [['Host', 'a.test']],
+      remoteIpAddress: '127.0.0.1',
+    }),
+    options,
+  )!;
+
+  it('keeps its kind through HAR export and import', async () => {
+    const entry = harEntry({ detail: invalid, requestBody: null, responseBody: null });
+    const parsed = await parseHar(JSON.stringify({ log: { version: '1.2', entries: [entry] } }), 10);
+    expect(parsed.skipped).toBe(0);
+    expect(parsed.exchanges[0]!.summary.failure).toEqual(invalid.summary.failure);
+    expect(parsed.exchanges[0]!.summary.status).toBe(400);
+  });
+
+  it('is skipped on import when its host is no valid URL host, as other such entries are', async () => {
+    const badHost = invalidExchange(
+      event(
+        { method: 'GET', url: '/p', rawHeaders: [['Host', 'example.com:abc']] },
+        { errorCode: 'PREPROCESSING_FAILED' },
+      ),
+      options,
+    )!;
+    const entry = harEntry({ detail: badHost, requestBody: null, responseBody: null });
+    const parsed = await parseHar(JSON.stringify({ log: { version: '1.2', entries: [entry] } }), 10);
+    expect(parsed.exchanges).toHaveLength(0);
+    expect(parsed.skipped).toBe(1);
+  });
+
+  it('is found by failure=invalid, and only it', () => {
+    const rows: ExchangeSummary[] = [
+      invalid.summary,
+      { ...invalid.summary, id: 'tls', failure: describeFailure('ERR_TLS_CERT_ALTNAME_INVALID', 'a.test') },
+      { ...invalid.summary, id: 'upstream', failure: describeFailure('HPE_INVALID_CONSTANT', 'a.test') },
+      { ...invalid.summary, id: 'ok', failure: undefined },
+    ];
+    const ids = (q: string) => {
+      const query = compileQuery(q);
+      return rows.filter((r) => query.matches(r)).map((r) => r.id);
+    };
+    expect(ids('failure=invalid')).toEqual(['e1']);
+    expect(ids('-failure=invalid')).toEqual(['tls', 'upstream', 'ok']);
+    expect(ids('failure=HPE_INVALID_HEADER_TOKEN')).toEqual(['e1']);
+  });
+
+  it("can't be asked of its server: it never reached one", () => {
+    expect(upstreamTargetOf(invalid, [])).toEqual({ refused: "It didn't reach a server." });
+  });
+});

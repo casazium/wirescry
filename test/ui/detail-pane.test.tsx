@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ExchangeDetail } from '../../src/shared/api';
 import { DetailPane } from '../../src/renderer/src/DetailPane';
-import { describeFailure } from '../../src/shared/failure';
+import { describeFailure, describeInvalidRequest } from '../../src/shared/failure';
 import { deferred, detail, summary } from './fixtures';
 
 const pane = (
@@ -154,6 +154,35 @@ describe('DetailPane', () => {
     expect(screen.queryByText('AggregateError')).toBeNull();
     expect(screen.getByText('Response headers (sent by Wirescry)')).toBeTruthy();
     expect(protocolLine()).toBe('HTTP/2 (https://), between the client and Wirescry');
+  });
+
+  it('says Wirescry answered a request it could not read, and not that a server never answered', async () => {
+    const invalid = summary('i', {
+      status: 431,
+      failure: describeInvalidRequest('HPE_HEADER_OVERFLOW'),
+    });
+    const send = vi.fn((command: { command: string }) =>
+      command.command === 'getExchange' ? Promise.resolve(detail(invalid, 'm')) : Promise.resolve(null),
+    );
+    await act(async () => {
+      render(pane({ summary: invalid, send }));
+    });
+    expect(screen.getByText(/couldn't read this request, so it didn't send it on/)).toBeTruthy();
+    expect(screen.getByText('Wirescry replied to the client with 431.')).toBeTruthy();
+    expect(screen.queryByText(/server never answered/)).toBeNull();
+    expect(screen.getByText('Response headers (sent by Wirescry)')).toBeTruthy();
+  });
+
+  it('says nothing of a reply to a request it could not read and could not answer', async () => {
+    const invalid = summary('j', { status: undefined, failure: describeInvalidRequest('ERR_HTTP2_ERROR') });
+    const send = vi.fn((command: { command: string }) =>
+      command.command === 'getExchange' ? Promise.resolve(detail(invalid, 'm')) : Promise.resolve(null),
+    );
+    await act(async () => {
+      render(pane({ summary: invalid, send }));
+    });
+    expect(screen.getByText(/agreed to use HTTP\/2, then didn't/)).toBeTruthy();
+    expect(screen.queryByText(/replied to the client/)).toBeNull();
   });
 
   it('doesn’t label a partial response as Wirescry’s', async () => {

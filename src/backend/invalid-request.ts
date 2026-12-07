@@ -1,0 +1,215 @@
+/**
+ * Requests the proxy couldn't read: Node's HTTP parser or Mockttp refused them, answered them
+ * itself (400 or 431) and reported a `client-error` event instead of the usual request events.
+ * This turns that event into a Traffic entry, or says it isn't worth one.
+ *
+ * Everything in the event is a guess from bytes that weren't valid HTTP: any field may be missing,
+ * very long, or not text at all (a port probe, an SSH banner). So nothing here trusts it.
+ */
+import type * as mockttp from 'mockttp';
+import { describeInvalidRequest, type ExchangeFailure } from '../shared/failure';
+import type { ExchangeDetail, ExchangeSource, Header } from '../shared/api';
+import { isLoopbackHost } from './upstream-target';
+
+/** Mockttp's event, with the reason Wirescry's patch adds ("client error reasons"). */
+export type ClientErrorEvent = mockttp.ClientError & { errorMessage?: string };
+
+/** An HTTP method: a token, as RFC 9110 defines one, of a sensible length. */
+const METHOD = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,32}$/;
+
+/** The most of a path kept. A real one is far shorter; Node allows 16 KB for the whole head. */
+export const MAX_PATH = 2000;
+
+/** The most header bytes kept (names and values together), as Node accepts for a whole head. */
+export const MAX_HEADER_BYTES = 16 * 1024;
+
+/** The longest host kept: a DNS name is at most 253 characters, plus a port. */
+const MAX_HOST = 260;
+
+// Control characters (C0 and DEL), which a guess at a binary packet is full of.
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/g;
+
+const clean = (text: string): string => text.replace(CONTROL, '\uFFFD');
+
+const header = (headers: Header[], name: string): string | undefined =>
+  headers.find(([n]) => n.toLowerCase() === name)?.[1];
+
+/** The raw headers as text pairs, cleaned, keeping at most MAX_HEADER_BYTES. */
+function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
+  const headers: Header[] = [];
+  let bytes = 0;
+  if (!Array.isArray(raw)) return { headers, cut: false };
+  for (const pair of raw) {
+    if (!Array.isArray(pair) || typeof pair[0] !== 'string') continue;
+    const name = clean(pair[0]);
+    const value = clean(typeof pair[1] === 'string' ? pair[1] : '');
+    bytes += Buffer.byteLength(name) + Buffer.byteLength(value);
+    if (bytes > MAX_HEADER_BYTES) return { headers, cut: true };
+    headers.push([name, value]);
+  }
+  return { headers, cut: false };
+}
+
+/** A host as sent: without spaces or control characters, of a sensible length. */
+function usableHost(host: string | undefined): string | undefined {
+  // Spaces, control characters, or a URL's other parts: not a host.
+  // eslint-disable-next-line no-control-regex
+  if (!host || host.length > MAX_HOST || /[\s\u0000-\u001f\u007f/?#@]/.test(host)) return undefined;
+  return host;
+}
+
+interface Parsed {
+  method: string;
+  protocol: 'http' | 'https';
+  host: string;
+  path: string;
+  httpVersion: string;
+  headers: Header[];
+  headersCut: boolean;
+}
+
+/** What can be read of the request, or undefined when that isn't enough to show it. */
+export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
+  const request = event.request;
+  if (!request || typeof request !== 'object') return undefined;
+  const { headers, cut } = keptHeaders(request.rawHeaders);
+  const method = typeof request.method === 'string' ? request.method : header(headers, ':method');
+  if (!method || !METHOD.test(method)) return undefined;
+
+  const rawUrl = typeof request.url === 'string' ? request.url : '';
+  let absolute: URL | undefined;
+  if (/^https?:\/\//i.test(rawUrl)) {
+    try {
+      absolute = new URL(rawUrl);
+    } catch {
+      absolute = undefined;
+    }
+  }
+  const destination = request.destination;
+  const host =
+    usableHost(absolute?.host) ??
+    usableHost(header(headers, 'host')) ??
+    usableHost(header(headers, ':authority')) ??
+    (destination && typeof destination.hostname === 'string'
+      ? usableHost(
+          typeof destination.port === 'number'
+            ? `${destination.hostname}:${destination.port}`
+            : destination.hostname,
+        )
+      : undefined);
+  if (!host) return undefined;
+
+  const scheme = absolute?.protocol.slice(0, -1) ?? request.protocol ?? header(headers, ':scheme');
+  const protocol = scheme === 'https' ? 'https' : 'http';
+  const rawPath = absolute
+    ? `${absolute.pathname}${absolute.search}`
+    : rawUrl.startsWith('/')
+      ? rawUrl
+      : (header(headers, ':path') ?? '/');
+  const path = clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
+  const version = typeof request.httpVersion === 'string' ? request.httpVersion : '1.1';
+  return {
+    method,
+    protocol,
+    host,
+    path,
+    httpVersion: version === '2' ? '2.0' : version,
+    headers,
+    headersCut: cut,
+  };
+}
+
+/** Errors Node's parser finds in a request's body, after its head was read. */
+const BODY_ERRORS = new Set([
+  'HPE_INVALID_CHUNK_SIZE',
+  'HPE_CHUNK_EXTENSIONS_OVERFLOW',
+  'HPE_INVALID_EOF_STATE',
+  'HPE_LF_EXPECTED',
+  'HPE_CR_EXPECTED',
+  'HPE_STRICT',
+]);
+
+/** True for an error in a request's body: part of a request already under way, not a new one. */
+export function isBodyError(code: unknown): boolean {
+  return typeof code === 'string' && BODY_ERRORS.has(code);
+}
+
+/** What the client got back, as Traffic shows it. */
+export interface InvalidAnswer {
+  failure: ExchangeFailure;
+  /** The status Mockttp (or Wirescry's patch) answered with; unset when it couldn't answer. */
+  status?: number;
+  statusMessage?: string;
+  responseHeaders?: Header[];
+}
+
+/**
+ * The failure and the answer for an event, for a new entry or (`partway`) for the rest of one
+ * already in Traffic.
+ */
+export function invalidAnswer(event: ClientErrorEvent, headersCut = false, partway = false): InvalidAnswer {
+  const code = typeof event.errorCode === 'string' ? event.errorCode : undefined;
+  const message = typeof event.errorMessage === 'string' ? event.errorMessage : undefined;
+  const described = describeInvalidRequest(code, message, partway);
+  // Said after the reason, not in the detail: that's Node's own text, shown as code.
+  const failure: ExchangeFailure = headersCut
+    ? { ...described, message: `${described.message} Only the first 16 KB of its headers are shown.` }
+    : described;
+  const response = event.response;
+  if (response && response !== 'aborted' && typeof response.statusCode === 'number') {
+    return {
+      failure,
+      status: response.statusCode,
+      statusMessage: response.statusMessage,
+      responseHeaders: keptHeaders(response.rawHeaders).headers,
+    };
+  }
+  // Wirescry's patch ("HTTP/2 requests it cannot read") answers these 400 after Mockttp reports
+  // them as aborted.
+  const httpVersion = event.request?.httpVersion;
+  if ((httpVersion === '2' || httpVersion === '2.0') && code === 'PREPROCESSING_FAILED') {
+    return { failure, status: 400, statusMessage: '' };
+  }
+  return { failure };
+}
+
+/** A new Traffic entry for the event, or undefined when there's too little to show. */
+export function invalidExchange(
+  event: ClientErrorEvent,
+  options: { now: number; startTimestamp: number; source?: ExchangeSource },
+): ExchangeDetail | undefined {
+  const parsed = parseClientError(event);
+  if (!parsed) return undefined;
+  const answer = invalidAnswer(event, parsed.headersCut);
+  const id = typeof event.request.id === 'string' ? event.request.id : undefined;
+  if (!id) return undefined;
+  const destination = event.request.destination;
+  const remote = event.request.remoteIpAddress;
+  return {
+    summary: {
+      ...(options.source ? { source: { ...options.source } } : {}),
+      id,
+      method: parsed.method,
+      protocol: parsed.protocol,
+      httpVersion: parsed.httpVersion,
+      host: parsed.host,
+      path: parsed.path,
+      url: `${parsed.protocol}://${parsed.host}${parsed.path}`,
+      // When the event came. Mockttp's start is the connection's (or the last request's on it),
+      // which can be minutes earlier; so there's no duration either.
+      startedAt: options.now,
+      failure: answer.failure,
+      ...(answer.status !== undefined
+        ? { status: answer.status, statusMessage: answer.statusMessage, responseSize: 0 }
+        : {}),
+    },
+    requestHeaders: parsed.headers,
+    ...(answer.responseHeaders ? { responseHeaders: answer.responseHeaders } : {}),
+    timing: { startTimestamp: options.startTimestamp },
+    ...(destination && typeof destination.hostname === 'string' && typeof destination.port === 'number'
+      ? { destination: { hostname: destination.hostname, port: destination.port } }
+      : {}),
+    ...(typeof remote === 'string' && isLoopbackHost(remote) ? { fromThisComputer: true as const } : {}),
+  };
+}

@@ -19,6 +19,14 @@ import type { BodyStore, BodyWriter } from './body-store';
 import type { CertificateAuthority } from './ca';
 import { HOST_NAME as DOCKER_HOST_NAME } from './docker/container';
 import { isLoopbackHost } from './upstream-target';
+import {
+  invalidAnswer,
+  invalidExchange,
+  isBodyError,
+  parseClientError,
+  type ClientErrorEvent,
+  type InvalidAnswer,
+} from './invalid-request';
 import { GUARD_HEADER, startEgressGuard, type EgressGuard, type EgressGuardOptions } from './egress-guard';
 import { describeGrpcTimeout, grpcDeadlinePassed, grpcResultOf, isGrpcContentType } from '../shared/grpc';
 import { SETUP_HOST, setupPageHtml } from './setup-page';
@@ -641,6 +649,52 @@ async function startListener(
   // Response heads as sent to the client, for every rule (pass-through or not). Only used
   // to describe a response the client cut off: Mockttp's own 502 is sent this way too.
   const sentHeads = new Map<string, ResponseHead>();
+  // Exchanges by the connection they came on (the client's address and port): those whose request
+  // is still arriving, and those whose request has arrived and whose response hasn't finished. A
+  // request Mockttp finds invalid part way through its body (a bad chunk size, say) is reported as
+  // a client error with an id of its own, a moment before the exchange's 'abort': that's the
+  // exchange still arriving, not a new request. Over HTTP/2 every stream of a connection shares its
+  // address and port, so with more than one still arriving, it can't be told which.
+  const receiving = new Map<string, Set<string>>();
+  const received = new Map<string, Set<string>>();
+  const connectionOf = new Map<string, string>();
+  const track = (map: Map<string, Set<string>>, key: string, id: string): void => {
+    const ids = map.get(key) ?? new Set<string>();
+    ids.add(id);
+    map.set(key, ids);
+  };
+  const untrack = (map: Map<string, Set<string>>, key: string, id: string): void => {
+    const ids = map.get(key);
+    if (!ids) return;
+    ids.delete(id);
+    if (ids.size === 0) map.delete(key);
+  };
+  const forgetConnection = (id: string): void => {
+    const key = connectionOf.get(id);
+    if (key === undefined) return;
+    connectionOf.delete(id);
+    untrack(receiving, key, id);
+    untrack(received, key, id);
+  };
+  // Exchanges found invalid that way: what the client was answered, put back once the 'abort' or
+  // 'response' that follows has been recorded (those would say the client closed, or a 400 failed).
+  const invalidated = new Map<string, InvalidAnswer>();
+  const showInvalid = (id: string, answer: InvalidAnswer): void => {
+    update(id, (existing) => ({
+      ...existing,
+      summary: {
+        ...existing.summary,
+        failure: answer.failure,
+        status: answer.status,
+        statusMessage: answer.statusMessage,
+        contentType: undefined,
+        responding: undefined,
+        responseReceived: undefined,
+        ...(answer.status !== undefined ? { responseSize: 0 } : {}),
+      },
+      responseHeaders: answer.responseHeaders,
+    }));
+  };
 
   await server.on('response-initiated', (res) => {
     if (!store.get(res.id)) return;
@@ -847,11 +901,22 @@ async function startListener(
         ? { fromThisComputer: true as const }
         : {}),
     });
+    if (req.remoteIpAddress && req.remotePort !== undefined) {
+      const key = `${req.remoteIpAddress}:${req.remotePort}`;
+      connectionOf.set(req.id, key);
+      track(receiving, key, req.id);
+    }
   });
 
   const handledBy = (ruleId: string | undefined): HandledBy | undefined => options.describeRule?.(ruleId);
 
   await server.on('request', (req) => {
+    // The request has all arrived.
+    const key = connectionOf.get(req.id);
+    if (key !== undefined) {
+      untrack(receiving, key, req.id);
+      track(received, key, req.id);
+    }
     update(req.id, (existing) => ({
       ...existing,
       summary: { ...existing.summary, handledBy: handledBy(req.matchedRuleId) ?? existing.summary.handledBy },
@@ -1061,6 +1126,58 @@ async function startListener(
         timing: timingOf(req.timingEvents),
       };
     });
+  });
+
+  // After the handlers above (Mockttp calls listeners in the order they were added). A request
+  // Mockttp couldn't read the rest of ends in 'abort'. One that got its response was read in full:
+  // the client error was some other request's (over HTTP/2, another stream of the connection).
+  const settled = (id: string, aborted: boolean): void => {
+    forgetConnection(id);
+    const answer = invalidated.get(id);
+    if (!answer) return;
+    invalidated.delete(id);
+    if (aborted) showInvalid(id, answer);
+  };
+  await server.on('response', (res) => settled(res.id, false));
+  await server.on('abort', (req) => settled(req.id, true));
+
+  // A request the proxy couldn't read: Mockttp answered it (400 or 431) or closed the connection.
+  await server.on('client-error', (event: ClientErrorEvent) => {
+    try {
+      const { remoteIpAddress, remotePort } = event.request ?? {};
+      const key =
+        remoteIpAddress && remotePort !== undefined ? `${remoteIpAddress}:${remotePort}` : undefined;
+      const parsed = parseClientError(event);
+      // Mockttp guesses at the request from the start of the packet, which can be an earlier
+      // request's own head: the same method and path as an exchange already shown.
+      const repeats = (id: string): boolean => {
+        const existing = store.get(id)?.summary;
+        return !!parsed && !!existing && existing.method === parsed.method && existing.path === parsed.path;
+      };
+      const arriving = key !== undefined ? [...(receiving.get(key) ?? [])] : [];
+      if (arriving.length > 0 && (isBodyError(event.errorCode) || !parsed || arriving.some(repeats))) {
+        // The rest of a request already shown. With only one arriving, that entry says what
+        // happened; with more (HTTP/2), which one isn't known, so none is marked.
+        if (arriving.length === 1 && store.get(arriving[0]!)) {
+          const id = arriving[0]!;
+          invalidated.set(id, invalidAnswer(event, false, true));
+          setTimeout(() => invalidated.delete(id), 5000).unref();
+        }
+        return;
+      }
+      const done = key !== undefined ? [...(received.get(key) ?? [])] : [];
+      if (done.some(repeats)) return;
+      if (options.isPaused?.()) return;
+      const exchange = invalidExchange(event, {
+        now: Date.now(),
+        startTimestamp: performance.now(),
+        source: options.source,
+      });
+      if (exchange) save(exchange);
+    } catch (error) {
+      // Nothing about a request that wasn't valid HTTP may stop the proxy.
+      console.warn('Could not record a request the proxy could not read:', error);
+    }
   });
 
   await server.on('websocket-request', (req) => {

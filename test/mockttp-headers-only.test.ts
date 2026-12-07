@@ -19,6 +19,7 @@ import {
   CONNECTION_MARKER,
   EDITS,
   H2_RESET_MARKER,
+  CLIENT_ERROR_REASON_MARKER,
   IPV6_AUTHORITY_MARKER,
   IPV6_TLS_MARKER,
   LISTEN_EDITS,
@@ -282,7 +283,7 @@ describe('the Mockttp patch script', () => {
     expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER]);
     expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER]);
-    expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER]);
+    expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
     expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
     expect(URL_MARKERS).toEqual([IPV6_AUTHORITY_MARKER]);
@@ -434,8 +435,35 @@ describe('the Mockttp patch script', () => {
 describe('the Mockttp patch script, for the listening address', () => {
   const pristineListen = LISTEN_EDITS.map((edit) => `before\n${edit.find}after\n`).join('');
 
+  it('passes on the reason with the client error, over HTTP/1 and HTTP/2', () => {
+    const once = patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET);
+    expect(once).toContain(
+      'this.announceClientErrorAsync(emitter, socket, { errorCode, errorMessage: error.message, request, response });',
+    );
+    expect(once).not.toContain('{ errorCode, request, response }');
+    expect(once).toMatch(/errorCode: error\.code,\n.*\n\s*errorMessage: error\.message,\n/);
+  });
+
+  it('adds the client error reasons to an install patched before them (0.1.52)', () => {
+    const older = patchText(
+      pristineListen,
+      LISTEN_EDITS.filter((edit) => !edit.tag.includes(CLIENT_ERROR_REASON_MARKER)),
+      LISTEN_TARGET,
+    );
+    expect(older).toContain(H2_RESET_MARKER);
+    expect(older).not.toContain(CLIENT_ERROR_REASON_MARKER);
+    expect(patchText(older, LISTEN_EDITS, LISTEN_TARGET)).toBe(
+      patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET),
+    );
+  });
+
   it('applies its part once, and leaves it alone after', () => {
-    expect(LISTEN_EDITS.map((edit) => edit.name)).toEqual(['listen-host', 'h2-unprocessable-reset']);
+    expect(LISTEN_EDITS.map((edit) => edit.name)).toEqual([
+      'listen-host',
+      'h2-unprocessable-reset',
+      'client-error-reason-h1',
+      'client-error-reason-h2',
+    ]);
     const once = patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET);
     expect(once).toContain('server.listen(port, this.wirescryListenHost);');
     expect(once).not.toContain('server.listen(port);');
