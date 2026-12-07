@@ -2,6 +2,8 @@
 export const CALLBACK_MARKER: string;
 /** Marks the part for replies passed on through a rule with beforeResponse (TARGET). */
 export const BEFORE_RESPONSE_MARKER: string;
+/** Marks that the beforeResponse part keeps trailers that follow an empty body. */
+export const TRAILERS_MARKER: string;
 /** Marks the parts for requests offering an upgrade other than WebSocket, in both files. */
 export const UPGRADE_MARKER: string;
 /** Marks the parts that leave out per-connection headers over HTTP/2, in TARGET and UTILS_TARGET. */

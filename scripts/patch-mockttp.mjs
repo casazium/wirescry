@@ -7,7 +7,8 @@
 // clients (Go, Node, Java) then ignore the status and report INTERNAL instead. Two places still do
 // it in Mockttp 4.7.0: a rule's callback reply (plugins' rules, a breakpoint's reply) with an empty
 // rawBody, and a server's reply passed on through a rule with beforeResponse (a plugin's rule), whose
-// body is read into an empty Buffer. The patch ends both with no body, so the headers end the stream.
+// body is read into an empty Buffer. The patch ends both with no body, so the headers end the stream,
+// except when trailers follow an empty body: those must still be sent.
 //
 // A second bug: Node marks a request with an Upgrade header and "upgrade" in Connection as an
 // upgrade, and Mockttp handles all of those as WebSockets. A plain-http request may offer another protocol, though:
@@ -80,6 +81,8 @@ import { fileURLToPath } from 'node:url';
 export const CALLBACK_MARKER = 'Wirescry patch: headers-only HTTP/2 callback replies';
 /** Marks the part for a server's reply passed on through a rule with beforeResponse. */
 export const BEFORE_RESPONSE_MARKER = 'Wirescry patch: headers-only HTTP/2 replies after beforeResponse';
+/** Marks that the part above keeps trailers that follow an empty body (0.1.51's part didn't). */
+export const TRAILERS_MARKER = 'Wirescry patch: trailers after an empty body';
 /** Marks the parts for requests offering an upgrade other than WebSocket, in both files. */
 export const UPGRADE_MARKER = 'Wirescry patch: non-WebSocket upgrade offers';
 /** Marks the parts that leave out per-connection headers over HTTP/2, in TARGET and UTILS_TARGET. */
@@ -150,9 +153,15 @@ export const EDITS = [
     replace:
       '                    // ' +
       BEFORE_RESPONSE_MARKER +
-      ': a server that sent no body sent\n' +
-      '                    // its headers alone, marking the end of the stream; so does this, over HTTP/2.\n' +
-      '                    clientRes.end(originalBody.length ? originalBody : undefined);\n',
+      ': an empty body is sent as no body, so\n' +
+      '                    // that over HTTP/2 the headers end the stream, as for a server that sent headers\n' +
+      '                    // alone (a gRPC error). ' +
+      TRAILERS_MARKER +
+      ': not when the server sent trailers\n' +
+      '                    // after it (a gRPC call that ends with no messages). Mockttp has already added them,\n' +
+      '                    // and Node, ending with no body, would end the stream at the headers and drop them.\n' +
+      '                    // Ending with the empty body sends the headers, then the trailers.\n' +
+      '                    clientRes.end(originalBody.length || serverRes.getRawTrailers().length ? originalBody : undefined);\n',
   },
   {
     name: 'upgrade-helper',
@@ -535,7 +544,7 @@ export const URL_EDITS = [
 ];
 
 /** The text the packaging check looks for in TARGET: every part of the patch is in place. */
-export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, UPGRADE_MARKER];
+export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER];
 
 /** The same for SERVER_TARGET. */
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER];
