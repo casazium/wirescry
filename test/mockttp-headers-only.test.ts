@@ -39,6 +39,7 @@ import {
   SOCKET_MARKERS,
   SOCKET_TARGET,
   TARGET,
+  TRAILERS_MARKER,
   TUNNEL_CERT_MARKER,
   UPGRADE_HELPER,
   UPGRADE_MARKER,
@@ -162,8 +163,24 @@ describe('the Mockttp patch script', () => {
     expect(callback).toContain('response.end(result.rawBody?.length ? result.rawBody : undefined);\n}\n');
     expect(callback).not.toContain('response.end(result.rawBody);');
     const before = part('before-response-end').replace;
-    expect(before).toContain('clientRes.end(originalBody.length ? originalBody : undefined);\n');
+    expect(before).toContain(
+      'clientRes.end(originalBody.length || serverRes.getRawTrailers().length ? originalBody : undefined);\n',
+    );
     expect(before).not.toContain('clientRes.end(originalBody);');
+  });
+
+  it("refuses an install patched by 0.1.51's script, whose beforeResponse part dropped trailers", () => {
+    // 0.1.51's text for that part, exactly.
+    const old =
+      '                    // Wirescry patch: headers-only HTTP/2 replies after beforeResponse: a server that sent no body sent\n' +
+      '                    // its headers alone, marking the end of the stream; so does this, over HTTP/2.\n' +
+      '                    clientRes.end(originalBody.length ? originalBody : undefined);\n';
+    const older = patchText(pristine).replace(part('before-response-end').replace, old);
+    expect(older).toContain(old);
+    expect(() => patchText(older)).toThrow(/"before-response-end" part of another version/);
+    // And packaging would refuse it: the marker the fixed part adds isn't there.
+    expect(older).not.toContain(TRAILERS_MARKER);
+    expect(patchText(pristine)).toContain(TRAILERS_MARKER);
   });
 
   it('refuses when Mockttp has changed so a part no longer fits', () => {
@@ -262,7 +279,7 @@ describe('the Mockttp patch script', () => {
     const { MOCKTTP_PATCHED_FILES } = require('../scripts/check-mockttp-patched.cjs') as {
       MOCKTTP_PATCHED_FILES: Record<string, string[]>;
     };
-    expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, UPGRADE_MARKER]);
+    expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER]);
     expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER]);
     expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER]);
@@ -842,6 +859,24 @@ describe('HTTP/2 responses that end with their headers, through Wirescry', () =>
         stream.respond({ ':status': 200, ...grpc }, { waitForTrailers: true });
         stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
         stream.end(Buffer.from([0, 0, 0, 0, 0]));
+      } else if (route === '/no-messages') {
+        // A gRPC call that ends with no messages: headers, no DATA, then the status in trailers.
+        // The query picks the status, so an error can be sent this way too.
+        const status = new URLSearchParams(headers[':path']?.split('?')[1]).get('status') ?? '0';
+        stream.respond({ ':status': 200, ...grpc }, { waitForTrailers: true });
+        stream.on('wantTrailers', () =>
+          stream.sendTrailers({ 'grpc-status': status, 'grpc-message': 'from%20trailers' }),
+        );
+        stream.end();
+      } else if (route === '/no-messages-late') {
+        // Headers now, trailers later, with no messages: a server stream that sends none.
+        stream.respond({ ':status': 200, ...grpc }, { waitForTrailers: true });
+        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+        setTimeout(() => stream.end(), 400);
+      } else if (route === '/empty-data') {
+        // Headers, then an empty DATA frame that ends the stream, and no trailers.
+        stream.respond({ ':status': 200, ...grpc, 'grpc-status': '5' });
+        stream.end();
       } else if (route === '/quick-body') {
         // Headers and a short body, ended at once: the body must not be lost.
         stream.respond({ ':status': 200, 'content-type': 'text/plain' });
@@ -1011,6 +1046,13 @@ describe('HTTP/2 responses that end with their headers, through Wirescry', () =>
     expect(result.body).toBe('');
   });
 
+  it('keeps the trailers of a reply with no messages', async () => {
+    const result = await viaWirescry('/no-messages');
+    expect(result.headersEnded).toBe(false);
+    expect(result.body).toBe('');
+    expect(result.trailers?.['grpc-status']).toBe('0');
+  });
+
   describe("through a plugin's rule that looks at the response (beforeResponse)", () => {
     const viaRule = (urlPath: string) => viaWirescry(urlPath, undefined, { [BEFORE_RESPONSE_HEADER]: 'yes' });
 
@@ -1035,6 +1077,38 @@ describe('HTTP/2 responses that end with their headers, through Wirescry', () =>
       expect(result.headersEnded).toBe(false);
       expect(result.body).toBe('\0\0\0\0\0');
       expect(result.trailers?.['grpc-status']).toBe('0');
+    });
+
+    it('keeps the trailers of a reply with no messages: headers, then status in trailers', async () => {
+      // Ending with no body would mark the headers as the end, and Node would drop the trailers.
+      const result = await viaRule('/no-messages');
+      expect(result.headersEnded).toBe(false);
+      expect(result.body).toBe('');
+      expect(result.trailers?.['grpc-status']).toBe('0');
+      expect(result.trailers?.['grpc-message']).toBe('from%20trailers');
+      expect(result.rstCode).toBe(http2.constants.NGHTTP2_NO_ERROR);
+    });
+
+    it('keeps an error status sent in trailers after no messages', async () => {
+      const result = await viaRule('/no-messages?status=7');
+      expect(result.headersEnded).toBe(false);
+      expect(result.headers['grpc-status']).toBeUndefined();
+      expect(result.trailers?.['grpc-status']).toBe('7');
+    });
+
+    it('keeps trailers that come a while after the headers, with no messages', async () => {
+      const result = await viaRule('/no-messages-late');
+      expect(result.headersEnded).toBe(false);
+      expect(result.body).toBe('');
+      expect(result.trailers?.['grpc-status']).toBe('0');
+    });
+
+    it('ends with the headers when the server sent an empty DATA frame and no trailers', async () => {
+      // An empty body with no trailers is no body, however the server ended it.
+      const result = await viaRule('/empty-data');
+      expect(result.headersEnded).toBe(true);
+      expect(result.headers['grpc-status']).toBe('5');
+      expect(result.trailers).toBeUndefined();
     });
 
     it("doesn't lose a short body", async () => {

@@ -10,6 +10,7 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/rules/requests/request-step-impls.js': [
     'Wirescry patch: headers-only HTTP/2 callback replies',
     'Wirescry patch: headers-only HTTP/2 replies after beforeResponse',
+    'Wirescry patch: trailers after an empty body',
     'Wirescry patch: non-WebSocket upgrade offers',
   ],
   // SERVER_MARKERS.
