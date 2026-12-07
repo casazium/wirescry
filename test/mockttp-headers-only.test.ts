@@ -452,7 +452,9 @@ describe('the Mockttp patch script, for the listening address', () => {
     );
     expect(older).toContain(H2_RESET_MARKER);
     expect(older).not.toContain(CLIENT_ERROR_REASON_MARKER);
-    expect(patchText(older, LISTEN_EDITS, LISTEN_TARGET)).toBe(patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET));
+    expect(patchText(older, LISTEN_EDITS, LISTEN_TARGET)).toBe(
+      patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET),
+    );
   });
 
   it('applies its part once, and leaves it alone after', () => {
