@@ -1167,8 +1167,8 @@ async function startListener(
       // way through a request: the client did leave, so nothing is marked. (Over HTTP/2 only the
       // bad stream ends; Mockttp gives no port for those, so there's no key anyway.)
       const http2 = event.request?.httpVersion === '2' || event.request?.httpVersion === '2.0';
-      const answered = !!event.response && event.response !== 'aborted';
-      if (key !== undefined && !http2 && answered) {
+      const gotAnswer = !!event.response && event.response !== 'aborted';
+      if (key !== undefined && !http2 && gotAnswer) {
         for (const id of received.get(key) ?? []) {
           closedAfterInvalid.add(id);
           setTimeout(() => closedAfterInvalid.delete(id), CLOSED_AFTER_INVALID_MS).unref();

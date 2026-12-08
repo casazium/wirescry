@@ -454,7 +454,7 @@ describe('requests the proxy cannot read', () => {
     });
 
     /** Sends a request that waits, then `then` on the same connection, and returns the socket's end. */
-    const waitThen = (path: string, then: (socket: net.Socket) => void): Promise<void> =>
+    const waitThen = (path: string, then: (socket: net.Socket) => unknown): Promise<void> =>
       new Promise<void>((resolve) => {
         const socket = net.connect(backend.proxyPort, '127.0.0.1', () => {
           socket.write(`GET http://${target()}${path} HTTP/1.1\r\nHost: ${target()}\r\n\r\n`);
@@ -472,7 +472,13 @@ describe('requests the proxy cannot read', () => {
     });
 
     it('still says the client closed it part way when the client resets during the response', async () => {
-      await waitThen('/stream-reset', (socket) => socket.resetAndDestroy());
+      // Once the response has started coming back through Wirescry.
+      await waitThen('/stream-reset', async (socket) => {
+        await expect
+          .poll(() => latestExchange(client.messages, (e) => e.path === '/stream-reset')?.status)
+          .toBe(200);
+        socket.resetAndDestroy();
+      });
       await expect.poll(() => failureOf('/stream-reset')?.code).toBe('CLIENT_CLOSED');
       const row = latestExchange(client.messages, (e) => e.path === '/stream-reset')!;
       expect(row.status).toBe(200);
@@ -501,6 +507,7 @@ describe('requests the proxy cannot read', () => {
       for (const p of ['/slow-then-431', '/slow-then-chunk']) {
         await expect.poll(() => failureOf(p)?.code).toBe('CLOSED_AFTER_INVALID');
       }
+      expect((await invalidAt('/too-big')).status).toBe(431);
       await expect.poll(() => failureOf('/later-upload')?.code).toBe('HPE_INVALID_CHUNK_SIZE');
       expect(failureOf('/later-upload')!.kind).toBe('invalid');
     });
@@ -542,8 +549,16 @@ describe('requests the proxy cannot read', () => {
         two.resume();
         one.write(`GET /very-slow-h2-tunnel HTTP/1.1\r\nHost: ${target()}\r\n\r\n`);
         await expect.poll(() => rowsFor('/very-slow-h2-tunnel').length).toBe(1);
+        const junkRows = () =>
+          new Set(
+            exchangesIn(client.messages)
+              .filter((e) => e.method === 'JUNK')
+              .map((e) => e.id),
+          ).size;
+        const before = junkRows();
         two.write('JUNK JUNK\r\n\r\n');
-        // Past the moment a bad request's close is expected to follow.
+        // The junk's own row is saved as the mark is set: from then, past the mark's 2 s.
+        await expect.poll(junkRows).toBe(before + 1);
         await new Promise((r) => setTimeout(r, 2500));
         one.close(http2.constants.NGHTTP2_CANCEL);
         await expect.poll(() => failureOf('/very-slow-h2-tunnel')?.kind).toBe('client-closed');
