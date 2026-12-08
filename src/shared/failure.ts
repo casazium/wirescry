@@ -178,9 +178,18 @@ export function describeInvalidRequest(
   detail?: string,
   partway = false,
 ): ExchangeFailure {
-  const text = detail?.trim() || undefined;
+  let text = detail?.trim() || undefined;
   const known = code ? INVALID_REASONS[code] : undefined;
-  const unroutable = !known && !!code && UNROUTABLE.has(code);
+  // Node 26's legacy URL check names the URL, then the problem: "The argument 'url' <url>.
+  // Received 'Invalid port in url'". Only the problem is shown: it must read like one, so the
+  // client's URL is never quoted, should Node ever swap the two. (Node 24 doesn't throw there,
+  // and the request fails later as ERR_INVALID_URL.)
+  const badUrl =
+    code === 'ERR_INVALID_ARG_VALUE' && text
+      ? /^The argument 'url'[^]*Received '(Invalid [^':/@?#]+)'$/.exec(text)
+      : null;
+  if (badUrl) text = badUrl[1];
+  const unroutable = !known && !!code && (UNROUTABLE.has(code) || !!badUrl);
   const reason =
     known ??
     (unroutable

@@ -79,16 +79,30 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
 
   const rawUrl = typeof request.url === 'string' ? request.url : '';
   let absolute: URL | undefined;
+  // An absolute URL that doesn't parse (a port that isn't a number, or is out of range) is
+  // often why the request was refused: keep its parts as sent.
+  let unparsed: { scheme: string; host: string; path: string } | undefined;
   if (/^https?:\/\//i.test(rawUrl)) {
     try {
       absolute = new URL(rawUrl);
     } catch {
-      absolute = undefined;
+      // As URL parsers do, a backslash also ends the authority and stands for a slash in the
+      // path (not the query), and user details before an @ aren't part of the host.
+      const parts = /^(https?):\/\/([^/\\?#]*)([^?#]*)([^#]*)/i.exec(rawUrl);
+      if (parts) {
+        const authority = parts[2]!;
+        unparsed = {
+          scheme: parts[1]!.toLowerCase(),
+          host: authority.slice(authority.lastIndexOf('@') + 1),
+          path: parts[3]!.replace(/\\/g, '/') + parts[4]!,
+        };
+      }
     }
   }
   const destination = request.destination;
   const host =
     usableHost(absolute?.host) ??
+    usableHost(unparsed?.host) ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
     (destination && typeof destination.hostname === 'string'
@@ -100,13 +114,18 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
       : undefined);
   if (!host) return undefined;
 
-  const scheme = absolute?.protocol.slice(0, -1) ?? request.protocol ?? header(headers, ':scheme');
+  const scheme =
+    absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
   const rawPath = absolute
     ? `${absolute.pathname}${absolute.search}`
-    : rawUrl.startsWith('/')
-      ? rawUrl
-      : (header(headers, ':path') ?? '/');
+    : unparsed
+      ? unparsed.path.startsWith('?')
+        ? `/${unparsed.path}`
+        : unparsed.path
+      : rawUrl.startsWith('/')
+        ? rawUrl
+        : (header(headers, ':path') ?? '/');
   const path = clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
   const version = typeof request.httpVersion === 'string' ? request.httpVersion : '1.1';
   return {

@@ -186,6 +186,74 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toMatch(/its destination isn't valid \(.*abc.*\)/);
   });
 
+  it('keeps the path and says why, for a proxy request whose URL has a port that is not a number', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      'GET http://example.com:abc/abs-bad-port?q=1 HTTP/1.1\r\nHost: example.com:abc\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/abs-bad-port?q=1');
+    expect(row).toMatchObject({
+      method: 'GET',
+      host: 'example.com:abc',
+      path: '/abs-bad-port?q=1',
+      status: 400,
+    });
+    // Node 26 refuses the URL itself (ERR_INVALID_ARG_VALUE); Node 24, as in the app and CI,
+    // lets it through to Mockttp, which can't parse it (ERR_INVALID_URL).
+    expect(['ERR_INVALID_ARG_VALUE', 'ERR_INVALID_URL']).toContain(row.failure!.code);
+    expect(row.failure!.kind).toBe('invalid');
+    expect(row.failure!.message).toMatch(
+      /^Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid \((Invalid port in url|Invalid URL)\)\.$/,
+    );
+    expect(row.failure!.detail).toBeUndefined();
+  });
+
+  it('shows the host, not user details, for a proxy request whose URL has them and a bad port', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      'GET http://user:hunter2@example.com:abc/abs-user HTTP/1.1\r\nHost: other.test\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/abs-user');
+    expect(row).toMatchObject({ host: 'example.com:abc', path: '/abs-user', status: 400 });
+    expect(row.url).toBe('http://example.com:abc/abs-user');
+    expect(JSON.stringify(row)).not.toContain('hunter2');
+  });
+
+  it('keeps the path of a bad-port URL sent inside a proxy tunnel, and after a good request on the same connection', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET http://127.0.0.1:${upstreamPort}/abs-ka HTTP/1.1\r\nHost: 127.0.0.1:${upstreamPort}\r\n\r\n`,
+      'GET http://127.0.0.1:abc/abs-ka HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 200[^]*HTTP\/1\.1 400/);
+    const row = await invalidAt('/abs-ka');
+    expect(row).toMatchObject({ host: '127.0.0.1:abc', path: '/abs-ka', status: 400 });
+    expect(rowsFor('/abs-ka').some((e) => e.status === 200 && !e.failure)).toBe(true);
+
+    const tunnel = await rawExchange(backend.proxyPort, [
+      `CONNECT 127.0.0.1:${upstreamPort} HTTP/1.1\r\nHost: 127.0.0.1:${upstreamPort}\r\n\r\n`,
+      'GET http://127.0.0.1:abc/abs-tunnel?t=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n',
+    ]);
+    expect(tunnel).toMatch(/^HTTP\/1\.1 200[^]*HTTP\/1\.1 400/);
+    const inTunnel = await invalidAt('/abs-tunnel');
+    expect(inTunnel).toMatchObject({ host: '127.0.0.1:abc', path: '/abs-tunnel?t=1', status: 400 });
+  });
+
+  it('keeps the path and says why, for a proxy request whose URL has a port out of range', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      'GET http://example.com:99999/abs-big-port HTTP/1.1\r\nHost: example.com\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/abs-big-port');
+    expect(row).toMatchObject({
+      method: 'GET',
+      host: 'example.com:99999',
+      path: '/abs-big-port',
+      status: 400,
+    });
+    expect(row.failure).toMatchObject({ kind: 'invalid', code: 'ERR_INVALID_URL' });
+    expect(row.failure!.message).toMatch(/its destination isn't valid \(Invalid URL\)\.$/);
+  });
+
   it('shows an HTTP/2 request it cannot read as answered 400, the method from :method', async () => {
     const session = http2.connect('http://example.com', {
       createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
