@@ -11,7 +11,7 @@ import {
 } from '../src/backend/invalid-request';
 import { upstreamTargetOf } from '../src/backend/upstream-target';
 import type { ExchangeSummary } from '../src/shared/api';
-import { describeFailure, describeInvalidRequest, FAILURE_LABELS } from '../src/shared/failure';
+import { describeFailure, describeInvalidRequest, FAILURE_LABELS, MAX_QUOTED } from '../src/shared/failure';
 import { compileQuery } from '../src/shared/query';
 
 /** A client-error event as Mockttp sends one, with only the fields given. */
@@ -79,6 +79,87 @@ describe('describing a request the proxy could not read', () => {
     expect(failure.code).toBe('ERR_INVALID_ARG_VALUE');
     expect(describeInvalidRequest('ERR_INVALID_ARG_VALUE', nodeMessage, true).message).toBe(
       "Wirescry couldn't read the rest of this request, so it stopped there: its destination isn't valid (Invalid port in url).",
+    );
+  });
+
+  it("caps the error's text it quotes, at MAX_QUOTED characters with an ellipsis", () => {
+    const prefix =
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (";
+    // Mockttp quotes the client's own text: a request path that isn't one, as sent.
+    const long = `Invalid request path: ftp://example.com/${'a'.repeat(5000)}`;
+    for (const code of ['PREPROCESSING_FAILED', 'ERR_INVALID_URL']) {
+      const failure = describeInvalidRequest(code, long);
+      expect(failure.message).toBe(`${prefix}${long.slice(0, MAX_QUOTED)}…).`);
+      expect(failure.detail).toBeUndefined();
+    }
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', long, true).message).toBe(
+      `Wirescry couldn't read the rest of this request, so it stopped there: its destination isn't valid (${long.slice(0, MAX_QUOTED)}…).`,
+    );
+    // At the cap exactly: kept whole. One more: cut.
+    const atCap = 'x'.repeat(MAX_QUOTED);
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', atCap).message).toBe(`${prefix}${atCap}).`);
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', `${atCap}y`).message).toBe(`${prefix}${atCap}…).`);
+    // Characters, not UTF-16 units: an emoji across the cap isn't split in half.
+    const emoji = `${'x'.repeat(MAX_QUOTED - 1)}😀😀`;
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', emoji).message).toBe(
+      `${prefix}${'x'.repeat(MAX_QUOTED - 1)}😀…).`,
+    );
+  });
+
+  it("caps and cleans Node's message kept as the detail, too", () => {
+    const detail = describeInvalidRequest('HPE_INVALID_METHOD', `Parse Error: ${'m'.repeat(1000)}`).detail!;
+    expect(detail).toBe(`Parse Error: ${'m'.repeat(MAX_QUOTED - 'Parse Error: '.length)}…`);
+    expect(
+      describeInvalidRequest('HPE_INVALID_METHOD', 'Parse Error: a\u0000b\u001b[31mc\u007f').detail,
+    ).toBe('Parse Error: a\uFFFDb\uFFFD[31mc\uFFFD');
+  });
+
+  it('replaces control characters in the text it quotes, keeping the rest', () => {
+    const failure = describeInvalidRequest(
+      'PREPROCESSING_FAILED',
+      'Invalid port: a\u0007b\u001b[2Jc\td\u007fé',
+    );
+    expect(failure.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: a\uFFFDb\uFFFD[2Jc\uFFFDd\uFFFDé).",
+    );
+    // A short message with nothing to replace is quoted as it is (the code isn't touched).
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', 'Invalid port: abc')).toMatchObject({
+      code: 'PREPROCESSING_FAILED',
+      message:
+        "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: abc).",
+    });
+  });
+
+  it('caps the detail of an ERR_INVALID_ARG_VALUE that is not about a URL, keeping the reason generic', () => {
+    const detail = `The argument 'x' is bad. Received ${'v'.repeat(900)}`;
+    const failure = describeInvalidRequest('ERR_INVALID_ARG_VALUE', detail);
+    expect(failure.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: it isn't valid HTTP (ERR_INVALID_ARG_VALUE).",
+    );
+    expect(failure.detail).toBe(`${detail.slice(0, MAX_QUOTED)}…`);
+  });
+
+  it('keeps exactly MAX_QUOTED characters outside the basic plane whole, with no ellipsis', () => {
+    const astral = '😀'.repeat(MAX_QUOTED);
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', astral).message).toBe(
+      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (${astral}).`,
+    );
+  });
+
+  it('says only part of the headers are shown after a capped reason', () => {
+    const long = `Invalid port: ${'k'.repeat(1000)}`;
+    expect(
+      invalidAnswer(event({}, { errorCode: 'PREPROCESSING_FAILED', errorMessage: long }), true).failure
+        .message,
+    ).toBe(
+      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (${long.slice(0, MAX_QUOTED)}…). Only the first 16 KB of its headers are shown.`,
+    );
+  });
+
+  it("still reads Node's own check of a very long URL, quoting only the problem", () => {
+    const nodeMessage = `The argument 'url' http://example.com:abc/${'p'.repeat(5000)}. Received 'Invalid port in url'`;
+    expect(describeInvalidRequest('ERR_INVALID_ARG_VALUE', nodeMessage).message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port in url).",
     );
   });
 

@@ -169,6 +169,23 @@ const INVALID_REASONS: Record<string, string> = {
 const UNROUTABLE = new Set(['PREPROCESSING_FAILED', 'ERR_INVALID_URL']);
 
 /**
+ * The most of an error's own text that is quoted in a reason or shown as its detail. Mockttp's
+ * message can quote what the client sent (a whole URL, or a Host header's value), which may be as
+ * long as the request's head.
+ */
+export const MAX_QUOTED = 200;
+
+// Control characters (C0 and DEL), as Traffic replaces them in an Invalid row's path and headers.
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/g;
+
+/** An error's text as it may be shown: control characters replaced, cut (with "…") if too long. */
+function quotable(text: string): string {
+  const chars = Array.from(text.replace(CONTROL, '\uFFFD'));
+  return chars.length > MAX_QUOTED ? `${chars.slice(0, MAX_QUOTED).join('')}…` : chars.join('');
+}
+
+/**
  * A request Wirescry couldn't read, so it wasn't sent on: Node's parser or Mockttp refused it.
  * `detail` is the error's own message, when Mockttp gave it. `partway`: only the rest of the
  * request couldn't be read (its body), so some of it may have been sent.
@@ -189,6 +206,8 @@ export function describeInvalidRequest(
       ? /^The argument 'url'[^]*Received '(Invalid [^':/@?#]+)'$/.exec(text)
       : null;
   if (badUrl) text = badUrl[1];
+  // Only now: the check above reads Node's whole message, which names the URL first.
+  if (text) text = quotable(text);
   const unroutable = !known && !!code && (UNROUTABLE.has(code) || !!badUrl);
   const reason =
     known ??
