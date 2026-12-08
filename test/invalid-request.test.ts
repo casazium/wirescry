@@ -138,6 +138,29 @@ describe('describing a request the proxy could not read', () => {
     expect(long).toBe(`\uFFFD${'m'.repeat(MAX_QUOTED - 1)}…`);
   });
 
+  it('replaces characters a person does not see in the text it quotes and the detail, keeping visible ones', () => {
+    // A right-to-left override would reorder the rest of the sentence; a zero-width space, a soft
+    // hyphen and a tag character (outside the basic plane: one character) would hide in it.
+    expect(
+      describeInvalidRequest('PREPROCESSING_FAILED', 'Invalid port: a\u202eb\u200bc\u00add\u{E0041}e\u2066f')
+        .message,
+    ).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: a\uFFFDb\uFFFDc\uFFFDd\uFFFDe\uFFFDf).",
+    );
+    // Visible characters stay: no-break space, é, Hebrew (right to left, but seen), an emoji, CJK.
+    expect(
+      describeInvalidRequest('PREPROCESSING_FAILED', 'Invalid port: \u00a0é\u05d0\u{1F600}\u4e2d').message,
+    ).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: \u00a0é\u05d0\u{1F600}\u4e2d).",
+    );
+    expect(describeInvalidRequest('HPE_INVALID_METHOD', 'Parse Error: a\ufeffb\u2028c').detail).toBe(
+      'Parse Error: a\uFFFDb\uFFFDc',
+    );
+    // A replaced tag character counts as one character toward the cap.
+    const long = describeInvalidRequest('HPE_INVALID_METHOD', `\u{E0041}${'m'.repeat(1000)}`).detail!;
+    expect(long).toBe(`\uFFFD${'m'.repeat(MAX_QUOTED - 1)}…`);
+  });
+
   it('replaces control characters in the text it quotes, keeping the rest', () => {
     const failure = describeInvalidRequest(
       'PREPROCESSING_FAILED',
@@ -463,6 +486,23 @@ describe('reading a client-error event', () => {
       ['Host', 'a.test'],
       ['X�', 'v�'],
     ]);
+    // Tab and newline too, which plain text keeps elsewhere: here they'd break a row's one line.
+    const tab = invalidExchange(
+      event({
+        method: 'GET',
+        url: '/a\tb\nc',
+        rawHeaders: [
+          ['Host', 'a.test'],
+          ['X\t', 'v\tw\nx'],
+        ],
+      }),
+      options,
+    )!;
+    expect(tab.summary.path).toBe('/a\uFFFDb\uFFFDc');
+    expect(tab.requestHeaders).toEqual([
+      ['Host', 'a.test'],
+      ['X\uFFFD', 'v\uFFFDw\uFFFDx'],
+    ]);
   });
 
   it('cleans C1 controls out of the path and headers, keeping the characters either side', () => {
@@ -503,6 +543,147 @@ describe('reading a client-error event', () => {
     expect(from('http://a~b.test:abc/p')).toBe('a~b.test:abc');
     expect(from('http://a\u00a1.test:abc/p')).toBe('a\u00a1.test:abc');
     expect(from('http://caf\u00e9.test:abc/p')).toBe('caf\u00e9.test:abc');
+  });
+
+  it('cleans characters a person does not see out of the path and headers, keeping visible ones', () => {
+    const hidden = [
+      '\u202e', // right-to-left override
+      '\u2066', // left-to-right isolate
+      '\u061c', // Arabic letter mark
+      '\u200b', // zero-width space
+      '\u200d', // zero-width joiner
+      '\u00ad', // soft hyphen
+      '\ufeff', // byte order mark
+      '\u2028', // line separator
+      '\u{E0041}', // tag character
+      '\ue000', // private use
+      '\ufe0f', // variation selector (as in an emoji): ignorable only
+      '\u3164', // Hangul filler: ignorable only
+    ];
+    const e = invalidExchange(
+      event({
+        method: 'GET',
+        url: `/p${hidden.join('x')}`,
+        rawHeaders: [
+          ['Host', 'a.test'],
+          [`X\u200b`, hidden.join('y')],
+          ['X-Seen', '\u00a0é\u05d0\u{1F600}\u4e2d'],
+        ],
+      }),
+      options,
+    )!;
+    expect(e.summary.path).toBe(`/p${Array(hidden.length).fill('\uFFFD').join('x')}`);
+    expect(e.requestHeaders).toEqual([
+      ['Host', 'a.test'],
+      ['X\uFFFD', Array(hidden.length).fill('\uFFFD').join('y')],
+      ['X-Seen', '\u00a0é\u05d0\u{1F600}\u4e2d'],
+    ]);
+  });
+
+  it('takes no host with a hidden character from a URL, falling back to the cleaned Host header', () => {
+    const from = (url: string, rawHeaders: [string, string][] = []) =>
+      invalidExchange(event({ method: 'GET', url, rawHeaders }), options)?.summary.host;
+    // As Mockttp gives it: "evil" then an override, so the rest would show reversed, as google.com.
+    expect(from('http://evil\u202emoc.elgoog/p', [['Host', 'evil\u202emoc.elgoog']])).toBe(
+      'evil\uFFFDmoc.elgoog',
+    );
+    expect(from('http://a\u200b.test:abc/p', [['Host', 'h.test']])).toBe('h.test');
+    expect(from('http://a\u00ad.test:abc/p')).toBeUndefined();
+    expect(from('/p', [['Host', 'a\u2066b.test']])).toBe('a\uFFFDb.test');
+    // Visible characters are still a host.
+    expect(from('http://\u05d0.test:abc/p')).toBe('\u05d0.test:abc');
+    expect(from('http://café.test:abc/p')).toBe('café.test:abc');
+    expect(from('/p', [['Host', 'a\u00a0b.test']])).toBeUndefined();
+  });
+
+  it('takes no host from a URL sent with a character URL drops, showing the cleaned Host header', () => {
+    const at = (url: string, rawHeaders: [string, string][] = []) =>
+      invalidExchange(event({ method: 'GET', url, rawHeaders }), options)?.summary;
+    // URL drops these from a host, so the row would read google.com.
+    for (const dropped of ['\u00ad', '\u200b', '\u2060', '\ufe0f', '\u034f']) {
+      const row = at(`http://goo${dropped}gle.com/p?q`, [['Host', `goo${dropped}gle.com`]]);
+      expect(row).toMatchObject({ host: 'goo\uFFFDgle.com', path: '/p?q' });
+      expect(at(`http://goo${dropped}gle.com/p`)).toBeUndefined();
+    }
+    expect(at('http://google.com\u3164.evil.test/p', [['Host', 'google.com\u3164.evil.test']])?.host).toBe(
+      'google.com\uFFFD.evil.test',
+    );
+    // Wherever URL finds the host: after extra slashes or a backslash, or across a tab it removes.
+    for (const url of [
+      'http:///goo\u00adgle.com/p',
+      'http://\\goo\u00adgle.com/p',
+      'http:////\\/goo\u200bgle.com/p',
+      'http:/\t/goo\u00adgle.com/p',
+      'http://goo\tgle.com/p',
+    ]) {
+      expect(at(url, [['Host', 'h.test']])?.host).toBe('h.test');
+      expect(at(url)).toBeUndefined();
+    }
+    // A hidden character in the path: the URL is kept as sent, so its tab isn't dropped but cleaned.
+    expect(at('http://a.test/p\tq')).toMatchObject({ host: 'a.test', path: '/p\uFFFDq' });
+    expect(at('http://a.test/p\u00adq?r\u200bs')).toMatchObject({
+      host: 'a.test',
+      path: '/p\uFFFDq?r\uFFFDs',
+    });
+    // User details aren't the host, and aren't shown: one with a hidden character leaves the host.
+    const withUser = at('http://u\u200b:pw@a.test/p', [['Host', 'h.test']]);
+    expect(withUser).toMatchObject({ host: 'a.test', path: '/p', url: 'http://a.test/p' });
+    // A URL with nothing hidden in it gives its host.
+    expect(at('http://google.com/p', [['Host', 'h.test']])?.host).toBe('google.com');
+    expect(at('http://caf\u00e9.test/p')?.host).toBe('xn--caf-dma.test');
+  });
+
+  it('checks each host it tries on its own, whatever came before', () => {
+    // A host refused for a hidden character doesn't let a later one through, in the next event or
+    // in this one: Mockttp's destination comes from the Host header as sent.
+    const at = (hostname: string, url = '/p') =>
+      invalidExchange(event({ method: 'GET', url, destination: { hostname, port: 80 } }), options);
+    expect(at('aaaaaaaaaaaa\u202e')).toBeUndefined();
+    expect(at('evil\u202emoc.elgoog')).toBeUndefined();
+    expect(at('aaaaaaaaaaaa\u202e', 'http://bbbbbbbbbbbb\u202e:abc/')).toBeUndefined();
+    expect(at('evil\u202emoc.elgoog')).toBeUndefined();
+    // URLs with no headers (nothing cleaned between them): the second would read google.com.
+    const url = (u: string) => invalidExchange(event({ method: 'GET', url: u }), options);
+    expect(url('http://a.test/')?.summary.host).toBe('a.test');
+    expect(url('http://aaaaaaaaaa\u00ad:abc/')).toBeUndefined();
+    expect(url('http://goo\u00adgle.com/p')).toBeUndefined();
+    // And one with nothing hidden is still a host.
+    expect(at('a.test')?.summary.host).toBe('a.test:80');
+  });
+
+  it('keeps the destination only when its hostname could be a host', () => {
+    const at = (hostname: string) =>
+      invalidExchange(
+        event({
+          method: 'GET',
+          url: '/p',
+          rawHeaders: [['Host', 'h.test']],
+          destination: { hostname, port: 80 },
+        }),
+        options,
+      )!;
+    expect(at('evil\u202emoc.elgoog').destination).toBeUndefined();
+    expect(at('a b').destination).toBeUndefined();
+    expect(at('a.test').destination).toEqual({ hostname: 'a.test', port: 80 });
+  });
+
+  it('keeps an HTTP version only when it is one, and says 1.1 otherwise', () => {
+    const version = (httpVersion: unknown) =>
+      invalidExchange(
+        event({ method: 'GET', url: '/p', rawHeaders: [['Host', 'h.test']], httpVersion }),
+        options,
+      )!.summary.httpVersion;
+    expect(version('1.0')).toBe('1.0');
+    expect(version('1.1')).toBe('1.1');
+    expect(version('2')).toBe('2.0');
+    expect(version('2.0')).toBe('2.0');
+    // Whatever followed "HTTP/" in the request line: text after a tab, a control, an override.
+    expect(version('1.1\tevil\u0001')).toBe('1.1');
+    expect(version('9\u202e9')).toBe('1.1');
+    expect(version('1.1 ')).toBe('1.1');
+    expect(version('10.1')).toBe('1.1');
+    expect(version('')).toBe('1.1');
+    expect(version(11)).toBe('1.1');
   });
 
   it('says headers after the first 16 KB of a request too large aren’t shown, however few are left', () => {

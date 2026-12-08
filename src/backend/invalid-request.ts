@@ -10,6 +10,7 @@ import type * as mockttp from 'mockttp';
 import { describeInvalidRequest, type ExchangeFailure } from '../shared/failure';
 import type { ExchangeDetail, ExchangeSource, Header } from '../shared/api';
 import { isLoopbackHost } from './upstream-target';
+import { INVISIBLE } from '../shared/visible';
 
 /** Mockttp's event, with the reason Wirescry's patch adds ("client error reasons"). */
 export type ClientErrorEvent = mockttp.ClientError & { errorMessage?: string };
@@ -26,13 +27,18 @@ export const MAX_HEADER_BYTES = 16 * 1024;
 /** The longest host kept: a DNS name is at most 253 characters, plus a port. */
 const MAX_HOST = 260;
 
-// Control characters (C0, DEL and C1), which a guess at a binary packet is full of. A request Node
-// parsed (refused later by Mockttp) and an HTTP/2 request carry their bytes one to a character, so
-// bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as UTF-8.
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+// Control characters (C0, DEL and C1), which a guess at a binary packet is full of, and the other
+// characters a person doesn't see (INVISIBLE: bidi controls, zero-width characters, soft hyphens,
+// tag characters, separators), which could make a row show something other than what was sent.
+// A request Node parsed (refused later by Mockttp) and an HTTP/2 request carry their bytes one to
+// a character, so bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as
+// UTF-8, so any character can arrive.
+const HIDDEN_SOURCE = `[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE.source}`;
+// Not global: test() on a global regex keeps where it stopped, and the next test starts there.
+const HIDDEN = new RegExp(HIDDEN_SOURCE, 'u');
+const HIDDEN_ALL = new RegExp(HIDDEN_SOURCE, 'gu');
 
-const clean = (text: string): string => text.replace(CONTROL, '\uFFFD');
+const clean = (text: string): string => text.replace(HIDDEN_ALL, '\uFFFD');
 
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
@@ -53,12 +59,12 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
   return { headers, cut: false };
 }
 
-/** A host as sent: without spaces or control characters, of a sensible length. */
+/** A host as sent: without spaces or hidden characters, of a sensible length. */
 function usableHost(host: string | undefined): string | undefined {
-  // Spaces, control characters (C1 too: Mockttp puts a Host header's value in the URL it gives,
-  // uncleaned), or a URL's other parts: not a host.
-  // eslint-disable-next-line no-control-regex
-  if (!host || host.length > MAX_HOST || /[\s\u0000-\u001f\u007f-\u009f/?#@]/.test(host)) return undefined;
+  // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
+  // so a bidi control there could make the row show another host), or a URL's other parts: not a
+  // host. The Host header's own value, cleaned, is tried next.
+  if (!host || host.length > MAX_HOST || /[\s/?#@]/.test(host) || HIDDEN.test(host)) return undefined;
   return host;
 }
 
@@ -87,6 +93,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   let unparsed: { scheme: string; host: string; path: string } | undefined;
   if (/^https?:\/\//i.test(rawUrl)) {
     try {
+      // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), tabs and
+      // newlines anywhere, and extra slashes before the host, so a URL sent with one would show as
+      // another without it. Such a URL is kept as sent, as one that doesn't parse is, and cleaned.
+      if (HIDDEN.test(rawUrl)) throw new Error('hidden characters');
       absolute = new URL(rawUrl);
     } catch {
       // As URL parsers do, a backslash also ends the authority and stands for a slash in the
@@ -130,7 +140,12 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
         ? rawUrl
         : (header(headers, ':path') ?? '/');
   const path = clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
-  const version = typeof request.httpVersion === 'string' ? request.httpVersion : '1.1';
+  // Mockttp gives whatever follows "HTTP/" in the request line, which may be anything: a tab and
+  // text after it would show as part of the protocol.
+  const version =
+    typeof request.httpVersion === 'string' && /^\d(\.\d)?$/.test(request.httpVersion)
+      ? request.httpVersion
+      : '1.1';
   return {
     method,
     protocol,
@@ -235,7 +250,11 @@ export function invalidExchange(
     requestHeaders: parsed.headers,
     ...(answer.responseHeaders ? { responseHeaders: answer.responseHeaders } : {}),
     timing: { startTimestamp: options.startTimestamp },
-    ...(destination && typeof destination.hostname === 'string' && typeof destination.port === 'number'
+    // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable.
+    ...(destination &&
+    typeof destination.hostname === 'string' &&
+    typeof destination.port === 'number' &&
+    usableHost(destination.hostname)
       ? { destination: { hostname: destination.hostname, port: destination.port } }
       : {}),
     ...(typeof remote === 'string' && isLoopbackHost(remote) ? { fromThisComputer: true as const } : {}),
