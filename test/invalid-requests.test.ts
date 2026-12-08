@@ -949,6 +949,16 @@ describe('requests the proxy cannot read', () => {
         })
       ).requestHeaders;
 
+    // What a row of bigHead shows: the headers before the cookie, and nothing of the cookie or after
+    // it, even when Node raised an error again for each later read in the same tick.
+    const expectCutBeforeCookie = async (row: ExchangeSummary) => {
+      const headers = await headersOf(row);
+      expect(headers).toContainEqual(['X-Small', '1']);
+      expect(headers.map(([n]) => n)).not.toContain('Cookie');
+      expect(headers.map(([n]) => n)).not.toContain('X-After');
+      for (const [name] of headers) expect(name.length).toBeLessThan(100);
+    };
+
     it('shows headers too large as 431 when they came in two reads', async () => {
       const head = bigHead('/split-big-two');
       const answer = await rawExchange(backend.proxyPort, [head.slice(0, 10_000), head.slice(10_000)], 50);
@@ -957,10 +967,8 @@ describe('requests the proxy cannot read', () => {
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
       expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
-      const headers = await headersOf(row);
-      expect(headers).toContainEqual(['X-Small', '1']);
       // The cookie was cut part way: it isn't shown cut, as if it were whole.
-      expect(headers.some(([n]) => n === 'Cookie')).toBe(false);
+      await expectCutBeforeCookie(row);
     });
 
     it('shows them when they came in pieces the size of network packets', async () => {
@@ -972,8 +980,9 @@ describe('requests the proxy cannot read', () => {
     });
 
     it('shows no header cut part way, and says they were cut, when many headers came in pieces', async () => {
-      // Every header shown is whole (Node refuses a head once its names and values pass 16 KB, as
-      // Wirescry's own cap counts them), and the row says the rest were cut.
+      // Every header shown is whole, and the row says the rest weren't shown: Node refuses a head
+      // once its request line, names and values pass 16 KB, and the head is given up to its last
+      // whole line, so either note can be the one.
       const many = Array.from(
         { length: 1200 },
         (_, i) => `X-H${String(i).padStart(4, '0')}: ${'v'.repeat(8)}\r\n`,
@@ -982,7 +991,9 @@ describe('requests the proxy cannot read', () => {
       const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 2);
       expect(answer).toMatch(/^HTTP\/1\.1 431/);
       const row = await invalidAt('/split-many');
-      expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+      expect(row.failure!.message).toMatch(
+        /(Only the first 16 KB of its headers are shown|Headers after its first 16 KB aren't shown)\.$/,
+      );
       const headers = (await headersOf(row)).filter(([n]) => n.startsWith('X-H'));
       expect(headers.length).toBeGreaterThan(500);
       expect(headers.length).toBeLessThan(1200);
@@ -1051,6 +1062,55 @@ describe('requests the proxy cannot read', () => {
       inner.destroy();
       const row = await invalidAt('/split-tls-big');
       expect(row).toMatchObject({ method: 'GET', host: `localhost:${securePort}`, status: 431 });
+      await expectCutBeforeCookie(row);
+    });
+
+    it('shows no cookie text as a header when a TLS head too large came in one write', async () => {
+      // One write is three TLS records, read in one tick: Node raises an error for each.
+      const outer = await tunnelThroughProxy(backend.proxyPort, `localhost:${securePort}`);
+      const inner = tls.connect({ socket: outer, servername: 'localhost', rejectUnauthorized: false });
+      await new Promise((resolve) => inner.once('secureConnect', resolve));
+      inner.on('error', () => undefined);
+      let got = '';
+      inner.setEncoding('latin1');
+      inner.on('data', (d: string) => (got += d));
+      inner.write(
+        bigHead('/split-tls-once', `localhost:${securePort}`).replace(
+          `http://localhost:${securePort}/split-tls-once`,
+          '/split-tls-once',
+        ),
+      );
+      await expect.poll(() => got).toMatch(/^HTTP\/1\.1 431/);
+      inner.destroy();
+      const row = await invalidAt('/split-tls-once');
+      expect(row).toMatchObject({ method: 'GET', host: `localhost:${securePort}`, status: 431 });
+      await expectCutBeforeCookie(row);
+    });
+
+    it('shows no cookie text as a header when a plain head over 64 KB came in one write', async () => {
+      const head = bigHead('/split-plain-once').replace('c'.repeat(40_000), 'c'.repeat(150_000));
+      const answer = await rawExchange(backend.proxyPort, [head], 50);
+      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const row = await invalidAt('/split-plain-once');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
+      await expectCutBeforeCookie(row);
+    });
+
+    it('says only that headers after 16 KB aren\u2019t shown when a long URL made the head too large', async () => {
+      // Node counts the request line toward its 16 KB too: every header here is shown.
+      const p = `/split-long-url-${'u'.repeat(12_000)}`;
+      const head = `GET http://${target()}${p} HTTP/1.1\r\nHost: ${target()}\r\nX-A: ${'a'.repeat(5000)}\r\nX-B: 1\r\n\r\n`;
+      const answer = await rawExchange(backend.proxyPort, [head], 50);
+      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const row = await invalidAt('/split-long-url-');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
+      expect(row.failure!.message).toMatch(/Headers after its first 16 KB aren't shown\.$/);
+      expect(row.failure!.message).not.toContain('Only the first 16 KB');
+      expect(await headersOf(row)).toEqual([
+        ['Host', target()],
+        ['X-A', 'a'.repeat(5000)],
+        ['X-B', '1'],
+      ]);
     });
 
     it('shows one in plain HTTP inside a tunnel the same connection opened', async () => {

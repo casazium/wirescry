@@ -210,7 +210,8 @@ export const WHOLE_HEAD_HELPER = `
 // still arriving stops it. A socket that becomes a tunnel or a WebSocket is let go at once: a
 // 'data' listener left on it would take the bytes httpolyglot sniffs next (a TLS handshake).
 const wirescryHead = Symbol('wirescry-head');
-// Node refuses a head over 16 KB, so it fails within one chunk after that; this bounds the rest.
+// Node refuses a head over 16 KB, so it fails within one chunk after that. This bounds what it
+// neither counts nor refuses (line breaks before a request line) to this plus one chunk.
 const WIRESCRY_HEAD_LIMIT = 80 * 1024;
 function wirescryKeepHeads(httpServer) {
     if (!httpServer)
@@ -218,7 +219,7 @@ function wirescryKeepHeads(httpServer) {
     httpServer.on('connection', (socket) => {
         let state = socket[wirescryHead];
         if (!state) {
-            state = socket[wirescryHead] = { chunks: [], bytes: 0, open: true, inFlight: 0, listening: false };
+            state = socket[wirescryHead] = { chunks: [], bytes: 0, open: true, inFlight: 0, listening: false, given: undefined };
             state.onData = (data) => {
                 if (!state.open)
                     return;
@@ -237,6 +238,7 @@ function wirescryKeepHeads(httpServer) {
         state.bytes = 0;
         state.open = true;
         state.inFlight = 0;
+        state.given = undefined;
         if (!state.listening) {
             // Before Node's own listener, so the chunk Node refuses is already kept.
             socket.prependListener('data', state.onData);
@@ -280,6 +282,13 @@ function wirescryKeepHeads(httpServer) {
         const state = socket?.[wirescryHead];
         if (!state)
             return;
+        // Node raises an error again for each later chunk read in the same tick (TLS records, a
+        // plain head over 64 KB). Mockttp appends a packet that differs from the first one, so those
+        // get the head already given, which Mockttp then leaves alone.
+        if (state.given) {
+            error.rawPacket = state.given;
+            return;
+        }
         const chunks = state.chunks;
         state.chunks = [];
         state.bytes = 0;
@@ -298,6 +307,7 @@ function wirescryKeepHeads(httpServer) {
                 packet = packet.subarray(0, end + 2);
         }
         error.rawPacket = packet;
+        state.given = packet;
     });
 }
 `;

@@ -1,6 +1,7 @@
 import net from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getLocal, type Mockttp } from 'mockttp';
+import { startUpstreamOnPickedPort } from './helpers';
 
 // Wirescry patches Mockttp (scripts/patch-mockttp.mjs, "whole heads for client errors") to keep an
 // HTTP/1 request head's chunks until the head is complete, so a client error has all of it. These
@@ -30,7 +31,7 @@ describe("Mockttp's HTTP/1 server, patched to keep whole heads", () => {
 
   beforeAll(async () => {
     server = getLocal();
-    await server.start();
+    await startUpstreamOnPickedPort(server);
     await server.forAnyRequest().thenReply(200, 'ok');
     const internal = (server as unknown as { server: { _httpServer: import('node:http').Server } }).server;
     internal._httpServer.on('connection', (socket: net.Socket) => sockets.push(socket));
@@ -117,17 +118,28 @@ describe("Mockttp's HTTP/1 server, patched to keep whole heads", () => {
     c.client.destroy();
   });
 
-  it('stops at its limit', async () => {
+  it('stops at its limit for line breaks Node neither counts nor refuses, and starts again after', async () => {
     const c = await open();
-    c.client.write('GET /long HTTP/1.1\r\nHost: a.test\r\n');
+    c.client.write('GET /first HTTP/1.1\r\nHost: a.test\r\n\r\n');
     const socket = await c.server();
-    // Header lines Node accepts until 16 KB, then refuses: far more than the limit in all.
-    for (let i = 0; i < 40 && !c.client.destroyed; i++) {
-      c.client.write(`X-${i}: ${'v'.repeat(4000)}\r\n`);
-      await wait(5);
+    await expect.poll(() => c.answer()).toMatch(/^HTTP\/1\.1 200/);
+    await expect.poll(() => stateOf(socket)?.open).toBe(true);
+    // Node skips line breaks before a request line: 300 KB of them raise no error.
+    for (let i = 0; i < 60; i++) {
+      c.client.write('\r\n'.repeat(2500));
+      await wait(2);
     }
     await wait(100);
-    expect(stateOf(socket)!.bytes).toBeLessThanOrEqual(80 * 1024 + 8000);
+    const state = stateOf(socket)!;
+    expect(state.open).toBe(false);
+    expect(state.bytes).toBeGreaterThan(80 * 1024);
+    expect(state.bytes).toBeLessThanOrEqual(80 * 1024 + 64 * 1024);
+    expect(c.client.destroyed).toBe(false);
+    // The next request is answered, and the state starts again after it.
+    c.client.write('GET /second HTTP/1.1\r\nHost: a.test\r\n\r\n');
+    await expect.poll(() => c.answer().match(/HTTP\/1\.1 200/g)?.length).toBe(2);
+    await expect.poll(() => stateOf(socket)?.open).toBe(true);
+    expect(stateOf(socket)!.bytes).toBe(0);
     c.client.destroy();
   });
 
