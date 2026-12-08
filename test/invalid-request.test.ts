@@ -126,7 +126,7 @@ describe('describing a request the proxy could not read', () => {
     ).toBe(
       "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: a\uFFFDb\uFFFDc\uFFFDd\uFFFDe).",
     );
-    // The neighbours stay: ~ (U+007E), no-break space (U+00A0), ¡ (U+00A1), é, and a C1-looking pair in UTF-16.
+    // The neighbours stay: ~ (U+007E), no-break space (U+00A0), ¡ (U+00A1), é, and ƀ (U+0180, low byte 0x80).
     expect(describeInvalidRequest('PREPROCESSING_FAILED', 'Invalid port: ~\u00a0\u00a1é\u0180').message).toBe(
       "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: ~\u00a0\u00a1é\u0180).",
     );
@@ -501,6 +501,7 @@ describe('reading a client-error event', () => {
     expect(from('http://a\u009f.test:abc/p')).toBeUndefined();
     // Either side of C1 is still a host.
     expect(from('http://a~b.test:abc/p')).toBe('a~b.test:abc');
+    expect(from('http://a\u00a1.test:abc/p')).toBe('a\u00a1.test:abc');
     expect(from('http://caf\u00e9.test:abc/p')).toBe('caf\u00e9.test:abc');
   });
 

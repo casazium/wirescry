@@ -26,8 +26,9 @@ export const MAX_HEADER_BYTES = 16 * 1024;
 /** The longest host kept: a DNS name is at most 253 characters, plus a port. */
 const MAX_HOST = 260;
 
-// Control characters (C0, DEL and C1), which a guess at a binary packet is full of. Node reads
-// header bytes one to a character, so bytes 0x80 to 0x9F there arrive as C1 controls.
+// Control characters (C0, DEL and C1), which a guess at a binary packet is full of. A request Node
+// parsed (refused later by Mockttp) and an HTTP/2 request carry their bytes one to a character, so
+// bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as UTF-8.
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
 
