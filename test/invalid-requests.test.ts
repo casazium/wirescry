@@ -28,17 +28,25 @@ import {
 
 type Client = Awaited<ReturnType<typeof apiClient>>;
 
-/** Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back. */
-function rawExchange(port: number, chunks: (string | Buffer)[], gapMs = 150): Promise<string> {
+/**
+ * Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back.
+ * With `stopOnAnswer`, writes nothing more once anything has come back.
+ */
+function rawExchange(
+  port: number,
+  chunks: (string | Buffer)[],
+  gapMs = 150,
+  stopOnAnswer = false,
+): Promise<string> {
   return new Promise((resolve) => {
+    let answer = '';
     const socket = net.connect(port, '127.0.0.1', async () => {
       for (const chunk of chunks) {
-        if (socket.destroyed) break;
+        if (socket.destroyed || (stopOnAnswer && answer)) break;
         socket.write(chunk);
         await new Promise((r) => setTimeout(r, gapMs));
       }
     });
-    let answer = '';
     socket.setEncoding('latin1');
     socket.on('data', (data: string) => (answer += data));
     socket.on('error', () => undefined);
@@ -971,9 +979,18 @@ describe('requests the proxy cannot read', () => {
       await expectCutBeforeCookie(row);
     });
 
+    // A client still sending once the head was refused: Windows resets a connection closed with
+    // bytes unread, and the client can lose the answer then. The row has the status Mockttp sent.
+    const refusedPartWay = /^(HTTP\/1\.1 431|$)/;
+
     it('shows them when they came in pieces the size of network packets', async () => {
-      const answer = await rawExchange(backend.proxyPort, pieces(bigHead('/split-big-packets'), 1460), 5);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(
+        backend.proxyPort,
+        pieces(bigHead('/split-big-packets'), 1460),
+        5,
+        true,
+      );
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-big-packets');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(await headersOf(row)).toContainEqual(['X-Small', '1']);
@@ -988,9 +1005,10 @@ describe('requests the proxy cannot read', () => {
         (_, i) => `X-H${String(i).padStart(4, '0')}: ${'v'.repeat(8)}\r\n`,
       ).join('');
       const head = `GET http://${target()}/split-many HTTP/1.1\r\nHost: ${target()}\r\n${many}\r\n`;
-      const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 2);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 2, true);
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-many');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure!.message).toMatch(
         /(Only the first 16 KB of its headers are shown|Headers after its first 16 KB aren't shown)\.$/,
       );
