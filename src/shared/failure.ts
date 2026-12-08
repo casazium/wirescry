@@ -116,6 +116,23 @@ export function describePartialFailure(code: string, target: string, detail?: st
   };
 }
 
+/**
+ * A request still waiting for its response on an HTTP/1 connection that Wirescry closed, because
+ * what the client sent after it on that connection couldn't be read (Node answers that with 400 or
+ * 431 and closes the connection). Not the client closing it. `partial`: the response had started.
+ */
+export function describeClosedAfterInvalid(partial: boolean): ExchangeFailure {
+  const why = "what the client sent after this request, on the same connection, couldn't be read";
+  return {
+    kind: 'other',
+    code: 'CLOSED_AFTER_INVALID',
+    message: partial
+      ? `Wirescry closed the connection part way through the response: ${why}.`
+      : `Wirescry closed the connection before the response arrived: ${why}.`,
+    ...(partial ? { partial: true } : {}),
+  };
+}
+
 /** Reads the error code from Mockttp's `passthrough-error:CODE` tag, if present. */
 export function upstreamErrorCode(tags: readonly string[]): string | undefined {
   return tags.find((t) => t.startsWith('passthrough-error:'))?.slice('passthrough-error:'.length);

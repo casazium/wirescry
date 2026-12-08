@@ -11,7 +11,13 @@ import {
 } from '../src/backend/invalid-request';
 import { upstreamTargetOf } from '../src/backend/upstream-target';
 import type { ExchangeSummary } from '../src/shared/api';
-import { describeFailure, describeInvalidRequest, FAILURE_LABELS, MAX_QUOTED } from '../src/shared/failure';
+import {
+  describeClosedAfterInvalid,
+  describeFailure,
+  describeInvalidRequest,
+  FAILURE_LABELS,
+  MAX_QUOTED,
+} from '../src/shared/failure';
 import { compileQuery } from '../src/shared/query';
 
 /** A client-error event as Mockttp sends one, with only the fields given. */
@@ -154,6 +160,29 @@ describe('describing a request the proxy could not read', () => {
     ).toBe(
       `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (${long.slice(0, MAX_QUOTED)}…). Only the first 16 KB of its headers are shown.`,
     );
+  });
+
+  it('says Wirescry, not the client, closed a request waiting on a connection a bad request closed', () => {
+    expect(describeClosedAfterInvalid(false)).toEqual({
+      kind: 'other',
+      code: 'CLOSED_AFTER_INVALID',
+      message:
+        "Wirescry closed the connection before the response arrived: what the client sent after this request, on the same connection, couldn't be read.",
+    });
+    expect(describeClosedAfterInvalid(true)).toEqual({
+      kind: 'other',
+      code: 'CLOSED_AFTER_INVALID',
+      partial: true,
+      message:
+        "Wirescry closed the connection part way through the response: what the client sent after this request, on the same connection, couldn't be read.",
+    });
+    // Not "Closed" (the client gave up) nor "Invalid" (the request itself was fine).
+    expect(FAILURE_LABELS[describeClosedAfterInvalid(false).kind]).toBe('Failed');
+    const row = { id: 'w', failure: describeClosedAfterInvalid(false) } as unknown as ExchangeSummary;
+    expect(compileQuery('failure=client-closed').matches(row)).toBe(false);
+    expect(compileQuery('failure=invalid').matches(row)).toBe(false);
+    expect(compileQuery('failure=CLOSED_AFTER_INVALID').matches(row)).toBe(true);
+    expect(compileQuery('failure=other').matches(row)).toBe(true);
   });
 
   it("still reads Node's own check of a very long URL, quoting only the problem", () => {
