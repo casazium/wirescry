@@ -10,6 +10,7 @@ import type * as mockttp from 'mockttp';
 import { describeInvalidRequest, type ExchangeFailure } from '../shared/failure';
 import type { ExchangeDetail, ExchangeSource, Header } from '../shared/api';
 import { isLoopbackHost } from './upstream-target';
+import { INVISIBLE } from '../shared/visible';
 
 /** Mockttp's event, with the reason Wirescry's patch adds ("client error reasons"). */
 export type ClientErrorEvent = mockttp.ClientError & { errorMessage?: string };
@@ -26,13 +27,17 @@ export const MAX_HEADER_BYTES = 16 * 1024;
 /** The longest host kept: a DNS name is at most 253 characters, plus a port. */
 const MAX_HOST = 260;
 
-// Control characters (C0, DEL and C1), which a guess at a binary packet is full of. A request Node
-// parsed (refused later by Mockttp) and an HTTP/2 request carry their bytes one to a character, so
-// bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as UTF-8.
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+// Control characters (C0, DEL and C1), which a guess at a binary packet is full of, and the other
+// characters a person doesn't see (INVISIBLE: bidi controls, zero-width characters, soft hyphens,
+// tag characters, separators), which could make a row show something other than what was sent.
+// A request Node parsed (refused later by Mockttp) and an HTTP/2 request carry their bytes one to
+// a character, so bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as
+// UTF-8, so any character can arrive.
+const HIDDEN_SOURCE = `[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE.source}`;
+const HIDDEN = new RegExp(HIDDEN_SOURCE, 'u');
+const HIDDEN_ALL = new RegExp(HIDDEN_SOURCE, 'gu');
 
-const clean = (text: string): string => text.replace(CONTROL, '\uFFFD');
+const clean = (text: string): string => text.replace(HIDDEN_ALL, '\uFFFD');
 
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
@@ -53,12 +58,12 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
   return { headers, cut: false };
 }
 
-/** A host as sent: without spaces or control characters, of a sensible length. */
+/** A host as sent: without spaces or hidden characters, of a sensible length. */
 function usableHost(host: string | undefined): string | undefined {
-  // Spaces, control characters (C1 too: Mockttp puts a Host header's value in the URL it gives,
-  // uncleaned), or a URL's other parts: not a host.
-  // eslint-disable-next-line no-control-regex
-  if (!host || host.length > MAX_HOST || /[\s\u0000-\u001f\u007f-\u009f/?#@]/.test(host)) return undefined;
+  // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
+  // so a bidi control there could make the row show another host), or a URL's other parts: not a
+  // host. The Host header's own value, cleaned, is tried next.
+  if (!host || host.length > MAX_HOST || /[\s/?#@]/.test(host) || HIDDEN.test(host)) return undefined;
   return host;
 }
 

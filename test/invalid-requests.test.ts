@@ -881,6 +881,51 @@ describe('requests the proxy cannot read', () => {
     );
   });
 
+  it('replaces characters a person does not see in the headers and host, so a row shows what was sent', async () => {
+    // Mockttp's guess reads header values as UTF-8, so any character can arrive in them, and it
+    // puts the Host header's value in the URL it gives.
+    const utf8 = (text: string) => Buffer.from(text, 'utf8');
+    const hidden = '\u202e\u200b\u00ad\u2066\u200d\u{E0041}\ufeff\u061c\u2028';
+    const answer = await rawExchange(backend.proxyPort, [
+      utf8(
+        `GET http://${target()}/hidden-headers HTTP/1.1\r\nHost: ${target()}\r\nX-Hidden: a${hidden}b\r\nX-Seen: v\u00a0é\u05d0\u{1F600}\u4e2d\r\nBad Header: x\r\n\r\n`,
+      ),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/hidden-headers');
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.requestHeaders).toContainEqual(['X-Hidden', `a${'\uFFFD'.repeat(9)}b`]);
+    expect(detail.requestHeaders).toContainEqual(['X-Seen', 'v\u00a0é\u05d0\u{1F600}\u4e2d']);
+
+    // "evil" and an override: the rest would show reversed, so the row would read evilgoogle.com.
+    const spoof = await rawExchange(backend.proxyPort, [
+      utf8('GET /hidden-host HTTP/1.1\r\nHost: evil\u202emoc.elgoog\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(spoof).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/hidden-host')).host).toBe('evil\uFFFDmoc.elgoog');
+
+    const absolute = await rawExchange(backend.proxyPort, [
+      utf8(
+        'GET http://a\u200bb.test/hidden-absolute HTTP/1.1\r\nHost: a\u200bb.test\r\nBad Header: x\r\n\r\n',
+      ),
+    ]);
+    expect(absolute).toMatch(/^HTTP\/1\.1 400/);
+    expect(await invalidAt('/hidden-absolute')).toMatchObject({
+      host: 'a\uFFFDb.test',
+      path: '/hidden-absolute',
+    });
+
+    // A visible host outside ASCII is still a row's host: Mockttp's URL gives it as punycode.
+    const visibleHost = await rawExchange(backend.proxyPort, [
+      utf8('GET /visible-host HTTP/1.1\r\nHost: café.test\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(visibleHost).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/visible-host')).host).toBe('xn--caf-dma.test');
+  });
+
   it('replaces a lone byte 0x80 to 0x9F in a request Node parsed, where it arrives as a C1 control', async () => {
     // Node parses this one; Mockttp refuses its port and reports Node's request, one byte to a character.
     const answer = await rawExchange(backend.proxyPort, [
