@@ -192,9 +192,9 @@ const UNROUTABLE = new Set(['PREPROCESSING_FAILED', 'ERR_INVALID_URL']);
  */
 export const MAX_QUOTED = 200;
 
-// Control characters (C0 and DEL), as Traffic replaces them in an Invalid row's path and headers.
+// Control characters (C0, DEL and C1), as Traffic replaces them in an Invalid row's path and headers.
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
 
 /** An error's text as it may be shown: control characters replaced, cut (with "…") if too long. */
 function quotable(text: string): string {

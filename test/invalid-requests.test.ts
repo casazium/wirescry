@@ -836,6 +836,41 @@ describe('requests the proxy cannot read', () => {
     );
   });
 
+  it('replaces C1 controls (U+0080 to U+009F, sent as UTF-8) in the headers, host and reason', async () => {
+    // Node reads header values as UTF-8, so a C1 control arrives only as its two UTF-8 bytes; a
+    // lone byte 0x80 to 0x9F is already U+FFFD. The request line keeps only 7 bits of each byte.
+    const utf8 = (text: string) => Buffer.from(text, 'utf8');
+    const answer = await rawExchange(backend.proxyPort, [
+      utf8(
+        `GET http://${target()}/c1-headers HTTP/1.1\r\nHost: ${target()}\r\nX-C1: a\u0080b\u0085c\u009fd~e\u00a0f\u00e9g\r\nBad Header: x\r\n\r\n`,
+      ),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/c1-headers');
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    // The C1 bytes are replaced; ~, the no-break space and é either side of them are kept.
+    expect(detail.requestHeaders).toContainEqual(['X-C1', 'a\uFFFDb\uFFFDc\uFFFDd~e\u00a0f\u00e9g']);
+
+    const host = await rawExchange(backend.proxyPort, [
+      utf8('GET /c1-host HTTP/1.1\r\nHost: a\u0085.test\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(host).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/c1-host')).host).toBe('a\uFFFD.test');
+
+    const port = await rawExchange(backend.proxyPort, [
+      utf8('GET /c1-port HTTP/1.1\r\nHost: a:x\u0085y\u009f\u00e9\r\n\r\n'),
+    ]);
+    expect(port).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/c1-port')).failure!.message).toBe(
+      // Mockttp quotes the port one byte to a character: é's two bytes as Ã©, and each C1 control's
+      // as Â and the control, which is replaced.
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\u00c2\uFFFDy\u00c2\uFFFD\u00c3\u00a9).",
+    );
+  });
+
   it('records nothing while recording is paused, and again once it resumes', async () => {
     await client.send({ command: 'setPaused', paused: true });
     try {

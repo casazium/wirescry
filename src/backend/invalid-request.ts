@@ -26,9 +26,10 @@ export const MAX_HEADER_BYTES = 16 * 1024;
 /** The longest host kept: a DNS name is at most 253 characters, plus a port. */
 const MAX_HOST = 260;
 
-// Control characters (C0 and DEL), which a guess at a binary packet is full of.
+// Control characters (C0, DEL and C1), which a guess at a binary packet is full of. Node reads
+// header bytes one to a character, so bytes 0x80 to 0x9F there arrive as C1 controls.
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
 
 const clean = (text: string): string => text.replace(CONTROL, '\uFFFD');
 
@@ -53,9 +54,10 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
 
 /** A host as sent: without spaces or control characters, of a sensible length. */
 function usableHost(host: string | undefined): string | undefined {
-  // Spaces, control characters, or a URL's other parts: not a host.
+  // Spaces, control characters (C1 too: Mockttp puts a Host header's value in the URL it gives,
+  // uncleaned), or a URL's other parts: not a host.
   // eslint-disable-next-line no-control-regex
-  if (!host || host.length > MAX_HOST || /[\s\u0000-\u001f\u007f/?#@]/.test(host)) return undefined;
+  if (!host || host.length > MAX_HOST || /[\s\u0000-\u001f\u007f-\u009f/?#@]/.test(host)) return undefined;
   return host;
 }
 
