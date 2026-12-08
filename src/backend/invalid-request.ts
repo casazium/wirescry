@@ -34,6 +34,7 @@ const MAX_HOST = 260;
 // a character, so bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as
 // UTF-8, so any character can arrive.
 const HIDDEN_SOURCE = `[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE.source}`;
+// Not global: test() on a global regex keeps where it stopped, and the next test starts there.
 const HIDDEN = new RegExp(HIDDEN_SOURCE, 'u');
 const HIDDEN_ALL = new RegExp(HIDDEN_SOURCE, 'gu');
 
@@ -107,10 +108,14 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
       }
     }
   }
+  // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), so a host
+  // sent with one would show as another without them: only the cleaned Host header is used then.
+  const authority = /^https?:\/\/([^/\\?#]*)/i.exec(rawUrl)?.[1];
+  const urlHost =
+    authority !== undefined && HIDDEN.test(authority) ? undefined : (absolute?.host ?? unparsed?.host);
   const destination = request.destination;
   const host =
-    usableHost(absolute?.host) ??
-    usableHost(unparsed?.host) ??
+    usableHost(urlHost) ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
     (destination && typeof destination.hostname === 'string'
@@ -135,7 +140,12 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
         ? rawUrl
         : (header(headers, ':path') ?? '/');
   const path = clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
-  const version = typeof request.httpVersion === 'string' ? request.httpVersion : '1.1';
+  // Mockttp gives whatever follows "HTTP/" in the request line, which may be anything: a tab and
+  // text after it would show as part of the protocol.
+  const version =
+    typeof request.httpVersion === 'string' && /^\d(\.\d)?$/.test(request.httpVersion)
+      ? request.httpVersion
+      : '1.1';
   return {
     method,
     protocol,
@@ -240,7 +250,11 @@ export function invalidExchange(
     requestHeaders: parsed.headers,
     ...(answer.responseHeaders ? { responseHeaders: answer.responseHeaders } : {}),
     timing: { startTimestamp: options.startTimestamp },
-    ...(destination && typeof destination.hostname === 'string' && typeof destination.port === 'number'
+    // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable.
+    ...(destination &&
+    typeof destination.hostname === 'string' &&
+    typeof destination.port === 'number' &&
+    usableHost(destination.hostname)
       ? { destination: { hostname: destination.hostname, port: destination.port } }
       : {}),
     ...(typeof remote === 'string' && isLoopbackHost(remote) ? { fromThisComputer: true as const } : {}),

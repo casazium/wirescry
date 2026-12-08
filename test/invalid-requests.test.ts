@@ -905,7 +905,16 @@ describe('requests the proxy cannot read', () => {
       utf8('GET /hidden-host HTTP/1.1\r\nHost: evil\u202emoc.elgoog\r\nBad Header: x\r\n\r\n'),
     ]);
     expect(spoof).toMatch(/^HTTP\/1\.1 400/);
-    expect((await invalidAt('/hidden-host')).host).toBe('evil\uFFFDmoc.elgoog');
+    const spoofed = await invalidAt('/hidden-host');
+    expect(spoofed).toMatchObject({
+      host: 'evil\uFFFDmoc.elgoog',
+      url: 'http://evil\uFFFDmoc.elgoog/hidden-host',
+    });
+    const spoofedDetail = await client.send<{ destination?: unknown }>({
+      command: 'getExchange',
+      exchangeId: spoofed.id,
+    });
+    expect(spoofedDetail.destination).toBeUndefined();
 
     const absolute = await rawExchange(backend.proxyPort, [
       utf8(

@@ -557,6 +557,8 @@ describe('reading a client-error event', () => {
       '\u2028', // line separator
       '\u{E0041}', // tag character
       '\ue000', // private use
+      '\ufe0f', // variation selector (as in an emoji): ignorable only
+      '\u3164', // Hangul filler: ignorable only
     ];
     const e = invalidExchange(
       event({
@@ -592,6 +594,73 @@ describe('reading a client-error event', () => {
     expect(from('http://\u05d0.test:abc/p')).toBe('\u05d0.test:abc');
     expect(from('http://café.test:abc/p')).toBe('café.test:abc');
     expect(from('/p', [['Host', 'a\u00a0b.test']])).toBeUndefined();
+  });
+
+  it('takes no host from a URL sent with a character URL drops, showing the cleaned Host header', () => {
+    const at = (url: string, rawHeaders: [string, string][] = []) =>
+      invalidExchange(event({ method: 'GET', url, rawHeaders }), options)?.summary;
+    // URL drops these from a host, so the row would read google.com.
+    for (const dropped of ['\u00ad', '\u200b', '\u2060', '\ufe0f', '\u034f']) {
+      const row = at(`http://goo${dropped}gle.com/p?q`, [['Host', `goo${dropped}gle.com`]]);
+      expect(row).toMatchObject({ host: 'goo\uFFFDgle.com', path: '/p?q' });
+      expect(at(`http://goo${dropped}gle.com/p`)).toBeUndefined();
+    }
+    expect(at('http://google.com\u3164.evil.test/p', [['Host', 'google.com\u3164.evil.test']])?.host).toBe(
+      'google.com\uFFFD.evil.test',
+    );
+    // In the user details too, which aren't the host but are part of what was sent.
+    expect(at('http://u\u200b@a.test/p', [['Host', 'h.test']])?.host).toBe('h.test');
+    // A URL with nothing hidden in it gives its host.
+    expect(at('http://google.com/p', [['Host', 'h.test']])?.host).toBe('google.com');
+    expect(at('http://caf\u00e9.test/p')?.host).toBe('xn--caf-dma.test');
+  });
+
+  it('checks each host it tries on its own, whatever came before', () => {
+    // A host refused for a hidden character doesn't let a later one through, in the next event or
+    // in this one: Mockttp's destination comes from the Host header as sent.
+    const at = (hostname: string, url = '/p') =>
+      invalidExchange(event({ method: 'GET', url, destination: { hostname, port: 80 } }), options);
+    expect(at('aaaaaaaaaaaa\u202e')).toBeUndefined();
+    expect(at('evil\u202emoc.elgoog')).toBeUndefined();
+    expect(at('aaaaaaaaaaaa\u202e', 'http://bbbbbbbbbbbb\u202e:abc/')).toBeUndefined();
+    expect(at('evil\u202emoc.elgoog')).toBeUndefined();
+    // And one with nothing hidden is still a host.
+    expect(at('a.test')?.summary.host).toBe('a.test:80');
+  });
+
+  it('keeps the destination only when its hostname could be a host', () => {
+    const at = (hostname: string) =>
+      invalidExchange(
+        event({
+          method: 'GET',
+          url: '/p',
+          rawHeaders: [['Host', 'h.test']],
+          destination: { hostname, port: 80 },
+        }),
+        options,
+      )!;
+    expect(at('evil\u202emoc.elgoog').destination).toBeUndefined();
+    expect(at('a b').destination).toBeUndefined();
+    expect(at('a.test').destination).toEqual({ hostname: 'a.test', port: 80 });
+  });
+
+  it('keeps an HTTP version only when it is one, and says 1.1 otherwise', () => {
+    const version = (httpVersion: unknown) =>
+      invalidExchange(
+        event({ method: 'GET', url: '/p', rawHeaders: [['Host', 'h.test']], httpVersion }),
+        options,
+      )!.summary.httpVersion;
+    expect(version('1.0')).toBe('1.0');
+    expect(version('1.1')).toBe('1.1');
+    expect(version('2')).toBe('2.0');
+    expect(version('2.0')).toBe('2.0');
+    // Whatever followed "HTTP/" in the request line: text after a tab, a control, an override.
+    expect(version('1.1\tevil\u0001')).toBe('1.1');
+    expect(version('9\u202e9')).toBe('1.1');
+    expect(version('1.1 ')).toBe('1.1');
+    expect(version('10.1')).toBe('1.1');
+    expect(version('')).toBe('1.1');
+    expect(version(11)).toBe('1.1');
   });
 
   it('says headers after the first 16 KB of a request too large aren’t shown, however few are left', () => {
