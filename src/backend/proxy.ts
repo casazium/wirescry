@@ -12,6 +12,7 @@ import {
   describeBlocked,
   describeFailure,
   describePartialFailure,
+  describeClosedAfterInvalid,
   describeRuleEnded,
   upstreamErrorCode,
 } from '../shared/failure';
@@ -679,6 +680,10 @@ async function startListener(
   // Exchanges found invalid that way: what the client was answered, put back once the 'abort' or
   // 'response' that follows has been recorded (those would say the client closed, or a 400 failed).
   const invalidated = new Map<string, InvalidAnswer>();
+  // Exchanges still waiting for their response on an HTTP/1 connection when what came after them
+  // on it couldn't be read: Node closes that connection, so their end isn't the client leaving.
+  // Cleared when they end; the timer is only in case an end never comes.
+  const closedAfterInvalid = new Set<string>();
   const showInvalid = (id: string, answer: InvalidAnswer): void => {
     update(id, (existing) => ({
       ...existing,
@@ -944,7 +949,9 @@ async function startListener(
         ...existing,
         summary: {
           ...existing.summary,
-          failure: describeFailure('CLIENT_CLOSED', existing.summary.host, upstream?.message),
+          failure: closedAfterInvalid.has(res.id)
+            ? describeClosedAfterInvalid(false)
+            : describeFailure('CLIENT_CLOSED', existing.summary.host, upstream?.message),
           status: undefined,
           statusMessage: undefined,
           contentType: undefined,
@@ -1064,6 +1071,7 @@ async function startListener(
       sentHeads.delete(req.id);
       clientGone.delete(req.id);
     }, 5000).unref();
+    const closedByWirescry = closedAfterInvalid.has(req.id);
     update(req.id, (existing) => {
       const rule = handledBy(req.matchedRuleId) ?? existing.summary.handledBy;
       const ruleEnded = !!rule && !!options.ruleEndsWithoutResponse?.(req.matchedRuleId);
@@ -1094,9 +1102,11 @@ async function startListener(
               ? // A close or timeout rule ends here too; say so instead of "client closed".
                 ruleEnded
                 ? describeRuleEnded(rule!.label)
-                : partial
-                  ? describePartialFailure('CLIENT_CLOSED', existing.summary.host, req.error?.message)
-                  : describeFailure('CLIENT_CLOSED', existing.summary.host, req.error?.message)
+                : closedByWirescry
+                  ? describeClosedAfterInvalid(partial)
+                  : partial
+                    ? describePartialFailure('CLIENT_CLOSED', existing.summary.host, req.error?.message)
+                    : describeFailure('CLIENT_CLOSED', existing.summary.host, req.error?.message)
               : partial
                 ? describePartialFailure(upstream.code, existing.summary.host, upstream.message)
                 : describeFailure(upstream.code, existing.summary.host, upstream.message),
@@ -1133,6 +1143,7 @@ async function startListener(
   // the client error was some other request's (over HTTP/2, another stream of the connection).
   const settled = (id: string, aborted: boolean): void => {
     forgetConnection(id);
+    closedAfterInvalid.delete(id);
     const answer = invalidated.get(id);
     if (!answer) return;
     invalidated.delete(id);
@@ -1147,6 +1158,16 @@ async function startListener(
       const { remoteIpAddress, remotePort } = event.request ?? {};
       const key =
         remoteIpAddress && remotePort !== undefined ? `${remoteIpAddress}:${remotePort}` : undefined;
+      // Over HTTP/1, Node answers a request it can't read and closes the connection, so whatever
+      // was still waiting for its response on it ends too: not because the client left. (Over
+      // HTTP/2 only the bad stream ends; Mockttp gives no port for those, so there's no key anyway.)
+      const http2 = event.request?.httpVersion === '2' || event.request?.httpVersion === '2.0';
+      if (key !== undefined && !http2) {
+        for (const id of received.get(key) ?? []) {
+          closedAfterInvalid.add(id);
+          setTimeout(() => closedAfterInvalid.delete(id), 60_000).unref();
+        }
+      }
       const parsed = parseClientError(event);
       // Mockttp guesses at the request from the start of the packet, which can be an earlier
       // request's own head: the same method and path as an exchange already shown.

@@ -384,6 +384,109 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure?.kind).not.toBe('invalid');
   });
 
+  describe('a request still waiting when a bad one closes its connection', () => {
+    const closedBefore =
+      "Wirescry closed the connection before the response arrived: what the client sent after this request, on the same connection, couldn't be read.";
+    const failureOf = (p: string) => latestExchange(client.messages, (e) => e.path === p)?.failure;
+
+    it('says Wirescry closed it, not the client, when a bad request follows', async () => {
+      await rawExchange(backend.proxyPort, [
+        `GET http://${target()}/slow-closed-1 HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+        `GET http://${target()}/closer-1 HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+      ]);
+      await invalidAt('/closer-1');
+      await expect.poll(() => failureOf('/slow-closed-1')?.code).toBe('CLOSED_AFTER_INVALID');
+      expect(failureOf('/slow-closed-1')).toEqual({
+        kind: 'other',
+        code: 'CLOSED_AFTER_INVALID',
+        message: closedBefore,
+      });
+      expect(seen).toContain('GET /slow-closed-1');
+    });
+
+    it('says so when what follows gets no row of its own: bytes that are not HTTP, or a repeat', async () => {
+      await rawExchange(backend.proxyPort, [
+        `GET http://${target()}/slow-closed-2 HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+        'JUNK JUNK\r\n\r\n',
+      ]);
+      const repeat = `GET http://${target()}/slow-closed-3 HTTP/1.1\r\nHost: ${target()}\r\n`;
+      await rawExchange(backend.proxyPort, [`${repeat}\r\n`, `${repeat}Bad Header: x\r\n\r\n`]);
+      for (const p of ['/slow-closed-2', '/slow-closed-3']) {
+        await expect.poll(() => failureOf(p)?.code).toBe('CLOSED_AFTER_INVALID');
+        expect(failureOf(p)!.message).toBe(closedBefore);
+        expect(rowsFor(p)).toHaveLength(1);
+      }
+    });
+
+    it('keeps the status of a response already arriving, and says Wirescry closed it part way', async () => {
+      const answer = await rawExchange(backend.proxyPort, [
+        `GET http://${target()}/stream-closed HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+        'JUNK JUNK\r\n\r\n',
+      ]);
+      expect(answer).toMatch(/^HTTP\/1\.1 200/);
+      await expect.poll(() => failureOf('/stream-closed')?.code).toBe('CLOSED_AFTER_INVALID');
+      const row = latestExchange(client.messages, (e) => e.path === '/stream-closed')!;
+      expect(row.status).toBe(200);
+      expect(row.failure).toEqual({
+        kind: 'other',
+        code: 'CLOSED_AFTER_INVALID',
+        partial: true,
+        message:
+          "Wirescry closed the connection part way through the response: what the client sent after this request, on the same connection, couldn't be read.",
+      });
+    });
+
+    it('still says the client closed it when the client leaves, with nothing bad sent', async () => {
+      await new Promise<void>((resolve) => {
+        const socket = net.connect(backend.proxyPort, '127.0.0.1', () => {
+          socket.write(`GET http://${target()}/slow-left HTTP/1.1\r\nHost: ${target()}\r\n\r\n`);
+          setTimeout(() => socket.destroy(), 200);
+        });
+        socket.on('error', () => undefined);
+        socket.on('close', () => resolve());
+      });
+      await expect.poll(() => failureOf('/slow-left')?.kind).toBe('client-closed');
+      expect(failureOf('/slow-left')!.code).toBe('CLIENT_CLOSED');
+    });
+
+    it('leaves a request waiting on another connection alone', async () => {
+      const waiting = rawExchange(backend.proxyPort, [
+        `GET http://${target()}/slow-other-conn HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+      ]);
+      await new Promise((r) => setTimeout(r, 150));
+      await rawExchange(backend.proxyPort, [
+        `GET http://${target()}/closer-other HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+      ]);
+      expect(await waiting).toMatch(/^HTTP\/1\.1 200/);
+      await client.completed('/slow-other-conn');
+      const row = latestExchange(client.messages, (e) => e.path === '/slow-other-conn')!;
+      expect(row.status).toBe(200);
+      expect(row.failure).toBeUndefined();
+    });
+
+    it('over HTTP/2, where only the bad stream ends, a stream the client cancels after it still says the client closed it', async () => {
+      const session = http2.connect(`http://${target()}`, {
+        createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+      });
+      session.on('error', () => undefined);
+      try {
+        const slow = session.request({ ':path': '/slow-h2-cancel', ':authority': target() });
+        slow.on('error', () => undefined);
+        slow.end();
+        await new Promise((r) => setTimeout(r, 150));
+        const bad = session.request({ ':path': '/h2-closer', ':authority': 'example.com:abc' });
+        bad.on('error', () => undefined);
+        bad.resume();
+        bad.end();
+        await invalidAt('/h2-closer');
+        slow.close(http2.constants.NGHTTP2_CANCEL);
+        await expect.poll(() => failureOf('/slow-h2-cancel')?.kind).toBe('client-closed');
+      } finally {
+        session.close();
+      }
+    });
+  });
+
   it('shows a bad request that repeats an earlier, finished one on the same connection', async () => {
     const good = `GET http://${target()}/repeat-me HTTP/1.1\r\nHost: ${target()}\r\n\r\n`;
     const bad = `GET http://${target()}/repeat-me HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`;
