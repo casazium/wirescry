@@ -682,8 +682,11 @@ async function startListener(
   const invalidated = new Map<string, InvalidAnswer>();
   // Exchanges still waiting for their response on an HTTP/1 connection when what came after them
   // on it couldn't be read: Node closes that connection, so their end isn't the client leaving.
-  // Cleared when they end; the timer is only in case an end never comes.
+  // Cleared when they end, which follows at once. The short timer also bounds a mark that was
+  // wrong: HTTP/1 tunnels inside one HTTP/2 proxy connection share its address and port, and only
+  // the bad tunnel is closed.
   const closedAfterInvalid = new Set<string>();
+  const CLOSED_AFTER_INVALID_MS = 2000;
   const showInvalid = (id: string, answer: InvalidAnswer): void => {
     update(id, (existing) => ({
       ...existing,
@@ -1158,14 +1161,17 @@ async function startListener(
       const { remoteIpAddress, remotePort } = event.request ?? {};
       const key =
         remoteIpAddress && remotePort !== undefined ? `${remoteIpAddress}:${remotePort}` : undefined;
-      // Over HTTP/1, Node answers a request it can't read and closes the connection, so whatever
-      // was still waiting for its response on it ends too: not because the client left. (Over
-      // HTTP/2 only the bad stream ends; Mockttp gives no port for those, so there's no key anyway.)
+      // Over HTTP/1, Node answers a request it can't read (400 or 431) and closes the connection,
+      // so whatever was still waiting for its response on it ends too: not because the client left.
+      // A client error with no answer is the client resetting the connection, or closing it part
+      // way through a request: the client did leave, so nothing is marked. (Over HTTP/2 only the
+      // bad stream ends; Mockttp gives no port for those, so there's no key anyway.)
       const http2 = event.request?.httpVersion === '2' || event.request?.httpVersion === '2.0';
-      if (key !== undefined && !http2) {
+      const answered = !!event.response && event.response !== 'aborted';
+      if (key !== undefined && !http2 && answered) {
         for (const id of received.get(key) ?? []) {
           closedAfterInvalid.add(id);
-          setTimeout(() => closedAfterInvalid.delete(id), 60_000).unref();
+          setTimeout(() => closedAfterInvalid.delete(id), CLOSED_AFTER_INVALID_MS).unref();
         }
       }
       const parsed = parseClientError(event);

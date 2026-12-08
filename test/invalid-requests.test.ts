@@ -64,7 +64,8 @@ describe('requests the proxy cannot read', () => {
       seen.push(`${req.method} ${req.url}`);
       req.resume();
       req.on('end', () => {
-        if (req.url!.startsWith('/slow')) setTimeout(() => res.end(`ok ${req.url}`), 700);
+        if (req.url!.startsWith('/very-slow')) setTimeout(() => res.end(`ok ${req.url}`), 5000);
+        else if (req.url!.startsWith('/slow')) setTimeout(() => res.end(`ok ${req.url}`), 700);
         else if (req.url!.startsWith('/stream')) {
           res.writeHead(200, { 'content-type': 'text/plain' });
           res.write('part1-');
@@ -79,7 +80,10 @@ describe('requests the proxy cannot read', () => {
     secure = https.createServer(await localhostCertificate(upstreamCA), (req, res) => {
       seen.push(`${req.method} ${req.url} (https)`);
       req.resume();
-      req.on('end', () => res.end('ok'));
+      req.on('end', () => {
+        if (req.url!.startsWith('/slow')) setTimeout(() => res.end('ok'), 700);
+        else res.end('ok');
+      });
     });
     await new Promise<void>((resolve) => secure.listen(0, '127.0.0.1', resolve));
     securePort = (secure.address() as net.AddressInfo).port;
@@ -447,6 +451,105 @@ describe('requests the proxy cannot read', () => {
       });
       await expect.poll(() => failureOf('/slow-left')?.kind).toBe('client-closed');
       expect(failureOf('/slow-left')!.code).toBe('CLIENT_CLOSED');
+    });
+
+    /** Sends a request that waits, then `then` on the same connection, and returns the socket's end. */
+    const waitThen = (path: string, then: (socket: net.Socket) => void): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const socket = net.connect(backend.proxyPort, '127.0.0.1', () => {
+          socket.write(`GET http://${target()}${path} HTTP/1.1\r\nHost: ${target()}\r\n\r\n`);
+          setTimeout(() => then(socket), 200);
+        });
+        socket.on('error', () => undefined);
+        socket.on('close', () => resolve());
+        setTimeout(() => socket.destroy(), 3000);
+      });
+
+    it('still says the client closed it when the client resets the connection', async () => {
+      await waitThen('/slow-reset', (socket) => socket.resetAndDestroy());
+      await expect.poll(() => failureOf('/slow-reset')?.kind).toBe('client-closed');
+      expect(failureOf('/slow-reset')!.code).toBe('CLIENT_CLOSED');
+    });
+
+    it('still says the client closed it part way when the client resets during the response', async () => {
+      await waitThen('/stream-reset', (socket) => socket.resetAndDestroy());
+      await expect.poll(() => failureOf('/stream-reset')?.code).toBe('CLIENT_CLOSED');
+      const row = latestExchange(client.messages, (e) => e.path === '/stream-reset')!;
+      expect(row.status).toBe(200);
+      expect(row.failure).toMatchObject({ kind: 'client-closed', partial: true });
+    });
+
+    it('still says the client closed it when the client sends half a request and leaves', async () => {
+      await waitThen('/slow-half', (socket) => {
+        socket.write(`GET http://${target()}/half HT`);
+        setTimeout(() => socket.destroy(), 100);
+      });
+      await expect.poll(() => failureOf('/slow-half')?.kind).toBe('client-closed');
+    });
+
+    it('says Wirescry closed it after headers too large, and after a bad chunk in a later upload', async () => {
+      await waitThen('/slow-then-431', (socket) =>
+        socket.write(
+          `GET http://${target()}/too-big HTTP/1.1\r\nHost: ${target()}\r\nCookie: c=${'a'.repeat(30 * 1024)}\r\n\r\n`,
+        ),
+      );
+      await waitThen('/slow-then-chunk', (socket) =>
+        socket.write(
+          `POST http://${target()}/later-upload HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n`,
+        ),
+      );
+      for (const p of ['/slow-then-431', '/slow-then-chunk']) {
+        await expect.poll(() => failureOf(p)?.code).toBe('CLOSED_AFTER_INVALID');
+      }
+      await expect.poll(() => failureOf('/later-upload')?.code).toBe('HPE_INVALID_CHUNK_SIZE');
+      expect(failureOf('/later-upload')!.kind).toBe('invalid');
+    });
+
+    it('says so when the good request and the junk come in one packet', async () => {
+      await rawExchange(backend.proxyPort, [
+        `GET http://${target()}/slow-one-packet HTTP/1.1\r\nHost: ${target()}\r\n\r\nJUNK JUNK\r\n\r\n`,
+      ]);
+      await expect.poll(() => failureOf('/slow-one-packet')?.code).toBe('CLOSED_AFTER_INVALID');
+    });
+
+    it('says so inside a TLS tunnel', async () => {
+      const outer = await tunnelThroughProxy(backend.proxyPort, `localhost:${securePort}`);
+      const inner = tls.connect({ socket: outer, servername: 'localhost', rejectUnauthorized: false });
+      await new Promise((resolve) => inner.once('secureConnect', resolve));
+      inner.on('error', () => undefined);
+      inner.resume();
+      inner.write(`GET /slow-tls-closed HTTP/1.1\r\nHost: localhost:${securePort}\r\n\r\n`);
+      await new Promise((r) => setTimeout(r, 200));
+      inner.write(`GET /tls-closer HTTP/1.1\r\nHost: localhost:${securePort}\r\nBad Header: x\r\n\r\n`);
+      await expect.poll(() => failureOf('/slow-tls-closed')?.code).toBe('CLOSED_AFTER_INVALID');
+      inner.destroy();
+    });
+
+    it('over an HTTP/2 proxy connection, a tunnel the client closes after junk in another says the client closed it', async () => {
+      const session = http2.connect(`http://127.0.0.1:${backend.proxyPort}`);
+      session.on('error', () => undefined);
+      try {
+        await new Promise((r) => session.once('connect', r));
+        const open = () =>
+          new Promise<http2.ClientHttp2Stream>((resolve) => {
+            const stream = session.request({ ':method': 'CONNECT', ':authority': target() });
+            stream.on('response', () => resolve(stream));
+            stream.on('error', () => undefined);
+          });
+        const one = await open();
+        const two = await open();
+        one.resume();
+        two.resume();
+        one.write(`GET /very-slow-h2-tunnel HTTP/1.1\r\nHost: ${target()}\r\n\r\n`);
+        await expect.poll(() => rowsFor('/very-slow-h2-tunnel').length).toBe(1);
+        two.write('JUNK JUNK\r\n\r\n');
+        // Past the moment a bad request's close is expected to follow.
+        await new Promise((r) => setTimeout(r, 2500));
+        one.close(http2.constants.NGHTTP2_CANCEL);
+        await expect.poll(() => failureOf('/very-slow-h2-tunnel')?.kind).toBe('client-closed');
+      } finally {
+        session.destroy();
+      }
     });
 
     it('leaves a request waiting on another connection alone', async () => {

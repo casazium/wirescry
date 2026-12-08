@@ -178,7 +178,11 @@ describe('describing a request the proxy could not read', () => {
     });
     // Not "Closed" (the client gave up) nor "Invalid" (the request itself was fine).
     expect(FAILURE_LABELS[describeClosedAfterInvalid(false).kind]).toBe('Failed');
-    expect(compileQuery('failure=client-closed')).toBeDefined();
+    const row = { id: 'w', failure: describeClosedAfterInvalid(false) } as unknown as ExchangeSummary;
+    expect(compileQuery('failure=client-closed').matches(row)).toBe(false);
+    expect(compileQuery('failure=invalid').matches(row)).toBe(false);
+    expect(compileQuery('failure=CLOSED_AFTER_INVALID').matches(row)).toBe(true);
+    expect(compileQuery('failure=other').matches(row)).toBe(true);
   });
 
   it("still reads Node's own check of a very long URL, quoting only the problem", () => {
