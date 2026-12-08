@@ -927,6 +927,16 @@ describe('requests the proxy cannot read', () => {
       path: '/hidden-absolute',
     });
 
+    // URL would drop a soft hyphen from the host, which would then read google.com.
+    const dropped = await rawExchange(backend.proxyPort, [
+      utf8('GET /hidden-dropped HTTP/1.1\r\nHost: goo\u00adgle.com\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(dropped).toMatch(/^HTTP\/1\.1 400/);
+    expect(await invalidAt('/hidden-dropped')).toMatchObject({
+      host: 'goo\uFFFDgle.com',
+      url: 'http://goo\uFFFDgle.com/hidden-dropped',
+    });
+
     // A visible host outside ASCII is still a row's host: Mockttp's URL gives it as punycode.
     const visibleHost = await rawExchange(backend.proxyPort, [
       utf8('GET /visible-host HTTP/1.1\r\nHost: café.test\r\nBad Header: x\r\n\r\n'),

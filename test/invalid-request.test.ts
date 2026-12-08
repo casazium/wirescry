@@ -608,8 +608,26 @@ describe('reading a client-error event', () => {
     expect(at('http://google.com\u3164.evil.test/p', [['Host', 'google.com\u3164.evil.test']])?.host).toBe(
       'google.com\uFFFD.evil.test',
     );
-    // In the user details too, which aren't the host but are part of what was sent.
-    expect(at('http://u\u200b@a.test/p', [['Host', 'h.test']])?.host).toBe('h.test');
+    // Wherever URL finds the host: after extra slashes or a backslash, or across a tab it removes.
+    for (const url of [
+      'http:///goo\u00adgle.com/p',
+      'http://\\goo\u00adgle.com/p',
+      'http:////\\/goo\u200bgle.com/p',
+      'http:/\t/goo\u00adgle.com/p',
+      'http://goo\tgle.com/p',
+    ]) {
+      expect(at(url, [['Host', 'h.test']])?.host).toBe('h.test');
+      expect(at(url)).toBeUndefined();
+    }
+    // A hidden character in the path: the URL is kept as sent, so its tab isn't dropped but cleaned.
+    expect(at('http://a.test/p\tq')).toMatchObject({ host: 'a.test', path: '/p\uFFFDq' });
+    expect(at('http://a.test/p\u00adq?r\u200bs')).toMatchObject({
+      host: 'a.test',
+      path: '/p\uFFFDq?r\uFFFDs',
+    });
+    // User details aren't the host, and aren't shown: one with a hidden character leaves the host.
+    const withUser = at('http://u\u200b:pw@a.test/p', [['Host', 'h.test']]);
+    expect(withUser).toMatchObject({ host: 'a.test', path: '/p', url: 'http://a.test/p' });
     // A URL with nothing hidden in it gives its host.
     expect(at('http://google.com/p', [['Host', 'h.test']])?.host).toBe('google.com');
     expect(at('http://caf\u00e9.test/p')?.host).toBe('xn--caf-dma.test');
@@ -624,6 +642,11 @@ describe('reading a client-error event', () => {
     expect(at('evil\u202emoc.elgoog')).toBeUndefined();
     expect(at('aaaaaaaaaaaa\u202e', 'http://bbbbbbbbbbbb\u202e:abc/')).toBeUndefined();
     expect(at('evil\u202emoc.elgoog')).toBeUndefined();
+    // URLs with no headers (nothing cleaned between them): the second would read google.com.
+    const url = (u: string) => invalidExchange(event({ method: 'GET', url: u }), options);
+    expect(url('http://a.test/')?.summary.host).toBe('a.test');
+    expect(url('http://aaaaaaaaaa\u00ad:abc/')).toBeUndefined();
+    expect(url('http://goo\u00adgle.com/p')).toBeUndefined();
     // And one with nothing hidden is still a host.
     expect(at('a.test')?.summary.host).toBe('a.test:80');
   });

@@ -93,6 +93,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   let unparsed: { scheme: string; host: string; path: string } | undefined;
   if (/^https?:\/\//i.test(rawUrl)) {
     try {
+      // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), tabs and
+      // newlines anywhere, and extra slashes before the host, so a URL sent with one would show as
+      // another without it. Such a URL is kept as sent, as one that doesn't parse is, and cleaned.
+      if (HIDDEN.test(rawUrl)) throw new Error('hidden characters');
       absolute = new URL(rawUrl);
     } catch {
       // As URL parsers do, a backslash also ends the authority and stands for a slash in the
@@ -108,14 +112,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
       }
     }
   }
-  // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), so a host
-  // sent with one would show as another without them: only the cleaned Host header is used then.
-  const authority = /^https?:\/\/([^/\\?#]*)/i.exec(rawUrl)?.[1];
-  const urlHost =
-    authority !== undefined && HIDDEN.test(authority) ? undefined : (absolute?.host ?? unparsed?.host);
   const destination = request.destination;
   const host =
-    usableHost(urlHost) ??
+    usableHost(absolute?.host) ??
+    usableHost(unparsed?.host) ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
     (destination && typeof destination.hostname === 'string'
