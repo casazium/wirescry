@@ -26,7 +26,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 describe("Mockttp's HTTP/1 server, patched to keep whole heads", () => {
   let server: Mockttp;
   const sockets: net.Socket[] = [];
-  const errors: { code?: string; method?: string; url?: string }[] = [];
+  const errors: { code?: string; method?: string; url?: string; headers?: [string, string][] }[] = [];
 
   beforeAll(async () => {
     server = getLocal();
@@ -35,7 +35,12 @@ describe("Mockttp's HTTP/1 server, patched to keep whole heads", () => {
     const internal = (server as unknown as { server: { _httpServer: import('node:http').Server } }).server;
     internal._httpServer.on('connection', (socket: net.Socket) => sockets.push(socket));
     await server.on('client-error', (e) => {
-      errors.push({ code: e.errorCode, method: e.request.method, url: e.request.url });
+      errors.push({
+        code: e.errorCode,
+        method: e.request.method,
+        url: e.request.url,
+        headers: e.request.rawHeaders as [string, string][],
+      });
     });
   });
 
@@ -162,17 +167,30 @@ describe("Mockttp's HTTP/1 server, patched to keep whole heads", () => {
   it('cuts a head too large at its last whole line', async () => {
     errors.length = 0;
     const c = await open();
-    const head = `GET /overflow HTTP/1.1\r\nHost: a.test\r\nX-A: ${'a'.repeat(9000)}\r\nX-B: ${'b'.repeat(9000)}\r\n\r\n`;
-    c.client.write(head.slice(0, 9500));
+    // Node refuses it part way through a header's value; that header isn't given, cut short.
+    const many = Array.from(
+      { length: 12 },
+      (_, i) => `X-H${String(i).padStart(2, '0')}: ${'v'.repeat(3000)}\r\n`,
+    ).join('');
+    const head = `GET /overflow HTTP/1.1\r\nHost: a.test\r\n${many}\r\n`;
+    const parts = head.match(/[\s\S]{1,1460}/g)!;
+    c.client.write(parts[0]!);
     await c.server();
-    await wait(50);
-    c.client.write(head.slice(9500));
+    for (const part of parts.slice(1)) {
+      if (c.client.destroyed || errors.length) break;
+      c.client.write(part);
+      await wait(5);
+    }
     await expect.poll(() => errors.length).toBe(1);
     expect(errors[0]).toMatchObject({
       code: 'HPE_HEADER_OVERFLOW',
       method: 'GET',
       url: 'http://a.test/overflow',
     });
+    const values = errors[0]!.headers!.filter(([n]) => n.startsWith('X-H')).map(([, v]) => v.length);
+    expect(values.length).toBeGreaterThan(3);
+    expect(values.length).toBeLessThan(12);
+    expect(new Set(values)).toEqual(new Set([3000]));
     c.client.destroy();
   });
 

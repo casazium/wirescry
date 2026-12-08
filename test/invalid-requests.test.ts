@@ -972,19 +972,24 @@ describe('requests the proxy cannot read', () => {
     });
 
     it('shows no header cut part way, and says they were cut, when many headers came in pieces', async () => {
+      // Every header shown is whole (Node refuses a head once its names and values pass 16 KB, as
+      // Wirescry's own cap counts them), and the row says the rest were cut.
       const many = Array.from(
-        { length: 40 },
-        (_, i) => `X-H${String(i).padStart(2, '0')}: ${'v'.repeat(600)}\r\n`,
+        { length: 1200 },
+        (_, i) => `X-H${String(i).padStart(4, '0')}: ${'v'.repeat(8)}\r\n`,
       ).join('');
       const head = `GET http://${target()}/split-many HTTP/1.1\r\nHost: ${target()}\r\n${many}\r\n`;
-      const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 5);
+      const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 2);
       expect(answer).toMatch(/^HTTP\/1\.1 431/);
       const row = await invalidAt('/split-many');
       expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
       const headers = (await headersOf(row)).filter(([n]) => n.startsWith('X-H'));
-      expect(headers.length).toBeGreaterThan(10);
-      expect(headers.length).toBeLessThan(40);
-      for (const [, value] of headers) expect(value).toBe('v'.repeat(600));
+      expect(headers.length).toBeGreaterThan(500);
+      expect(headers.length).toBeLessThan(1200);
+      for (const [name, value] of headers) {
+        expect(name).toMatch(/^X-H\d{4}$/);
+        expect(value).toBe('v'.repeat(8));
+      }
     });
 
     it('shows a bad header that came in a later read than the request line', async () => {
