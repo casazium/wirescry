@@ -67,6 +67,13 @@
 // one). So a WebSocket one of Wirescry's proxies passes straight to another's port (the main proxy
 // to a device listener) is refused there too, with the loop error.
 //
+// An eighth: when Node refuses an HTTP/1 request before its head is complete (headers over 16 KB,
+// a bad header), Mockttp guesses what the request was from the chunk Node was reading when it gave
+// up, not the earlier ones. A head that arrives in more than one read (most 16 KB heads over a real
+// network) was reported with no method or host, so Wirescry showed no row for it, or a method made
+// of header text. The patch keeps each head's chunks on Node's HTTP/1 server until the head is
+// complete, and gives Mockttp all of them when Node refuses it. Bodies are never kept.
+//
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
 // (and the postinstall entry) if so; otherwise update the patch.
@@ -105,6 +112,8 @@ export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
 export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 /** Marks the part that passes on an upstream proxy's refusal. */
 export const PROXY_REFUSAL_MARKER = 'Wirescry patch: upstream proxy refusals';
+/** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
+export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -187,6 +196,122 @@ export const EDITS = [
   },
 ];
 
+/**
+ * Keeps each HTTP/1 request head's chunks until the head is complete, so a client error has the
+ * whole head to read, not only the chunk Node refused it in. Inserted into SERVER_TARGET.
+ */
+export const WHOLE_HEAD_HELPER = `
+// ${WHOLE_HEAD_MARKER} (scripts/patch-mockttp.mjs in Wirescry). When Node refuses an HTTP/1
+// request before its head is complete, error.rawPacket is only the chunk it was reading, so
+// Mockttp's guess at the request missed the request line of a head that came in more than one
+// read. Each head's chunks are kept (by reference) on Node's HTTP/1 server, from the socket's first
+// byte or the end of the requests before it, until Node has the whole head, and given to Mockttp
+// as the packet when Node refuses it. Bodies are never kept: a count of requests whose body is
+// still arriving stops it. A socket that becomes a tunnel or a WebSocket is let go at once: a
+// 'data' listener left on it would take the bytes httpolyglot sniffs next (a TLS handshake).
+const wirescryHead = Symbol('wirescry-head');
+// Node refuses a head over 16 KB, so it fails within one chunk after that. This bounds what it
+// neither counts nor refuses (line breaks before a request line) to this plus one chunk.
+const WIRESCRY_HEAD_LIMIT = 80 * 1024;
+function wirescryKeepHeads(httpServer) {
+    if (!httpServer)
+        return;
+    httpServer.on('connection', (socket) => {
+        let state = socket[wirescryHead];
+        if (!state) {
+            state = socket[wirescryHead] = { chunks: [], bytes: 0, open: true, inFlight: 0, listening: false, given: undefined };
+            state.onData = (data) => {
+                if (!state.open)
+                    return;
+                state.chunks.push(data);
+                state.bytes += data.length;
+                if (state.bytes > WIRESCRY_HEAD_LIMIT)
+                    state.open = false;
+            };
+            socket.once('close', () => {
+                state.chunks = [];
+                state.open = false;
+            });
+        }
+        // The same socket comes here again for plain HTTP inside a tunnel it opened: a new head.
+        state.chunks = [];
+        state.bytes = 0;
+        state.open = true;
+        state.inFlight = 0;
+        state.given = undefined;
+        if (!state.listening) {
+            // Before Node's own listener, so the chunk Node refuses is already kept.
+            socket.prependListener('data', state.onData);
+            state.listening = true;
+        }
+    });
+    const headDone = (handedOn) => (req) => {
+        const socket = req.socket;
+        const state = socket?.[wirescryHead];
+        if (!state)
+            return;
+        state.chunks = [];
+        state.bytes = 0;
+        state.open = false;
+        if (handedOn) {
+            socket.removeListener('data', state.onData);
+            state.listening = false;
+            return;
+        }
+        state.inFlight++;
+        let ended = false;
+        const bodyDone = () => {
+            if (ended)
+                return;
+            ended = true;
+            state.inFlight--;
+            if (state.inFlight === 0 && state.listening) {
+                state.chunks = [];
+                state.bytes = 0;
+                state.open = true;
+            }
+        };
+        req.once('end', bodyDone);
+        req.once('close', bodyDone);
+    };
+    for (const name of ['request', 'checkContinue', 'checkExpectation'])
+        httpServer.prependListener(name, headDone(false));
+    for (const name of ['connect', 'upgrade'])
+        httpServer.prependListener(name, headDone(true));
+    httpServer.prependListener('clientError', (error, socket) => {
+        const state = socket?.[wirescryHead];
+        if (!state)
+            return;
+        // Node raises an error again for each later chunk read in the same tick (TLS records, a
+        // plain head over 64 KB). Mockttp appends a packet that differs from the first one, so those
+        // get the head already given, which Mockttp then leaves alone.
+        if (state.given) {
+            error.rawPacket = state.given;
+            return;
+        }
+        const chunks = state.chunks;
+        state.chunks = [];
+        state.bytes = 0;
+        state.open = false;
+        // Only an error Node found in bytes it was reading: a connection closed or reset part way
+        // through a head has no packet, and is reported as before (no method, so no row).
+        if (error.badRequest || !error.rawPacket?.length || chunks.length === 0)
+            return;
+        if (chunks[chunks.length - 1] !== error.rawPacket)
+            chunks.push(error.rawPacket);
+        let packet = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        // Headers too large: the last line may be cut part way, so only whole lines are given.
+        if (error.code === 'HPE_HEADER_OVERFLOW') {
+            const end = packet.lastIndexOf('\\r\\n');
+            if (end >= 0)
+                packet = packet.subarray(0, end + 2);
+        }
+        error.rawPacket = packet;
+        state.given = packet;
+    });
+}
+`;
+
 /** Mockttp's server setup, where Node's HTTP/1.1 server is made. */
 export const SERVER_TARGET = 'dist/server/http-combo-server.js';
 
@@ -260,6 +385,22 @@ export const SERVER_EDITS = [
       '            return;\n' +
       '        }\n' +
       "        caTlsServer.emit('connection', socket);\n",
+  },
+  {
+    name: 'whole-head-helper',
+    tag: `// ${WHOLE_HEAD_MARKER} (scripts/patch-mockttp.mjs in Wirescry).`,
+    find: 'async function createComboServer(options) {\n',
+    replace: WHOLE_HEAD_HELPER + 'async function createComboServer(options) {\n',
+  },
+  {
+    name: 'whole-head-use',
+    tag: `    // ${WHOLE_HEAD_MARKER}: on Node's`,
+    find: "    server.on('connection', (socket) => {\n        socket[socket_extensions_1.SocketTimingInfo] ||=",
+    replace:
+      `    // ${WHOLE_HEAD_MARKER}: on Node's HTTP/1 server (httpolyglot's), which gets\n` +
+      '    // each socket once it is known to be HTTP/1, plain or decrypted.\n' +
+      '    wirescryKeepHeads(server._httpServer);\n' +
+      "    server.on('connection', (socket) => {\n        socket[socket_extensions_1.SocketTimingInfo] ||=",
   },
 ];
 
@@ -568,7 +709,7 @@ export const URL_EDITS = [
 export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER];
 
 /** The same for SERVER_TARGET. */
-export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER];
+export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
 export const UTILS_MARKERS = [CONNECTION_MARKER];
@@ -651,7 +792,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

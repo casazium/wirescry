@@ -17,6 +17,7 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/server/http-combo-server.js': [
     'Wirescry patch: non-WebSocket upgrade offers',
     'Wirescry patch: certificates for unnamed tunnels',
+    'Wirescry patch: whole heads for client errors',
   ],
   // UTILS_MARKERS.
   'dist/util/request-utils.js': ['Wirescry patch: HTTP/2 per-connection headers'],

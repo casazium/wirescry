@@ -58,6 +58,7 @@ import {
   EXCHANGE_MARKERS,
   EXCHANGE_TARGET,
   PROXY_REFUSAL_MARKER,
+  WHOLE_HEAD_MARKER,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import type { BackendPlugin } from '../src/plugin-api/backend';
@@ -233,7 +234,45 @@ describe('the Mockttp patch script', () => {
       'upgrade-websocket-only',
       'tunnel-cert-expose',
       'tunnel-cert-use',
+      'whole-head-helper',
+      'whole-head-use',
     ]);
+  });
+
+  it('adds the whole-head parts to a server file patched before them', () => {
+    const pristineText = SERVER_EDITS.map((edit) => `before\n${edit.find}after\n`).join('');
+    const older = patchText(
+      pristineText,
+      SERVER_EDITS.filter((edit) => !edit.tag.includes(WHOLE_HEAD_MARKER)),
+      SERVER_TARGET,
+    );
+    expect(older).not.toContain(WHOLE_HEAD_MARKER);
+    expect(patchText(older, SERVER_EDITS, SERVER_TARGET)).toBe(
+      patchText(pristineText, SERVER_EDITS, SERVER_TARGET),
+    );
+    expect(() => patchText('nothing here\n', SERVER_EDITS.slice(3), SERVER_TARGET)).toThrow(
+      /"whole-head-helper" part of the patch matches 0 places/,
+    );
+  });
+
+  it("keeps a head's chunks only on Node's HTTP/1 server, lets tunnels go, and only for errors with bytes", () => {
+    const helper = SERVER_EDITS.find((edit) => edit.name === 'whole-head-helper')!.replace;
+    const use = SERVER_EDITS.find((edit) => edit.name === 'whole-head-use')!.replace;
+    expect(use).toContain('wirescryKeepHeads(server._httpServer);');
+    // Ahead of Node's own listener, so the chunk Node refuses is already kept.
+    expect(helper).toContain("socket.prependListener('data', state.onData);");
+    // A tunnel or WebSocket: the listener comes off, or it would take the TLS handshake.
+    expect(helper).toMatch(
+      /for \(const name of \['connect', 'upgrade'\]\)\n\s*httpServer\.prependListener\(name, headDone\(true\)\);/,
+    );
+    expect(helper).toContain("socket.removeListener('data', state.onData);");
+    expect(helper).toMatch(/for \(const name of \['request', 'checkContinue', 'checkExpectation'\]\)/);
+    // A count, not a flag: a pipelined request's end doesn't reopen it during the next one's body.
+    expect(helper).toMatch(/state\.inFlight--;\n\s*if \(state\.inFlight === 0 && state\.listening\)/);
+    // No packet, no change: a connection closed part way through a head stays as before.
+    expect(helper).toContain('if (error.badRequest || !error.rawPacket?.length || chunks.length === 0)');
+    expect(helper).toContain("if (error.code === 'HPE_HEADER_OVERFLOW') {");
+    expect(helper).toContain("const end = packet.lastIndexOf('\\r\\n');");
   });
 
   it('adds the tunnel certificate parts to a server file patched before them', () => {
@@ -281,7 +320,7 @@ describe('the Mockttp patch script', () => {
       MOCKTTP_PATCHED_FILES: Record<string, string[]>;
     };
     expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER]);
-    expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER]);
+    expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER]);
     expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER]);
     expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
