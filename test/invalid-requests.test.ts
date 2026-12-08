@@ -836,6 +836,86 @@ describe('requests the proxy cannot read', () => {
     );
   });
 
+  it('replaces C1 controls (U+0080 to U+009F, sent as UTF-8) in the headers, host and reason', async () => {
+    // A bad header makes Node refuse the request, and Mockttp's own guess at it reads header values
+    // as UTF-8 (so a C1 control arrives only as its two UTF-8 bytes; a lone byte 0x80 to 0x9F is
+    // already U+FFFD) and the request line as 7-bit ASCII. A request Node parsed and Mockttp
+    // refused keeps its bytes one to a character: see the next test.
+    const utf8 = (text: string) => Buffer.from(text, 'utf8');
+    const answer = await rawExchange(backend.proxyPort, [
+      utf8(
+        `GET http://${target()}/c1-headers HTTP/1.1\r\nHost: ${target()}\r\nX-C1: a\u0080b\u0085c\u009fd~e\u00a0f\u00e9g\r\nBad Header: x\r\n\r\n`,
+      ),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/c1-headers');
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    // The C1 bytes are replaced; ~, the no-break space and é either side of them are kept.
+    expect(detail.requestHeaders).toContainEqual(['X-C1', 'a\uFFFDb\uFFFDc\uFFFDd~e\u00a0f\u00e9g']);
+
+    const host = await rawExchange(backend.proxyPort, [
+      utf8('GET /c1-host HTTP/1.1\r\nHost: a\u0085.test\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(host).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/c1-host')).host).toBe('a\uFFFD.test');
+
+    const port = await rawExchange(backend.proxyPort, [
+      utf8('GET /c1-port HTTP/1.1\r\nHost: a:x\u0085y\u009f\u00e9\r\n\r\n'),
+    ]);
+    expect(port).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/c1-port')).failure!.message).toBe(
+      // Mockttp quotes the port one byte to a character: é's two bytes as Ã©, and each C1 control's
+      // as Â and the control, which is replaced.
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\u00c2\uFFFDy\u00c2\uFFFD\u00c3\u00a9).",
+    );
+  });
+
+  it('replaces a lone byte 0x80 to 0x9F in a request Node parsed, where it arrives as a C1 control', async () => {
+    // Node parses this one; Mockttp refuses its port and reports Node's request, one byte to a character.
+    const answer = await rawExchange(backend.proxyPort, [
+      Buffer.from('GET /c1-lone HTTP/1.1\r\nHost: a\x85b:x\x9fy\xe9\r\nX-C1: p\x80q\xa0r\r\n\r\n', 'latin1'),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/c1-lone');
+    expect(row.host).toBe('a\uFFFDb:x\uFFFDy\u00e9');
+    expect(row.failure!.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\uFFFDy\u00e9).",
+    );
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.requestHeaders).toContainEqual(['X-C1', 'p\uFFFDq\u00a0r']);
+  });
+
+  it('replaces a C1 control in an HTTP/2 path, which carries its bytes one to a character', async () => {
+    const session = http2.connect('http://example.com', {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = session.request({
+          ':method': 'GET',
+          ':path': '/h2-c1-\u0085x\u009fy~\u00a0z',
+          ':authority': 'example.com:abc',
+        });
+        req.on('response', (h) => resolve(Number(h[':status'])));
+        req.on('error', reject);
+        req.resume();
+        req.end();
+      });
+      expect(status).toBe(400);
+    } finally {
+      session.close();
+    }
+    const row = await invalidAt('/h2-c1-');
+    expect(row).toMatchObject({ httpVersion: '2.0', path: '/h2-c1-\uFFFDx\uFFFDy~\u00a0z', status: 400 });
+  });
+
   it('records nothing while recording is paused, and again once it resumes', async () => {
     await client.send({ command: 'setPaused', paused: true });
     try {

@@ -120,6 +120,24 @@ describe('describing a request the proxy could not read', () => {
     ).toBe('Parse Error: a\uFFFDb\uFFFD[31mc\uFFFD');
   });
 
+  it('replaces C1 controls (U+0080 to U+009F) in the text it quotes and the detail, and nothing either side', () => {
+    expect(
+      describeInvalidRequest('PREPROCESSING_FAILED', 'Invalid port: a\u0080b\u0085c\u009bd\u009fe').message,
+    ).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: a\uFFFDb\uFFFDc\uFFFDd\uFFFDe).",
+    );
+    // The neighbours stay: ~ (U+007E), no-break space (U+00A0), ¡ (U+00A1), é, and ƀ (U+0180, low byte 0x80).
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', 'Invalid port: ~\u00a0\u00a1é\u0180').message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: ~\u00a0\u00a1é\u0180).",
+    );
+    expect(describeInvalidRequest('HPE_INVALID_METHOD', 'Parse Error: a\u0080b\u009fc').detail).toBe(
+      'Parse Error: a\uFFFDb\uFFFDc',
+    );
+    // A replaced C1 counts as one character toward the cap.
+    const long = describeInvalidRequest('HPE_INVALID_METHOD', `\u0085${'m'.repeat(1000)}`).detail!;
+    expect(long).toBe(`\uFFFD${'m'.repeat(MAX_QUOTED - 1)}…`);
+  });
+
   it('replaces control characters in the text it quotes, keeping the rest', () => {
     const failure = describeInvalidRequest(
       'PREPROCESSING_FAILED',
@@ -445,6 +463,46 @@ describe('reading a client-error event', () => {
       ['Host', 'a.test'],
       ['X�', 'v�'],
     ]);
+  });
+
+  it('cleans C1 controls out of the path and headers, keeping the characters either side', () => {
+    const e = invalidExchange(
+      event({
+        method: 'GET',
+        url: '/a\u0080b\u009fc~\u00a0é',
+        rawHeaders: [
+          ['Host', 'a.test'],
+          ['X\u0085', 'v\u009b[2J\u007e\u00a1'],
+        ],
+      }),
+      options,
+    )!;
+    expect(e.summary.path).toBe('/a\uFFFDb\uFFFDc~\u00a0é');
+    expect(e.requestHeaders).toEqual([
+      ['Host', 'a.test'],
+      ['X\uFFFD', 'v\uFFFD[2J~\u00a1'],
+    ]);
+  });
+
+  it('shows a Host header with a C1 control in it cleaned, as it does one with a C0 control', () => {
+    const from = (rawHeaders: [string, string][]) =>
+      invalidExchange(event({ method: 'GET', url: '/p', rawHeaders }), options)?.summary.host;
+    expect(from([['Host', 'a\u0085.test']])).toBe('a\uFFFD.test');
+    expect(from([['Host', 'a\u0001.test']])).toBe('a\uFFFD.test');
+    expect(from([['Host', 'caf\u00e9.test']])).toBe('caf\u00e9.test');
+  });
+
+  it("takes no host with a C1 control from a URL that doesn't parse, falling back to the cleaned Host", () => {
+    const from = (url: string, rawHeaders: [string, string][] = []) =>
+      invalidExchange(event({ method: 'GET', url, rawHeaders }), options)?.summary.host;
+    // As Mockttp gives it: the Host header's value in an absolute URL, which URL refuses.
+    expect(from('http://a\u0085.test/p', [['Host', 'a\u0085.test']])).toBe('a\uFFFD.test');
+    expect(from('http://a\u0080.test:abc/p', [['Host', 'h.test']])).toBe('h.test');
+    expect(from('http://a\u009f.test:abc/p')).toBeUndefined();
+    // Either side of C1 is still a host.
+    expect(from('http://a~b.test:abc/p')).toBe('a~b.test:abc');
+    expect(from('http://a\u00a1.test:abc/p')).toBe('a\u00a1.test:abc');
+    expect(from('http://caf\u00e9.test:abc/p')).toBe('caf\u00e9.test:abc');
   });
 
   it('caps the path and the headers, and says the headers were cut', () => {
