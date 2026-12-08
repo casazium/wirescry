@@ -63,6 +63,51 @@ describe('describing a request the proxy could not read', () => {
       expect(failure.detail).toBeUndefined();
       expect(describeInvalidRequest(code).message).toMatch(/its destination isn't valid\.$/);
     }
+    // What Node 24 (and so the app) gives for a URL whose port isn't a number.
+    expect(describeInvalidRequest('ERR_INVALID_URL', 'Invalid URL').message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid URL).",
+    );
+  });
+
+  it("quotes only the problem from Node's own check of a URL, as a destination that isn't valid", () => {
+    const nodeMessage = "The argument 'url' http://example.com:abc/p. Received 'Invalid port in url'";
+    const failure = describeInvalidRequest('ERR_INVALID_ARG_VALUE', nodeMessage);
+    expect(failure.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port in url).",
+    );
+    expect(failure.detail).toBeUndefined();
+    expect(failure.code).toBe('ERR_INVALID_ARG_VALUE');
+    expect(describeInvalidRequest('ERR_INVALID_ARG_VALUE', nodeMessage, true).message).toBe(
+      "Wirescry couldn't read the rest of this request, so it stopped there: its destination isn't valid (Invalid port in url).",
+    );
+  });
+
+  it('treats ERR_INVALID_ARG_VALUE about anything but a URL, or with no problem named, as any unknown code', () => {
+    for (const detail of [
+      undefined,
+      "The argument 'path' x. Received 'nope'",
+      "The argument 'url' http://example.com:abc/p",
+      "The argument 'url' http://example.com:abc/p. Received ''",
+      "Received 'Invalid port in url'",
+    ]) {
+      const failure = describeInvalidRequest('ERR_INVALID_ARG_VALUE', detail);
+      expect(failure.message).toMatch(/: it isn't valid HTTP \(ERR_INVALID_ARG_VALUE\)\.$/);
+      expect(failure.message).not.toContain('destination');
+    }
+    // Were Node to name the problem first and the URL second, the URL is never quoted.
+    const swapped = describeInvalidRequest(
+      'ERR_INVALID_ARG_VALUE',
+      "The argument 'url' Invalid port in url. Received 'http://user:hunter2@example.com:abc/p'",
+    );
+    expect(swapped.message).not.toContain('hunter2');
+    expect(swapped.message).toMatch(/it isn't valid HTTP \(ERR_INVALID_ARG_VALUE\)\.$/);
+    // The same text under another code isn't read as a URL problem.
+    expect(
+      describeInvalidRequest(
+        'HPE_SOMETHING_NEW',
+        "The argument 'url' http://example.com:abc/p. Received 'Invalid port in url'",
+      ).message,
+    ).not.toContain('destination');
   });
 
   it("keeps Node's message as the detail for a known code, and names an unknown code", () => {
@@ -190,6 +235,65 @@ describe('reading a client-error event', () => {
     ['nothing at all', {}],
   ])('shows nothing for %s', (_name, request) => {
     expect(invalidExchange(event(request), options)).toBeUndefined();
+  });
+
+  it("keeps the host, path and scheme of an absolute URL that doesn't parse, as sent", () => {
+    const bad = (url: string, rawHeaders: [string, string][] = []) =>
+      parseClientError(event({ method: 'GET', url, rawHeaders }));
+    expect(bad('http://example.com:abc/ho53-port?q=1', [['Host', 'example.com:abc']])).toMatchObject({
+      protocol: 'http',
+      host: 'example.com:abc',
+      path: '/ho53-port?q=1',
+    });
+    // The URL's host wins over a Host header that names another.
+    expect(bad('http://127.0.0.1:abc/p', [['Host', '127.0.0.1:9']])).toMatchObject({
+      host: '127.0.0.1:abc',
+      path: '/p',
+    });
+    expect(bad('HTTPS://example.com:99999/x#frag')).toMatchObject({
+      protocol: 'https',
+      host: 'example.com:99999',
+      path: '/x',
+    });
+    expect(bad('http://example.com:abc?x=1')).toMatchObject({ host: 'example.com:abc', path: '/?x=1' });
+    expect(bad('http://example.com:abc')).toMatchObject({ host: 'example.com:abc', path: '/' });
+    expect(bad('http://example.com:abc#only')).toMatchObject({ path: '/' });
+    expect(bad('http://[::1]:abc/v6')).toMatchObject({ host: '[::1]:abc', path: '/v6' });
+    expect(bad('http://[::1/v6')).toMatchObject({ host: '[::1', path: '/v6' });
+    // Only http and https URLs are split: others keep the Host header and no path, as before.
+    for (const url of ['ws://example.com:abc/w', 'foo://example.com:abc/f']) {
+      expect(bad(url, [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
+    }
+    expect(
+      invalidExchange(event({ method: 'GET', url: 'http://example.com:abc/p' }), options)?.summary.url,
+    ).toBe('http://example.com:abc/p');
+  });
+
+  it("doesn't take a host from an unparsable URL that has none, or user details, and cleans its path", () => {
+    const bad = (url: string, rawHeaders: [string, string][] = []) =>
+      parseClientError(event({ method: 'GET', url, rawHeaders }));
+    // user:password@ isn't part of the host: only what follows the last @ is.
+    for (const rawHeaders of [[['Host', 'other.test']], []] as [string, string][][]) {
+      const withUser = bad('http://user:hunt@er2@example.com:abc/p', rawHeaders);
+      expect(withUser).toMatchObject({ host: 'example.com:abc', path: '/p' });
+      expect(JSON.stringify(withUser)).not.toContain('hunt');
+    }
+    // A backslash ends the host, as URL parsers read it, and stands for a slash in the path.
+    expect(bad('http://127.0.0.1:abc\\back/p')).toMatchObject({ host: '127.0.0.1:abc', path: '/back/p' });
+    expect(bad('http://127.0.0.1:abc\\')).toMatchObject({ host: '127.0.0.1:abc', path: '/' });
+    // A backslash in the query is kept as sent.
+    expect(bad('http://127.0.0.1:abc/p\\x?q=a\\b&r=c\\d')).toMatchObject({
+      host: '127.0.0.1:abc',
+      path: '/p/x?q=a\\b&r=c\\d',
+    });
+    expect(bad('http://127.0.0.1:abc?q=a\\b')).toMatchObject({ path: '/?q=a\\b' });
+    expect(bad('http:///p:abc', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/p:abc' });
+    expect(bad('http:///p:abc')).toBeUndefined();
+    expect(bad('http://exa mple.com:abc/p')).toBeUndefined();
+    expect(bad('ftp://example.com:abc/p', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
+    const dirty = bad(`http://example.com:abc/a\u0001b/${'x'.repeat(MAX_PATH * 2)}`);
+    expect(dirty?.path.startsWith('/a\uFFFDb/')).toBe(true);
+    expect(dirty?.path).toHaveLength(MAX_PATH);
   });
 
   it('never throws, whatever is missing or of the wrong type', () => {
