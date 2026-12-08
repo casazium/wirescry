@@ -505,6 +505,44 @@ describe('reading a client-error event', () => {
     expect(from('http://caf\u00e9.test:abc/p')).toBe('caf\u00e9.test:abc');
   });
 
+  it('always says the headers of a request too large were cut, however few are left', () => {
+    const e = invalidExchange(
+      event(
+        {
+          method: 'GET',
+          url: 'http://a.test/p',
+          rawHeaders: [
+            ['Host', 'a.test'],
+            ['X-Small', '1'],
+          ],
+        },
+        {
+          errorCode: 'HPE_HEADER_OVERFLOW',
+          response: {
+            statusCode: 431,
+            statusMessage: 'Request Header Fields Too Large',
+            rawHeaders: [['Connection', 'close']],
+          } as ClientErrorEvent['response'],
+        },
+      ),
+      options,
+    )!;
+    expect(e.summary.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+    // Another error with the same few headers isn't said to be cut.
+    const other = invalidExchange(
+      event({
+        method: 'GET',
+        url: 'http://a.test/p',
+        rawHeaders: [
+          ['Host', 'a.test'],
+          ['X-Small', '1'],
+        ],
+      }),
+      options,
+    )!;
+    expect(other.summary.failure!.message).not.toContain('16 KB');
+  });
+
   it('caps the path and the headers, and says the headers were cut', () => {
     const e = invalidExchange(
       event(

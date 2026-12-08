@@ -26,6 +26,10 @@ export const SOCKET_LOOP_MARKER: string;
 export const WS_LOOP_MARKER: string;
 /** Marks the part that passes on an upstream proxy's refusal (EXCHANGE_TARGET). */
 export const PROXY_REFUSAL_MARKER: string;
+/** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
+export const WHOLE_HEAD_MARKER: string;
+/** The code SERVER_EDITS inserts to keep request heads' chunks. */
+export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */
 export const MARKERS: readonly string[];
 /** The same for SERVER_TARGET. */

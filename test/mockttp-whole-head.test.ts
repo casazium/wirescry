@@ -1,0 +1,191 @@
+import net from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { getLocal, type Mockttp } from 'mockttp';
+
+// Wirescry patches Mockttp (scripts/patch-mockttp.mjs, "whole heads for client errors") to keep an
+// HTTP/1 request head's chunks until the head is complete, so a client error has all of it. These
+// check what is kept, on Mockttp itself: a head's chunks while it arrives, never a body, nothing
+// once a socket becomes a tunnel, and nothing after it closes.
+
+interface HeadState {
+  chunks: Buffer[];
+  bytes: number;
+  open: boolean;
+  inFlight: number;
+  listening: boolean;
+  onData: (data: Buffer) => void;
+}
+
+const stateOf = (socket: net.Socket): HeadState | undefined => {
+  const key = Object.getOwnPropertySymbols(socket).find((s) => s.description === 'wirescry-head');
+  return key ? (socket as unknown as Record<symbol, HeadState>)[key] : undefined;
+};
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("Mockttp's HTTP/1 server, patched to keep whole heads", () => {
+  let server: Mockttp;
+  const sockets: net.Socket[] = [];
+  const errors: { code?: string; method?: string; url?: string }[] = [];
+
+  beforeAll(async () => {
+    server = getLocal();
+    await server.start();
+    await server.forAnyRequest().thenReply(200, 'ok');
+    const internal = (server as unknown as { server: { _httpServer: import('node:http').Server } }).server;
+    internal._httpServer.on('connection', (socket: net.Socket) => sockets.push(socket));
+    await server.on('client-error', (e) => {
+      errors.push({ code: e.errorCode, method: e.request.method, url: e.request.url });
+    });
+  });
+
+  afterAll(async () => {
+    await server?.stop();
+  });
+
+  /** Opens a connection, and returns it with the server's side of it once that has arrived. */
+  const open = async () => {
+    const before = sockets.length;
+    const client = net.connect(server.port, '127.0.0.1');
+    client.on('error', () => undefined);
+    let answer = '';
+    client.setEncoding('latin1');
+    client.on('data', (d: string) => (answer += d));
+    await new Promise((r) => client.once('connect', r));
+    return {
+      client,
+      answer: () => answer,
+      // Mockttp hands the socket to its HTTP/1 server once it has the first bytes.
+      server: async () => {
+        await expect.poll(() => sockets.length).toBeGreaterThan(before);
+        return sockets[sockets.length - 1]!;
+      },
+    };
+  };
+
+  it("keeps a head's chunks while it arrives, and lets them go when it is complete", async () => {
+    const c = await open();
+    c.client.write('GET /kept HTTP/1.1\r\nHost: a.test\r\n');
+    const socket = await c.server();
+    await expect.poll(() => stateOf(socket)?.bytes).toBe('GET /kept HTTP/1.1\r\nHost: a.test\r\n'.length);
+    expect(stateOf(socket)).toMatchObject({ open: true, listening: true, inFlight: 0 });
+    c.client.write('X-More: 1\r\n');
+    await expect.poll(() => stateOf(socket)?.chunks.length).toBe(2);
+    c.client.write('\r\n');
+    await expect.poll(() => c.answer()).toMatch(/^HTTP\/1\.1 200/);
+    // Done: nothing kept, ready for the next head.
+    expect(stateOf(socket)).toMatchObject({ chunks: [], bytes: 0, open: true, inFlight: 0 });
+    c.client.destroy();
+  });
+
+  it('never keeps a body, in pieces or after a pipelined request', async () => {
+    const c = await open();
+    const body = 'b'.repeat(50_000);
+    c.client.write(
+      'GET /first HTTP/1.1\r\nHost: a.test\r\n\r\n' +
+        `POST /second HTTP/1.1\r\nHost: a.test\r\nContent-Length: ${body.length}\r\n\r\n`,
+    );
+    const socket = await c.server();
+    for (let i = 0; i < body.length; i += 5000) {
+      c.client.write(body.slice(i, i + 5000));
+      await wait(10);
+      expect(stateOf(socket)!.bytes).toBe(0);
+      // The first request's end doesn't reopen it while the second's body is arriving; the last
+      // piece ends that body, and then it is open for the next head.
+      if (i + 5000 < body.length) expect(stateOf(socket)!.open).toBe(false);
+    }
+    await expect.poll(() => c.answer().match(/HTTP\/1\.1 200/g)?.length).toBe(2);
+    expect(stateOf(socket)).toMatchObject({ chunks: [], bytes: 0, open: true, inFlight: 0 });
+    c.client.destroy();
+  });
+
+  it('keeps nothing of a body sent after Expect: 100-continue', async () => {
+    const c = await open();
+    c.client.write(
+      'POST /expect HTTP/1.1\r\nHost: a.test\r\nContent-Length: 20000\r\nExpect: 100-continue\r\n\r\n',
+    );
+    const socket = await c.server();
+    await expect.poll(() => stateOf(socket)?.inFlight).toBe(1);
+    c.client.write('e'.repeat(20_000));
+    await wait(100);
+    expect(stateOf(socket)!.bytes).toBe(0);
+    c.client.destroy();
+  });
+
+  it('stops at its limit', async () => {
+    const c = await open();
+    c.client.write('GET /long HTTP/1.1\r\nHost: a.test\r\n');
+    const socket = await c.server();
+    // Header lines Node accepts until 16 KB, then refuses: far more than the limit in all.
+    for (let i = 0; i < 40 && !c.client.destroyed; i++) {
+      c.client.write(`X-${i}: ${'v'.repeat(4000)}\r\n`);
+      await wait(5);
+    }
+    await wait(100);
+    expect(stateOf(socket)!.bytes).toBeLessThanOrEqual(80 * 1024 + 8000);
+    c.client.destroy();
+  });
+
+  it('lets a socket go once it becomes a tunnel, and starts again for plain HTTP inside it', async () => {
+    const c = await open();
+    c.client.write('CONNECT a.test:80 HTTP/1.1\r\nHost: a.test:80\r\n\r\n');
+    const socket = await c.server();
+    await expect.poll(() => c.answer()).toMatch(/^HTTP\/1\.1 200/);
+    await expect.poll(() => stateOf(socket)?.listening).toBe(false);
+    expect(socket.listeners('data')).not.toContain(stateOf(socket)!.onData);
+    // Plain HTTP inside it comes to the HTTP/1 server again, as the same socket: one listener.
+    c.client.write('GET http://a.test/inside HTTP/1.1\r\nHost: a.test\r\n');
+    await expect.poll(() => stateOf(socket)?.listening).toBe(true);
+    expect(socket.listeners('data').filter((l) => l === stateOf(socket)!.onData)).toHaveLength(1);
+    await expect.poll(() => stateOf(socket)!.bytes).toBeGreaterThan(0);
+    c.client.write('\r\n');
+    await expect.poll(() => c.answer().match(/HTTP\/1\.1 200/g)?.length).toBe(2);
+    c.client.destroy();
+  });
+
+  it('gives Mockttp the whole head when Node refuses it in a later chunk', async () => {
+    errors.length = 0;
+    const c = await open();
+    c.client.write(`GET /whole HTTP/1.1\r\nHost: a.test\r\nX-Pad: ${'p'.repeat(5000)}\r\n`);
+    await c.server();
+    await wait(50);
+    c.client.write('Bad Header: x\r\n\r\n');
+    await expect.poll(() => errors.length).toBe(1);
+    expect(errors[0]).toMatchObject({
+      code: 'HPE_INVALID_HEADER_TOKEN',
+      method: 'GET',
+      url: 'http://a.test/whole',
+    });
+    c.client.destroy();
+  });
+
+  it('cuts a head too large at its last whole line', async () => {
+    errors.length = 0;
+    const c = await open();
+    const head = `GET /overflow HTTP/1.1\r\nHost: a.test\r\nX-A: ${'a'.repeat(9000)}\r\nX-B: ${'b'.repeat(9000)}\r\n\r\n`;
+    c.client.write(head.slice(0, 9500));
+    await c.server();
+    await wait(50);
+    c.client.write(head.slice(9500));
+    await expect.poll(() => errors.length).toBe(1);
+    expect(errors[0]).toMatchObject({
+      code: 'HPE_HEADER_OVERFLOW',
+      method: 'GET',
+      url: 'http://a.test/overflow',
+    });
+    c.client.destroy();
+  });
+
+  it('reports a connection closed part way through a head as before, with no method', async () => {
+    errors.length = 0;
+    const c = await open();
+    c.client.write(`GET /closed HTTP/1.1\r\nHost: a.test\r\n`);
+    const socket = await c.server();
+    await expect.poll(() => stateOf(socket)?.bytes).toBeGreaterThan(0);
+    c.client.end();
+    await expect.poll(() => errors.length).toBe(1);
+    expect(errors[0]!.method).toBeUndefined();
+    await expect.poll(() => stateOf(socket)?.chunks.length).toBe(0);
+    expect(stateOf(socket)!.open).toBe(false);
+  });
+});

@@ -138,7 +138,9 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     path,
     httpVersion: version === '2' ? '2.0' : version,
     headers,
-    headersCut: cut,
+    // Headers too large were always cut: Node refused them past 16 KB, and when they came in more
+    // than one read, what Mockttp has ends part way through (at a whole line, by Wirescry's patch).
+    headersCut: cut || event.errorCode === 'HPE_HEADER_OVERFLOW',
   };
 }
 

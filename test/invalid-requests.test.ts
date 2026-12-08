@@ -934,6 +934,221 @@ describe('requests the proxy cannot read', () => {
     expect(rowsFor('/while-paused')).toEqual([]);
   });
 
+  describe('a bad head that arrives in more than one read', () => {
+    // Node refuses it in a later chunk, and Mockttp read only that chunk: no method, so no row.
+    // Wirescry's patch (scripts/patch-mockttp.mjs, "whole heads") gives Mockttp the whole head.
+    const pieces = (text: string, size: number): string[] =>
+      text.match(new RegExp(`[\\s\\S]{1,${size}}`, 'g'))!;
+    const bigHead = (p: string, host = target()) =>
+      `GET http://${host}${p} HTTP/1.1\r\nHost: ${host}\r\nX-Small: 1\r\nCookie: ${'c'.repeat(40_000)}\r\nX-After: 2\r\n\r\n`;
+    const headersOf = async (row: ExchangeSummary) =>
+      (
+        await client.send<{ requestHeaders: [string, string][] }>({
+          command: 'getExchange',
+          exchangeId: row.id,
+        })
+      ).requestHeaders;
+
+    it('shows headers too large as 431 when they came in two reads', async () => {
+      const head = bigHead('/split-big-two');
+      const answer = await rawExchange(backend.proxyPort, [head.slice(0, 10_000), head.slice(10_000)], 50);
+      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const row = await invalidAt('/split-big-two');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
+      expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
+      expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+      const headers = await headersOf(row);
+      expect(headers).toContainEqual(['X-Small', '1']);
+      // The cookie was cut part way: it isn't shown cut, as if it were whole.
+      expect(headers.some(([n]) => n === 'Cookie')).toBe(false);
+    });
+
+    it('shows them when they came in pieces the size of network packets', async () => {
+      const answer = await rawExchange(backend.proxyPort, pieces(bigHead('/split-big-packets'), 1460), 5);
+      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const row = await invalidAt('/split-big-packets');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
+      expect(await headersOf(row)).toContainEqual(['X-Small', '1']);
+    });
+
+    it('shows no header cut part way, and says they were cut, when many headers came in pieces', async () => {
+      const many = Array.from(
+        { length: 40 },
+        (_, i) => `X-H${String(i).padStart(2, '0')}: ${'v'.repeat(600)}\r\n`,
+      ).join('');
+      const head = `GET http://${target()}/split-many HTTP/1.1\r\nHost: ${target()}\r\n${many}\r\n`;
+      const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 5);
+      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const row = await invalidAt('/split-many');
+      expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+      const headers = (await headersOf(row)).filter(([n]) => n.startsWith('X-H'));
+      expect(headers.length).toBeGreaterThan(10);
+      expect(headers.length).toBeLessThan(40);
+      for (const [, value] of headers) expect(value).toBe('v'.repeat(600));
+    });
+
+    it('shows a bad header that came in a later read than the request line', async () => {
+      const answer = await rawExchange(
+        backend.proxyPort,
+        [
+          `GET http://${target()}/split-bad HTTP/1.1\r\nHost: ${target()}\r\nX-Pad: ${'p'.repeat(10_000)}\r\n`,
+          'Bad Header: x\r\n\r\n',
+        ],
+        100,
+      );
+      expect(answer).toMatch(/^HTTP\/1\.1 400/);
+      const row = await invalidAt('/split-bad');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 400 });
+      expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_INVALID_HEADER_TOKEN' });
+    });
+
+    it('shows one after a good request and a request with a body on the same connection', async () => {
+      const body = 'b'.repeat(30_000);
+      const head = bigHead('/split-ka-big');
+      const answer = await rawExchange(
+        backend.proxyPort,
+        [
+          `GET http://${target()}/split-ka-good HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+          `POST http://${target()}/split-ka-post HTTP/1.1\r\nHost: ${target()}\r\nContent-Length: ${body.length}\r\n\r\n`,
+          ...pieces(body, 7000),
+          head.slice(0, 10_000),
+          head.slice(10_000),
+        ],
+        80,
+      );
+      // Each answer follows the last one's body directly.
+      expect(answer.match(/HTTP\/1\.1 \d+/g)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 200', 'HTTP/1.1 431']);
+      const row = await invalidAt('/split-ka-big');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
+      const post = latestExchange(client.messages, (e) => e.path === '/split-ka-post')!;
+      expect(post).toMatchObject({ method: 'POST', status: 200 });
+      expect(post.failure).toBeUndefined();
+    });
+
+    it('shows one inside a TLS tunnel, and the tunnel still works for a good request first', async () => {
+      const outer = await tunnelThroughProxy(backend.proxyPort, `localhost:${securePort}`);
+      const inner = tls.connect({ socket: outer, servername: 'localhost', rejectUnauthorized: false });
+      await new Promise((resolve) => inner.once('secureConnect', resolve));
+      inner.on('error', () => undefined);
+      let got = '';
+      inner.setEncoding('latin1');
+      inner.on('data', (d: string) => (got += d));
+      inner.write(`GET /split-tls-good HTTP/1.1\r\nHost: localhost:${securePort}\r\n\r\n`);
+      await expect.poll(() => got).toMatch(/^HTTP\/1\.1 200[\s\S]*ok$/);
+      const head = bigHead('/split-tls-big', `localhost:${securePort}`).replace(
+        `http://localhost:${securePort}/split-tls-big`,
+        '/split-tls-big',
+      );
+      inner.write(head.slice(0, 10_000));
+      await new Promise((r) => setTimeout(r, 100));
+      inner.write(head.slice(10_000));
+      await expect.poll(() => got).toMatch(/HTTP\/1\.1 431/);
+      inner.destroy();
+      const row = await invalidAt('/split-tls-big');
+      expect(row).toMatchObject({ method: 'GET', host: `localhost:${securePort}`, status: 431 });
+    });
+
+    it('shows one in plain HTTP inside a tunnel the same connection opened', async () => {
+      const head = `GET /split-connect-big HTTP/1.1\r\nHost: ${target()}\r\nCookie: ${'c'.repeat(40_000)}\r\n\r\n`;
+      const answer = await rawExchange(
+        backend.proxyPort,
+        [
+          `CONNECT ${target()} HTTP/1.1\r\nHost: ${target()}\r\n\r\n`,
+          head.slice(0, 10_000),
+          head.slice(10_000),
+        ],
+        150,
+      );
+      expect(answer.match(/^HTTP\/1\.1 \d+/gm)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 431']);
+      const row = await invalidAt('/split-connect-big');
+      expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
+    });
+
+    it('leaves HTTP/2 inside a TLS tunnel working', async () => {
+      const outer = await tunnelThroughProxy(backend.proxyPort, `localhost:${securePort}`);
+      const session = http2.connect(`https://localhost:${securePort}`, {
+        createConnection: () =>
+          tls.connect({
+            socket: outer,
+            servername: 'localhost',
+            rejectUnauthorized: false,
+            ALPNProtocols: ['h2'],
+          }),
+      });
+      session.on('error', () => undefined);
+      try {
+        const status = await new Promise<number>((resolve, reject) => {
+          const req = session.request({ ':path': '/split-h2-good' });
+          req.on('response', (h) => resolve(Number(h[':status'])));
+          req.on('error', reject);
+          req.resume();
+          req.end();
+        });
+        expect(status).toBe(200);
+      } finally {
+        session.close();
+      }
+    });
+
+    it('gives a good head in pieces its ordinary row, and no Invalid one', async () => {
+      const head = `GET http://${target()}/split-good HTTP/1.1\r\nHost: ${target()}\r\nX-Pad: ${'p'.repeat(8000)}\r\nConnection: close\r\n\r\n`;
+      const answer = await rawExchange(backend.proxyPort, pieces(head, 1460), 5);
+      expect(answer).toMatch(/^HTTP\/1\.1 200/);
+      await client.completed('/split-good');
+      expect(rowsFor('/split-good')).toHaveLength(1);
+      expect(latestExchange(client.messages, (e) => e.path === '/split-good')!.failure).toBeUndefined();
+    });
+
+    it('never takes a body for a head: a bad chunk after a pipelined request is marked as before', async () => {
+      const answer = await rawExchange(
+        backend.proxyPort,
+        [
+          `GET http://${target()}/pipe-get HTTP/1.1\r\nHost: ${target()}\r\n\r\n` +
+            `POST http://${target()}/pipe-post HTTP/1.1\r\nHost: ${target()}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n`,
+          '5\r\nhello\r\n',
+          'zz\r\nhello\r\n',
+        ],
+        150,
+      );
+      expect(answer).toMatch(/^HTTP\/1\.1 200/);
+      await settle('pipe');
+      expect(rowsFor('/pipe-post')).toHaveLength(1);
+      expect(latestExchange(client.messages, (e) => e.path === '/pipe-post')!.failure).toMatchObject({
+        kind: 'invalid',
+        code: 'HPE_INVALID_CHUNK_SIZE',
+      });
+      // No row made of body text.
+      expect(exchangesIn(client.messages).some((e) => !/^[A-Z]+$/.test(e.method))).toBe(false);
+    });
+
+    it('still shows no row for a connection closed or reset part way through a head', async () => {
+      const half = `GET http://${target()}/split-left HTTP/1.1\r\nHost: ${target()}\r\nX-Pad: ${'p'.repeat(3000)}`;
+      await new Promise<void>((resolve) => {
+        const socket = net.connect(backend.proxyPort, '127.0.0.1', async () => {
+          socket.write(half.slice(0, 1000));
+          await new Promise((r) => setTimeout(r, 50));
+          socket.write(half.slice(1000));
+          await new Promise((r) => setTimeout(r, 50));
+          socket.end();
+        });
+        socket.on('error', () => undefined);
+        socket.on('close', () => resolve());
+      });
+      await new Promise<void>((resolve) => {
+        const socket = net.connect(backend.proxyPort, '127.0.0.1', async () => {
+          socket.write(half.replace('/split-left', '/split-reset').slice(0, 1000));
+          await new Promise((r) => setTimeout(r, 50));
+          socket.resetAndDestroy();
+        });
+        socket.on('error', () => undefined);
+        socket.on('close', () => resolve());
+      });
+      await settle('split-left');
+      expect(rowsFor('/split-left')).toEqual([]);
+      expect(rowsFor('/split-reset')).toEqual([]);
+    });
+  });
+
   it('still records good requests normally after invalid ones', async () => {
     await settle('after-invalid');
     const good = latestExchange(client.messages, (e) => e.path === '/settle-after-invalid')!;
