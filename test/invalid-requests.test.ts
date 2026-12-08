@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import { MAX_HEADER_BYTES, MAX_PATH } from '../src/backend/invalid-request';
 import type { ExchangeSummary } from '../src/shared/api';
+import { MAX_QUOTED } from '../src/shared/failure';
 import {
   apiClient,
   localhostCertificate,
@@ -583,6 +584,24 @@ describe('requests the proxy cannot read', () => {
     const row = await invalidAt('/long-');
     expect(row.path.length).toBe(MAX_PATH);
     expect(row.url.length).toBeLessThan(MAX_PATH + 100);
+  });
+
+  it("caps the reason when it quotes a long request path that isn't one", async () => {
+    // Not http or https, so Mockttp refuses the path and quotes it in its message, whole.
+    const long = `ftp://user:pw@127.0.0.1/long-reason-${'r'.repeat(5000)}`;
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET ${long} HTTP/1.1\r\nHost: long-reason.test\r\n\r\n`,
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const pick = (e: ExchangeSummary) => e.host === 'long-reason.test';
+    await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
+    const row = latestExchange(client.messages, pick)!;
+    expect(row.failure!.code).toBe('PREPROCESSING_FAILED');
+    expect(row.failure!.message).toBe(
+      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ${long.slice(0, MAX_QUOTED - 'Invalid request path: '.length)}…).`,
+    );
+    expect(row.failure!.message.length).toBeLessThan(MAX_QUOTED + 100);
+    expect(row.failure!.detail).toBeUndefined();
   });
 
   it('records nothing while recording is paused, and again once it resumes', async () => {
