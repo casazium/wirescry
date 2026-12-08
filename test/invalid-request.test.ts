@@ -130,6 +130,32 @@ describe('describing a request the proxy could not read', () => {
     });
   });
 
+  it('caps the detail of an ERR_INVALID_ARG_VALUE that is not about a URL, keeping the reason generic', () => {
+    const detail = `The argument 'x' is bad. Received ${'v'.repeat(900)}`;
+    const failure = describeInvalidRequest('ERR_INVALID_ARG_VALUE', detail);
+    expect(failure.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: it isn't valid HTTP (ERR_INVALID_ARG_VALUE).",
+    );
+    expect(failure.detail).toBe(`${detail.slice(0, MAX_QUOTED)}…`);
+  });
+
+  it('keeps exactly MAX_QUOTED characters outside the basic plane whole, with no ellipsis', () => {
+    const astral = '😀'.repeat(MAX_QUOTED);
+    expect(describeInvalidRequest('PREPROCESSING_FAILED', astral).message).toBe(
+      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (${astral}).`,
+    );
+  });
+
+  it('says only part of the headers are shown after a capped reason', () => {
+    const long = `Invalid port: ${'k'.repeat(1000)}`;
+    expect(
+      invalidAnswer(event({}, { errorCode: 'PREPROCESSING_FAILED', errorMessage: long }), true).failure
+        .message,
+    ).toBe(
+      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (${long.slice(0, MAX_QUOTED)}…). Only the first 16 KB of its headers are shown.`,
+    );
+  });
+
   it("still reads Node's own check of a very long URL, quoting only the problem", () => {
     const nodeMessage = `The argument 'url' http://example.com:abc/${'p'.repeat(5000)}. Received 'Invalid port in url'`;
     expect(describeInvalidRequest('ERR_INVALID_ARG_VALUE', nodeMessage).message).toBe(

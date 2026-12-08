@@ -600,8 +600,19 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toBe(
       `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ${long.slice(0, MAX_QUOTED - 'Invalid request path: '.length)}…).`,
     );
-    expect(row.failure!.message.length).toBeLessThan(MAX_QUOTED + 100);
+    expect(row.failure!.message).not.toContain('r'.repeat(MAX_QUOTED));
     expect(row.failure!.detail).toBeUndefined();
+  });
+
+  it('replaces a tab, the one control character HTTP lets through, in the port the reason quotes', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      'GET /tab-port HTTP/1.1\r\nHost: a\tb:x\ty\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/tab-port');
+    expect(row.failure!.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\uFFFDy).",
+    );
   });
 
   it('records nothing while recording is paused, and again once it resumes', async () => {
