@@ -49,13 +49,23 @@ const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
-/** A header's value as sent, before cleaning. */
-function rawHeader(raw: unknown, name: string): string | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const pair: unknown = raw.find(
-    (p: unknown) => Array.isArray(p) && typeof p[0] === 'string' && p[0].toLowerCase() === name,
-  );
-  return Array.isArray(pair) && typeof pair[1] === 'string' ? pair[1] : undefined;
+// Mockttp's form of a host that could be IPv6, which it puts in brackets with a port.
+const IPV6_LITERAL_FORM = /^[0-9a-fA-F.]*:[0-9a-fA-F:.]*(%.+)?$/;
+
+/**
+ * Whether Mockttp built `url` from the request's destination and path, as it does for a request
+ * sent with a path: its host is the destination written Mockttp's way (in brackets if it could be
+ * IPv6, without the scheme's default port), and the rest is the path as sent.
+ */
+function builtByMockttp(url: string, request: ClientErrorEvent['request']): boolean {
+  const { destination, protocol, path } = request;
+  if (!destination || typeof path !== 'string') return false;
+  // (Any other port or scheme, or a name already in brackets, can't match: the path is then /.)
+  const name = IPV6_LITERAL_FORM.test(destination.hostname)
+    ? `[${destination.hostname}]`
+    : destination.hostname;
+  const port = destination.port === (protocol === 'https' ? 443 : 80) ? '' : `:${destination.port}`;
+  return url === `${protocol}://${name}${port}${path.startsWith('/') ? '' : '/'}${path}`;
 }
 
 /** The raw headers as text pairs, cleaned, keeping at most MAX_HEADER_BYTES. */
@@ -158,14 +168,14 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   }
   const destination = request.destination;
   const urlHost = usableHost(absolute?.host) ?? usableHost(unparsed?.host);
-  // A URL whose own host isn't usable (a % escape, a look-alike) gets the Host header's host, a
-  // guess, and its path would read as a path on that host: the path is /. Unless the URL's host is
-  // the Host header's as sent, as when Mockttp builds the URL of a request sent with a path from it.
-  const sentHost = absolute?.host ?? unparsed?.host;
+  // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
+  // its path would read as a path on that host: the path is /. Unless Mockttp built the URL itself
+  // from the Host header, for a request sent with a path: the row's host is then that header's (the
+  // destination's, the URL's, is as unusable).
   const pathFromOtherHost =
-    sentHost !== undefined &&
     urlHost === undefined &&
-    sentHost.toLowerCase() !== rawHeader(request.rawHeaders, 'host')?.toLowerCase();
+    (absolute !== undefined || unparsed !== undefined) &&
+    !builtByMockttp(rawUrl, request);
   const host =
     urlHost ??
     usableHost(header(headers, 'host')) ??

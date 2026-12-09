@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { harEntry, parseHar } from '../src/backend/har';
 import {
@@ -604,7 +606,8 @@ describe('reading a client-error event', () => {
     // URL drops these from a host, so the row would read google.com.
     for (const dropped of ['\u00ad', '\u200b', '\u2060', '\ufe0f', '\u034f']) {
       const row = at(`http://goo${dropped}gle.com/p?q`, [['Host', `goo${dropped}gle.com`]]);
-      expect(row).toMatchObject({ host: 'goo\uFFFDgle.com', path: '/p?q' });
+      // The URL's host is refused, so the path is / (see the path tests below).
+      expect(row).toMatchObject({ host: 'goo\uFFFDgle.com', path: '/' });
       expect(at(`http://goo${dropped}gle.com/p`)).toBeUndefined();
     }
     expect(at('http://google.com\u3164.evil.test/p', [['Host', 'google.com\u3164.evil.test']])?.host).toBe(
@@ -923,54 +926,74 @@ describe('an invalid request elsewhere in Wirescry', () => {
     }
   });
 
-  it("shows path / for a URL whose own host is refused, unless that host is the Host header's", () => {
-    const at = (url: string, host?: string) =>
-      parseClientError(event({ method: 'GET', url, rawHeaders: host ? [['Host', host]] : [] }));
-    // Another host: the URL's path would read as a path on it.
-    for (const url of [
+  it('shows path / for a URL whose own host is refused, unless Mockttp built it from the Host header', () => {
+    // Mockttp's own guess at the refused request, as the proxy gets it (the installed, patched copy).
+    const require = createRequire(import.meta.url);
+    const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
+    const { LastHopEncrypted } = require(path.join(packageDir, 'dist/util/socket-extensions.js')) as {
+      LastHopEncrypted: symbol;
+    };
+    const { tryToParseHttpRequest } = require(path.join(packageDir, 'dist/util/request-utils.js')) as {
+      tryToParseHttpRequest(input: Buffer, socket: object): Record<string, unknown>;
+    };
+    const sent = (target: string, host: string | undefined, socket: object = {}) =>
+      parseClientError({
+        request: tryToParseHttpRequest(
+          Buffer.from(
+            `GET ${target} HTTP/1.1\r\n${host === undefined ? '' : `Host: ${host}\r\n`}Bad Header: x\r\n\r\n`,
+          ),
+          socket,
+        ),
+      } as never);
+
+    // Sent with a path, and a Host that can't be shown as sent: Mockttp builds the URL from it, its
+    // own way (no default port, no leading zeros, brackets for IPv6). The path is kept.
+    for (const host of [
+      'x\u00ad.test',
+      'x\u00ad.test:80',
+      'x\u00ad.test:0080',
+      'x\u00ad.test:08080',
+      'x\u00ad.test:8080',
+      'x\u00ad.test:',
+      'X\u00ad.TEST',
+    ]) {
+      expect(sent('/secret?q=1', host), host).toMatchObject({ path: '/secret?q=1' });
+    }
+    expect(sent('/secret', 'x\u00ad.test:8080')?.host).toBe('x\uFFFD.test:8080');
+    // Over TLS, without its default port 443.
+    const tls = { [LastHopEncrypted]: true };
+    expect(sent('/secret', 'x\u00ad.test:443', tls)).toMatchObject({ protocol: 'https', path: '/secret' });
+    expect(sent('/secret', 'x\u00ad.test:80', tls)).toMatchObject({ protocol: 'https', path: '/secret' });
+    // An IPv6 address with a zone, which Mockttp puts in brackets.
+    expect(sent('/secret', 'fe80::1%eth0')).toMatchObject({ host: 'fe80::1%eth0', path: '/secret' });
+    // A target without its slash, which Mockttp adds.
+    expect(sent('secret', 'x\u00ad.test')?.path).toBe('/secret');
+
+    // An absolute URL whose own host is refused, with a Host naming another: that host, path /.
+    for (const target of [
       'http://%67oogle.com/secret',
       // A Cyrillic look-alike as it arrives: its UTF-8 bytes read one byte to a character.
       'http://g\u00d0\u00be\u00d0\u00begle.com/secret',
-      'http://goo\u00adgle.com/secret',
-      'http://exa mple.com:abc/secret',
+      `http://${'a'.repeat(300)}.test/secret`,
     ]) {
-      expect(at(url, 'other.test:abc')).toMatchObject({ host: 'other.test:abc', path: '/' });
-      expect(at(url, 'other.test')).toMatchObject({ host: 'other.test', path: '/' });
+      expect(sent(target, 'other.test:8080'), target).toMatchObject({ host: 'other.test:8080', path: '/' });
+      expect(sent(target, 'other.test:abc'), target).toMatchObject({ host: 'other.test:abc', path: '/' });
+      expect(sent(target, 'other.test:80'), target).toMatchObject({ host: 'other.test:80', path: '/' });
     }
-    // A URL that parses, with a host too long to show (over 260 characters).
-    expect(at(`http://${'a'.repeat(300)}.test/secret`, 'other.test')).toMatchObject({
-      host: 'other.test',
-      path: '/',
-    });
-    // The same host (as Mockttp builds the URL of a request sent with a path), in any case, with
-    // its hidden characters cleaned the same way: the path is kept.
-    expect(at('http://goo\u00adgle.com/secret', 'goo\u00adgle.com')).toMatchObject({
-      host: 'goo\uFFFDgle.com',
-      path: '/secret',
-    });
-    expect(at('http://GOO\u200bGLE.com/secret', 'goo\u200bgle.COM')?.path).toBe('/secret');
-    expect(at('http://a\u0085.test/secret', 'a\u0085.test')?.path).toBe('/secret');
-    // Close isn't the same: a different hidden character, or one more.
-    expect(at('http://goo\u00adgle.com/secret', 'goo\u200bgle.com')?.path).toBe('/');
-    expect(at('http://goo\u00adgle.com/secret', 'goo\u00ad\u00adgle.com')?.path).toBe('/');
-    expect(at('http://goo\u00adgle.com/secret', 'goo\uFFFDgle.com')?.path).toBe('/');
-    expect(at('http://goo\u00adgle.com/secret', 'google.com')).toMatchObject({
-      host: 'google.com',
-      path: '/',
-    });
-    // A URL whose host is usable keeps its path, whatever the Host header says: a look-alike sent
-    // as text is shown as punycode, not as the name it looks like.
-    expect(at('http://g\u043e\u043egle.com/secret', 'other.test')).toMatchObject({
-      host: 'xn--ggle-55da.com',
-      path: '/secret',
-    });
-    expect(at('http://real.test/secret', 'other.test:abc')).toMatchObject({
+    // Even with a Host the same as the URL's host: Mockttp didn't build that URL, the client sent it.
+    expect(sent('http://%67oogle.com/secret', '%67oogle.com')).toBeUndefined();
+    // A URL whose host is usable keeps its path, whatever the Host header says.
+    expect(sent('http://real.test/secret', 'other.test:abc')).toMatchObject({
       host: 'real.test',
       path: '/secret',
     });
-    expect(at('http://real.test:abc/secret', 'other.test')).toMatchObject({
-      host: 'real.test:abc',
-      path: '/secret',
-    });
+
+    // Inside a tunnel: Mockttp's destination is the tunnel's, not the Host header's. A URL it built
+    // from that destination, with a Host that can be shown: the Host's host and the path, as sent.
+    const tunnel = { servername: 'tun\u00ad.test' };
+    expect(sent('/secret', 'h.test', tunnel)).toMatchObject({ host: 'h.test', path: '/secret' });
+    // An absolute URL whose host is refused, inside a tunnel to another: the path is /.
+    const shown = sent('https://%67oogle.com/secret', '%67oogle.com', { servername: 'other.test' });
+    expect(shown?.path ?? '/').toBe('/');
   });
 });
