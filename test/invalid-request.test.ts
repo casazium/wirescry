@@ -973,6 +973,110 @@ describe('an invalid request elsewhere in Wirescry', () => {
     // A target without its slash, which Mockttp adds.
     expect(sent('secret', 'x\u00ad.test')?.path).toBe('/secret');
 
+    // A Host with a character that ends a URL's host: Mockttp joins it into the URL as it is, which
+    // would read as another host and a path never sent (x.test, /evil/secret). No host to show.
+    for (const host of [
+      'x.test\\evil',
+      'x\u00ad.test\\evil',
+      'x.test\\evil:8080',
+      'x.test/evil',
+      'u@x.test',
+      'x.test?q',
+      'x.test#f',
+    ]) {
+      expect(sent('/secret', host), host).toBeUndefined();
+    }
+    // Nor as the Host of a URL whose own host is refused.
+    expect(sent('http://%67oogle.com/secret', 'x.test\\evil')).toBeUndefined();
+    // An ordinary Host, in any case: as before.
+    expect(sent('/secret', 'A.TEST:8080')).toMatchObject({ host: 'a.test:8080', path: '/secret' });
+    // A URL the client sent with a backslash is read as a browser reads it: the backslash ends the host.
+    expect(sent('http://a\\b.test/secret', 'h.test')).toMatchObject({ host: 'a', path: '/b.test/secret' });
+    // Inside a tunnel, the URL is built from the tunnel's host, whatever the Host says.
+    expect(sent('/secret', 'x.test\\evil', { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '/secret',
+    });
+    // Hosts Mockttp writes its own way (a bracket it doesn't close, or that is followed by more,
+    // gains :80): the URL still starts with the Host as sent, so it says nothing either.
+    for (const host of [
+      '[::1]@evil.test',
+      '[::1]\\evil',
+      '[::1]/evil',
+      '[::1]?q',
+      '[x.test]\\evil',
+      '[::1\\evil',
+    ]) {
+      expect(sent('/secret', host), host).toBeUndefined();
+    }
+    // A URL the client sent, with such a Host: the URL's own host and path, as before.
+    expect(sent('http://a.test/secret', 'x.test\\evil')).toMatchObject({ host: 'a.test', path: '/secret' });
+    expect(sent('http://a.test/secret', 'u@x.test')).toMatchObject({ host: 'a.test', path: '/secret' });
+    expect(sent('http://a.test/secret', '')).toMatchObject({ host: 'a.test', path: '/secret' });
+    expect(sent('http://u@a.test/secret', '')).toMatchObject({ host: 'a.test', path: '/secret' });
+    // Inside a tunnel whose host has one of those characters (CONNECT answered 200), with no Host
+    // header: no host to show. Mockttp writes some of them its own way ("[::1]@evil.test:80:80").
+    for (const servername of [
+      'tun.test/evil:80',
+      'tun.test?q:80',
+      'tun.test\\evil',
+      '[::1]@evil.test:80',
+      '[::1]/evil:80',
+      ':80',
+    ]) {
+      expect(sent('/secret', undefined, { servername }), servername).toBeUndefined();
+    }
+    // With a Host header there: its host, and the path as sent.
+    expect(sent('/secret', 'x.test', { servername: '[::1]@evil.test:80' })).toMatchObject({
+      host: 'x.test',
+      path: '/secret',
+    });
+    // A URL the client sent is read as sent, whatever the Host header: Mockttp didn't build it.
+    expect(sent('http://u@a.test/secret', 'u@a.test')).toMatchObject({ host: 'a.test', path: '/secret' });
+    expect(sent('http://u@a.test?q', 'u@a.test')).toMatchObject({ host: 'a.test', path: '/?q' });
+    // A URL that doesn't end with the path sent isn't one Mockttp built from a host it knows: no
+    // host from it.
+    expect(
+      parseClientError({ request: { method: 'GET', url: 'http://a.test/other', path: '/secret' } } as never),
+    ).toBeUndefined();
+    expect(
+      parseClientError({ request: { method: 'GET', url: 'http://a.test/secret', path: '/secret' } } as never),
+    ).toMatchObject({ host: 'a.test', path: '/secret' });
+    // An empty target (two spaces in the request line): Mockttp builds the URL from the host alone.
+    expect(sent('', 'x.test\\evil')).toBeUndefined();
+    expect(sent('', '[::1]@evil.test')).toBeUndefined();
+    expect(sent('', undefined, { servername: 'tun.test?q:80' })).toBeUndefined();
+    expect(sent('', 'x.test')).toMatchObject({ host: 'x.test', path: '/' });
+    // A target without its slash, with a host that can't be read: the path as Mockttp gives it.
+    expect(sent('secret', 'x.test', { servername: 'tun.test?q:80' })).toMatchObject({
+      host: 'x.test',
+      path: '/secret',
+    });
+    // Empty brackets are no host.
+    expect(sent('/secret', '[]')).toBeUndefined();
+    // A Host with no name: Mockttp's URL (http:///secret) would read as host secret.
+    expect(sent('/secret', ':80')).toBeUndefined();
+    expect(sent('/secret', '')).toBeUndefined();
+    // A tunnel whose host has a slash: Mockttp's URL reads as a path never sent. The Host header's
+    // host, with the path as sent; with no Host header, no host to show.
+    const odd = { servername: 'tun.test/evil:80' };
+    expect(sent('/secret', 'x.test', odd)).toMatchObject({ host: 'x.test', path: '/secret' });
+    expect(sent('/secret', undefined, odd)).toBeUndefined();
+    // With no Host header, Mockttp takes its destination from a URL the client sent: that URL is
+    // read as sent, user details and all, in a tunnel or not.
+    expect(sent('http://u@a.test/secret', undefined)).toMatchObject({ host: 'a.test', path: '/secret' });
+    expect(sent('http://u@a.test/secret', undefined, { servername: 'tun.test' })).toMatchObject({
+      host: 'a.test',
+      path: '/secret',
+    });
+    expect(sent('http://a.test?q', undefined)).toMatchObject({ host: 'a.test', path: '/?q' });
+    expect(sent('http://a\\b.test/secret', undefined)).toMatchObject({ host: 'a', path: '/b.test/secret' });
+    // A tunnel with no Host header: its host and the path as sent.
+    expect(sent('/secret', undefined, { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '/secret',
+    });
+
     // An absolute URL whose own host is refused, with a Host naming another: that host, path /.
     for (const target of [
       'http://%67oogle.com/secret',

@@ -32,6 +32,8 @@ export const WHOLE_HEAD_MARKER: string;
 export const REQUEST_LINE_MARKER: string;
 /** Marks the part that keeps a refused request's URL when its Host has no valid port (UTILS_TARGET). */
 export const HOST_PORT_MARKER: string;
+/** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
+export const TARGET_PATH_MARKER: string;
 /** The code SERVER_EDITS inserts to keep request heads' chunks. */
 export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */
