@@ -1390,8 +1390,8 @@ describe('an invalid request elsewhere in Wirescry', () => {
       expect(sent('/secret?q=1', host), host).toMatchObject({ host, path: '/secret?q=1' });
       expect(detail('/secret', host)?.destination, host).toBeUndefined();
     }
-    // As Mockttp first read it, for the record: x.test, port 8.
-    expect(guess('/secret', 'x.test:8e1')).toMatchObject({ destination: { hostname: 'x.test', port: 8 } });
+    // Mockttp no longer reads it as x.test, port 8 (Wirescry's patch "ports are digits"): no destination.
+    expect(guess('/secret', 'x.test:8e1').destination).toBeUndefined();
     // The default port read from "80x": the URL Mockttp built has no port, and read as x.test.
     expect(sent('/secret', 'x.test:80x')).toMatchObject({ host: 'x.test:80x', path: '/secret' });
     // In brackets, an IPv6 address.
@@ -1404,7 +1404,7 @@ describe('an invalid request elsewhere in Wirescry', () => {
     });
     // A port with a character that ends a host: no host to show, so no row, rather than x.test.
     for (const host of ['x.test:80\\evil', 'x.test:8080\\evil', 'x.test:80 evil']) {
-      expect(guess('/secret', host).destination, host).toMatchObject({ hostname: 'x.test' });
+      expect(guess('/secret', host).destination, host).toBeUndefined();
       expect(sent('/secret', host), host).toBeUndefined();
       expect(detail('/secret', host), host).toBeUndefined();
     }
@@ -1438,7 +1438,7 @@ describe('an invalid request elsewhere in Wirescry', () => {
       ),
       {},
     );
-    expect(long).toMatchObject({ destination: { hostname: 'x.test', port: 8 } });
+    expect(long.destination).toBeUndefined();
     // The Host is past what's kept, so there's no host to show: no row, rather than x.test:8.
     expect(parseClientError({ request: long } as never)).toBeUndefined();
     // The same Host sooner is shown as sent.

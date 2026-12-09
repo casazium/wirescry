@@ -33,7 +33,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: client error reasons',
   ],
   // URL_MARKERS.
-  'dist/util/url.js': ['Wirescry patch: IPv6 authority with a port'],
+  'dist/util/url.js': ['Wirescry patch: IPv6 authority with a port', 'Wirescry patch: ports are digits'],
   // CERT_MARKERS.
   'dist/util/certificates.js': ['Wirescry patch: certificates for unnamed tunnels'],
   // PASSTHROUGH_MARKERS.

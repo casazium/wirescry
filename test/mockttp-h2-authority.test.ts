@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   H2_RESET_MARKER,
   IPV6_AUTHORITY_MARKER,
+  STRICT_PORT_MARKER,
   LISTEN_EDITS,
   LISTEN_TARGET,
   patchText,
@@ -80,7 +81,7 @@ async function listenOnFourDigitPort(server: http.Server): Promise<number> {
 
 describe('the Mockttp patch script, for IPv6 authorities and requests Mockttp cannot read', () => {
   it('applies each part once, and leaves it alone after', () => {
-    expect(URL_EDITS.map((edit) => edit.name)).toEqual(['ipv6-authority-port']);
+    expect(URL_EDITS.map((edit) => edit.name)).toEqual(['ipv6-authority-port', 'strict-port']);
     for (const [target, edits] of [
       [URL_TARGET, URL_EDITS],
       [LISTEN_TARGET, LISTEN_EDITS],
@@ -95,6 +96,7 @@ describe('the Mockttp patch script, for IPv6 authorities and requests Mockttp ca
       expect(patchText(once, edits, target)).toBe(once);
     }
     expect(URL_EDITS[0]!.tag).toContain(IPV6_AUTHORITY_MARKER);
+    expect(URL_EDITS[1]!.tag).toContain(STRICT_PORT_MARKER);
     expect(LISTEN_EDITS[1]!.tag).toContain(H2_RESET_MARKER);
   });
 

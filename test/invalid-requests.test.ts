@@ -354,6 +354,59 @@ describe('requests the proxy cannot read', () => {
     expect(inTunnel).toMatchObject({ host: '127.0.0.1:abc', path: '/abs-tunnel?t=1', status: 400 });
   });
 
+  it("refuses what is sent through a tunnel whose port isn't digits, and sends nothing on", async () => {
+    // Mockttp read "<port>x" as <port>, and sent each request to it as if the client had asked.
+    for (const [suffix, p] of [
+      ['x', '/tun-port-x'],
+      ['e1', '/tun-port-e1'],
+    ] as const) {
+      const tunnel = `localhost:${upstreamPort}${suffix}`;
+      const answer = await rawExchange(backend.proxyPort, [
+        `CONNECT ${tunnel} HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`,
+        `GET ${p} HTTP/1.1\r\nHost: localhost:${upstreamPort}\r\n\r\n`,
+      ]);
+      expect(answer, tunnel).toMatch(/^HTTP\/1\.1 200 OK\r\n\r\nHTTP\/1\.1 400/);
+      const row = await invalidAt(p);
+      expect(row.failure, tunnel).toMatchObject({ kind: 'invalid', code: 'PREPROCESSING_FAILED' });
+      expect(row.failure!.message, tunnel).toContain(`Invalid port: ${upstreamPort}${suffix}`);
+    }
+    expect(seen.some((line) => line.includes('/tun-port-'))).toBe(false);
+  });
+
+  it('refuses a request whose Host port is not digits, rather than sending it to the digits', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET /plain-port-e1 HTTP/1.1\r\nHost: localhost:${upstreamPort}e1\r\n\r\n`,
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/plain-port-e1');
+    expect(row).toMatchObject({ host: `localhost:${upstreamPort}e1`, path: '/plain-port-e1', status: 400 });
+    expect(row.failure!.message).toContain(`Invalid port: ${upstreamPort}e1`);
+    expect(seen.some((line) => line.includes('/plain-port-e1'))).toBe(false);
+  });
+
+  it('still tunnels and sends on with a port of digits, a leading zero or space included', async () => {
+    for (const [tunnel, p] of [
+      [`localhost:${upstreamPort}`, '/tun-port-digits'],
+      [`localhost:0${upstreamPort}`, '/tun-port-zero'],
+    ] as const) {
+      const answer = await rawExchange(backend.proxyPort, [
+        `CONNECT ${tunnel} HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`,
+        `GET ${p} HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`,
+      ]);
+      expect(answer, tunnel).toContain(`ok ${p}`);
+      expect(seen, tunnel).toContain(`GET ${p}`);
+    }
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET /plain-port-digits HTTP/1.1\r\nHost: localhost:${upstreamPort}\r\n\r\n`,
+    ]);
+    expect(answer).toContain('ok /plain-port-digits');
+    // A space after the colon, which Mockttp always skipped: the port is still its digits.
+    const spaced = await rawExchange(backend.proxyPort, [
+      `GET /plain-port-space HTTP/1.1\r\nHost: localhost: ${upstreamPort}\r\n\r\n`,
+    ]);
+    expect(spaced).toContain('ok /plain-port-space');
+  });
+
   it("doesn't mark a bad Host inside a tunnel to a host name: the request goes to the tunnel's host", async () => {
     // Wirescry sends a request in a tunnel to the tunnel's host and doesn't read its Host header, so
     // a Host whose port isn't a number is no reason to refuse it (most HTTPS traffic is like this).

@@ -34,6 +34,8 @@ export const REQUEST_LINE_MARKER: string;
 export const HOST_PORT_MARKER: string;
 /** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
 export const TARGET_PATH_MARKER: string;
+/** Marks the part that takes a port only when it is ASCII digits (URL_TARGET). */
+export const STRICT_PORT_MARKER: string;
 /** The code SERVER_EDITS inserts to keep request heads' chunks. */
 export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */
