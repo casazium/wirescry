@@ -59,9 +59,11 @@ const ABSOLUTE = /^https?:\/\//i;
  * makes them disagree; without one, both read the host that ends at the backslash.
  */
 function hostInDoubt(url: string): boolean {
-  // Backslashes right after the "//" a browser skips, and the other puts before the "@": both
-  // read the host after it.
-  const authority = (/^https?:\/\/([^/?#]*)/i.exec(url)?.[1] ?? '').replace(/^\\+/, '');
+  // A browser skips every slash and backslash after the scheme, so its host can follow three
+  // slashes, or two and a backslash. The other parser puts backslashes before the host in the user
+  // details (`http://\\user:pw@a.test`): with none after the host's start, both read the host after
+  // the "@".
+  const authority = /^https?:[/\\]*([^/?#]*)/i.exec(url)?.[1] ?? '';
   const backslash = authority.indexOf('\\');
   return backslash >= 0 && authority.indexOf('@', backslash) >= 0;
 }
@@ -74,7 +76,7 @@ function hostInDoubt(url: string): boolean {
  */
 function fromDoubtfulUrl(url: string, hostname: string): boolean {
   if (!hostInDoubt(url)) return false;
-  const read = (/^https?:\/\/([^/\\?#]*)/i.exec(url)?.[1] ?? '').toLowerCase();
+  const read = (/^https?:[/\\]*([^/\\?#]*)/i.exec(url)?.[1] ?? '').toLowerCase();
   const name = hostname.toLowerCase();
   return [name, `[${name}]`].some((form) => read === form || read.startsWith(`${form}:`));
 }

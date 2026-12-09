@@ -1116,6 +1116,12 @@ describe('an invalid request elsewhere in Wirescry', () => {
       'HTTP://u\\@a.test/x',
       'http://a.test\\x@b.test/y',
       'http://a.test\\\\x@b.test/y',
+      // Extra slashes or backslashes before the host, which a browser skips.
+      'http:///user:12345\\@a.test/x',
+      'http:////user:12345\\@a.test/x',
+      'http://\\/user:12345\\@a.test/x',
+      'http://\\\\/user\\@a.test/x',
+      'http:///user\\@a.test/x',
     ]) {
       expect(sent(target, 'h.test'), target).toMatchObject({ host: 'h.test', path: '/' });
       expect(sent(target, undefined), target).toBeUndefined();
