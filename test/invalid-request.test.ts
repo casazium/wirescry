@@ -90,7 +90,7 @@ describe('describing a request the proxy could not read', () => {
     );
   });
 
-  it("leaves the user name and password out of a request target the reason quotes, as a row's URL does", () => {
+  it('leaves the user name and password out of a request target the reason quotes', () => {
     const reason = (text: string, code = 'PREPROCESSING_FAILED') => {
       const message = describeInvalidRequest(code, text).message;
       const m = /its destination isn't valid \(([^]*)\)\.$/.exec(message);
@@ -1203,7 +1203,7 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(sent('http://\\\\user:pw@a.test/x', 'h.test')).toMatchObject({ host: 'a.test', path: '/x' });
     expect(sent('http://u:p@a.test:abc/x', 'h.test')).toMatchObject({ host: 'a.test:abc', path: '/x' });
     // A target that is neither a path nor an http(s) URL, which Node refuses: shown as a path, without
-    // its user name and password, as a URL's are left out. The rest as sent.
+    // its user name and password, as in the reason. The rest as sent.
     const userInfo: [string, string][] = [
       ['http:/user:pw@a.test/x', '/http:/a.test/x'],
       ['http:user:pw@a.test/x', '/a.test/x'],

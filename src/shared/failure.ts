@@ -219,8 +219,9 @@ const QUOTES_TARGET = /^(Invalid request path|Ambiguous request URL): /;
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]+/;
 
 /**
- * A request target with the user name and password (`user:password@`) taken out, as a request's
- * row leaves them out of its URL. Its authority, after a scheme and the slashes after it (or from
+ * A request target with the user name and password (`user:password@`) taken out. An Invalid row
+ * shows a target the proxy couldn't read as text, in its path or its reason, where they would read
+ * as part of it; Wirescry didn't send it on. (An ordinary row's URL keeps them, as sent.) Its authority, after a scheme and the slashes after it (or from
  * its start, with none), ends at the next `/`, `?` or `#`; everything up to its last `@` goes. Where
  * a parser would end it sooner (a `\`), more is taken out, never less.
  */

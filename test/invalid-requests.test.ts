@@ -925,7 +925,7 @@ describe('requests the proxy cannot read', () => {
     await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
     const row = latestExchange(client.messages, pick)!;
     expect(row.failure!.code).toBe('PREPROCESSING_FAILED');
-    // Without its user name and password, as a row's URL leaves them out.
+    // Without its user name and password: an Invalid row's reason leaves them out.
     const shown = long.replace('user:pw@', '');
     expect(row.failure!.message).toBe(
       `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ${shown.slice(0, MAX_QUOTED - 'Invalid request path: '.length)}…).`,
