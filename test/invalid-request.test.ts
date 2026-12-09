@@ -907,4 +907,18 @@ describe('an invalid request elsewhere in Wirescry', () => {
   it("can't be asked of its server: it never reached one", () => {
     expect(upstreamTargetOf(invalid, [])).toEqual({ refused: "It didn't reach a server." });
   });
+
+  it("takes the path from the URL Mockttp gives, as sent, and / for a target that isn't a path", () => {
+    const at = (url: unknown, host = 'a.test:abc') =>
+      parseClientError(event({ method: 'GET', url, path: '/from-path', rawHeaders: [['Host', host]] }));
+    // Mockttp now gives the target as sent when the Host's port can't be read.
+    expect(at('/p?q=1')).toMatchObject({ host: 'a.test:abc', path: '/p?q=1' });
+    expect(at('/a\u202eb')?.path).toBe('/a\uFFFDb');
+    // The URL wins over Mockttp's path.
+    expect(at('/from-url')?.path).toBe('/from-url');
+    // A target that isn't a path: /, never the text.
+    for (const target of ['evil.test:443', '*', 'ftp://x/y', 'no-slash', 42, undefined]) {
+      expect(at(target)?.path).toBe('/');
+    }
+  });
 });
