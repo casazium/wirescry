@@ -77,18 +77,19 @@ const portOf = (wss: WebSocketServer) => (wss.address() as net.AddressInfo).port
 const socketOf = (ws: WebSocket) => (ws as unknown as { _socket: net.Socket })._socket;
 
 /** Pings 5 at a time every 5 ms until a ping fails, the connection closes, or `ms` pass. */
-function pingSteadily(ws: WebSocket, ms: number): Promise<{ cut: boolean; pings: number }> {
+function pingSteadily(ws: WebSocket, ms: number): Promise<{ cut: boolean; pings: number; code?: number }> {
   const data = Buffer.alloc(125);
   const stopAt = Date.now() + ms;
   return new Promise((resolve) => {
     let pings = 0;
     let done = false;
-    const finish = (cut: boolean) => {
+    // With the close code, if it closed: 1006 when Wirescry cut it, 1005 when the far end closed.
+    const finish = (cut: boolean, code?: number) => {
       if (done) return;
       done = true;
-      resolve({ cut, pings });
+      resolve({ cut, pings, ...(code === undefined ? {} : { code }) });
     };
-    ws.once('close', () => finish(true));
+    ws.once('close', (code: number) => finish(true, code));
     const turn = () => {
       if (done) return;
       if (Date.now() > stopAt) return finish(false);
@@ -112,7 +113,7 @@ function pingWhileAnswered(
   ws: WebSocket,
   ms: number,
   arrived: () => number = () => Infinity,
-): Promise<{ cut: boolean; pings: number }> {
+): Promise<{ cut: boolean; pings: number; code?: number }> {
   const stopAt = Date.now() + ms;
   const answered = new Set<number>();
   ws.on('pong', (data: Buffer) => {
@@ -122,12 +123,13 @@ function pingWhileAnswered(
     let sent = 0;
     let pings = 0;
     let done = false;
-    const finish = (cut: boolean) => {
+    // With the close code, if it closed: 1006 when Wirescry cut it, 1005 when the far end closed.
+    const finish = (cut: boolean, code?: number) => {
       if (done) return;
       done = true;
-      resolve({ cut, pings });
+      resolve({ cut, pings, ...(code === undefined ? {} : { code }) });
     };
-    ws.once('close', () => finish(true));
+    ws.once('close', (code: number) => finish(true, code));
     const turn = () => {
       if (done) return;
       if (Date.now() > stopAt) return finish(false);
@@ -209,11 +211,12 @@ describe('a WebSocket peer that floods pings', () => {
       let pongs = 0;
       client.on('pong', () => pongs++);
       const result = await pingWhileAnswered(client, 2_000, () => serverPings);
-      expect(result.cut).toBe(false);
-      // More than ws lets wait unanswered: so had Wirescry not answered them, it would have cut.
+      expect(result).toMatchObject({ cut: false });
+      // More than ws's 60: had Wirescry's pongs waited unsent, it would have cut at the 61st.
       expect(result.pings).toBeGreaterThan(60);
+      // Two pongs for each ping: Wirescry's own, and the server's passed back.
       await expect
-        .poll(() => serverPings === result.pings && pongs >= result.pings, { timeout: 10_000 })
+        .poll(() => serverPings === result.pings && pongs === 2 * result.pings, { timeout: 10_000 })
         .toBe(true);
       const reply = new Promise<string>((resolve) => client.once('message', (m) => resolve(String(m))));
       client.send('open still');
@@ -269,7 +272,7 @@ describe('a WebSocket peer that floods pings', () => {
     try {
       await opened(client);
       const result = await pingWhileAnswered(client, 2_000);
-      expect(result.cut).toBe(false);
+      expect(result).toMatchObject({ cut: false });
       expect(result.pings).toBeGreaterThan(60);
       await expect.poll(() => pongs >= result.pings, { timeout: 10_000 }).toBe(true);
       expect(client.readyState).toBe(WebSocket.OPEN);

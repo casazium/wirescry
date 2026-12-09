@@ -71,6 +71,25 @@ function builtByMockttp(url: string, request: ClientErrorEvent['request']): stri
   return url === `${protocol}://${host}${path.startsWith('/') ? '' : '/'}${path}` ? host : undefined;
 }
 
+/**
+ * An absolute URL from the first / after its host, or undefined. (A URL whose host Mockttp ends at a
+ * backslash, ? or # can't match the URL Mockttp builds from its host: that always has a / there.)
+ */
+function pathOfAbsolute(url: string): string | undefined {
+  const scheme = /^https?:\/\//i.exec(url);
+  const at = scheme ? url.indexOf('/', scheme[0].length) : -1;
+  return at === -1 ? undefined : url.slice(at);
+}
+
+/** A header's value as sent, before cleaning: the first, if there are more. */
+function rawHeader(raw: unknown, name: string): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const pair: unknown = raw.find(
+    (p: unknown) => Array.isArray(p) && typeof p[0] === 'string' && p[0].toLowerCase() === name,
+  );
+  return Array.isArray(pair) && typeof pair[1] === 'string' ? pair[1] : undefined;
+}
+
 /** The raw headers as text pairs, cleaned, keeping at most MAX_HEADER_BYTES. */
 function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
   const headers: Header[] = [];
@@ -172,15 +191,24 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     }
   }
   const destination = request.destination;
-  // Mockttp joins a Host header into the URL it builds as it is, so one with a character that ends
-  // a URL's host ("u@x.test", or a backslash) would read as another host and an invented path: such
-  // a URL says nothing, and is no URL Mockttp built from a host.
-  const builtHost = builtByMockttp(rawUrl, request);
-  const built = builtHost !== undefined && !/[\\/?#@]/.test(builtHost);
-  const urlHost =
-    builtHost !== undefined && !built
-      ? undefined
-      : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
+  // Mockttp builds the URL of a request sent with a path from its destination (the Host header's
+  // host, or a tunnel's), joined in as it is. A host with a character that ends a URL's host
+  // ("u@x.test", "[::1]\\evil"), or none, then reads as another host and a path never sent, so
+  // such a URL says nothing: no host from it, and the path as sent. Mockttp's own form of the host
+  // isn't always the header's ("[::1]\\evil" gains ":80"), so a URL that starts with the Host header
+  // as sent counts as built from it too.
+  const sentHost = rawHeader(request.rawHeaders, 'host');
+  // With no Host header (or an empty one), Mockttp takes its destination from a URL the client sent, which so matches
+  // what Mockttp would build. Such a URL's path is the path Mockttp gives; that of a URL built from
+  // a tunnel's host with a / in it ("tun.test/evil") isn't.
+  const sentAbsolute =
+    !sentHost && typeof request.path === 'string' && pathOfAbsolute(rawUrl) === request.path;
+  const builtHost = sentAbsolute ? undefined : builtByMockttp(rawUrl, request);
+  const joinedHost =
+    builtHost ??
+    (sentHost && rawUrl.startsWith(`${String(request.protocol)}://${sentHost}`) ? sentHost : undefined);
+  const unreadable = joinedHost !== undefined && (joinedHost === '' || /[\\/?#@]/.test(joinedHost));
+  const urlHost = unreadable ? undefined : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
   // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
   // its path would read as a path on that host: the path is /. Unless Mockttp built the URL itself
   // from the Host header, for a request sent with a path: the row's host is then that header's (the
@@ -203,15 +231,19 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   const scheme =
     absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
-  const rawPath = absolute
-    ? `${absolute.pathname}${absolute.search}`
-    : unparsed
-      ? unparsed.path.startsWith('?')
-        ? `/${unparsed.path}`
-        : unparsed.path
-      : rawUrl.startsWith('/')
-        ? rawUrl
-        : (header(headers, ':path') ?? '/');
+  const rawPath = unreadable
+    ? typeof request.path === 'string'
+      ? request.path
+      : '/'
+    : absolute
+      ? `${absolute.pathname}${absolute.search}`
+      : unparsed
+        ? unparsed.path.startsWith('?')
+          ? `/${unparsed.path}`
+          : unparsed.path
+        : rawUrl.startsWith('/')
+          ? rawUrl
+          : (header(headers, ':path') ?? '/');
   const path = pathFromOtherHost ? '/' : clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
   // Mockttp gives whatever follows "HTTP/" in the request line, which may be anything: a tab and
   // text after it would show as part of the protocol.
