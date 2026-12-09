@@ -61,6 +61,8 @@ function builtByMockttp(url: string, request: ClientErrorEvent['request']): bool
   const { destination, protocol, path } = request;
   if (!destination || typeof path !== 'string') return false;
   // (Any other port or scheme, or a name already in brackets, can't match: the path is then /.)
+  // Inside a tunnel the destination is the tunnel's, and a URL sent naming that host matches too:
+  // the row is then the one a request sent with a path gives there.
   const name = IPV6_LITERAL_FORM.test(destination.hostname)
     ? `[${destination.hostname}]`
     : destination.hostname;
@@ -95,6 +97,8 @@ function usableHost(host: string | undefined): string | undefined {
   if (!host || host.length > MAX_HOST || /[\s/?#@]/.test(host) || HIDDEN.test(host)) return undefined;
   // The name, and the port after its last colon (after the brackets of an IPv6 address).
   const colon = host.startsWith('[') ? host.indexOf(']') + 1 : host.lastIndexOf(':');
+  // No name before the port (":80", as Mockttp gives for http:///p): no host.
+  if (colon === 0 && host.startsWith(':')) return undefined;
   const name = colon > 0 ? host.slice(0, colon) : host;
   const rawPort = colon > 0 ? host.slice(colon) : '';
   if (rawPort && !rawPort.startsWith(':')) return undefined;

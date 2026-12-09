@@ -413,6 +413,10 @@ describe('reading a client-error event', () => {
     expect(bad('http://example.com:abc#only')).toMatchObject({ path: '/' });
     expect(bad('http://[::1]:abc/v6')).toMatchObject({ host: '[::1]:abc', path: '/v6' });
     expect(bad('http://[::1/v6')).toMatchObject({ host: '[::1', path: '/v6' });
+    // A port with no name before it is no host; a name of colons (IPv6 without brackets) is one.
+    expect(bad('http://:80/p')).toBeUndefined();
+    expect(bad('http://:abc/p', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
+    expect(bad('http://::1:abc/p')).toMatchObject({ host: '::1:abc', path: '/p' });
     // Only http and https URLs are split: others keep the Host header and no path, as before.
     for (const url of ['ws://example.com:abc/w', 'foo://example.com:abc/f']) {
       expect(bad(url, [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
@@ -994,6 +998,21 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(sent('/secret', 'h.test', tunnel)).toMatchObject({ host: 'h.test', path: '/secret' });
     // An absolute URL whose host is refused, inside a tunnel to another: the path is /.
     const shown = sent('https://%67oogle.com/secret', '%67oogle.com', { servername: 'other.test' });
-    expect(shown?.path ?? '/').toBe('/');
+    expect(shown).toMatchObject({ host: 'other.test:80', path: '/' });
+
+    // No host in the URL, and no Host header to build one from: no host to show the path on.
+    expect(sent('http:///secret:abc', undefined)).toBeUndefined();
+    expect(sent('http:///secret:abc', '')).toBeUndefined();
+    expect(sent('http:///secret:abc', 'h.test')).toMatchObject({ host: 'h.test', path: '/' });
+    // Two Host headers: Mockttp builds the URL from neither, and the path sent is kept.
+    const twice = parseClientError({
+      request: tryToParseHttpRequest(
+        Buffer.from(
+          'GET /secret HTTP/1.1\r\nHost: x\u00ad.test\r\nHost: other.test\r\nBad Header: x\r\n\r\n',
+        ),
+        {},
+      ),
+    } as never);
+    expect(twice).toMatchObject({ path: '/secret' });
   });
 });
