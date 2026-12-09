@@ -240,8 +240,8 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
   // A target that is neither a path nor an http(s) URL, which Node refused (`http:/user:pw@a.test/x`,
-  // `user:pw@a.test/x`), shows as a path: without its user name and password, as a URL's are left
-  // out of a row and of the reason. Only the path shown: the host is decided from it as sent, as
+  // `user:pw@a.test/x`), shows as a path: without its user name and password, as in the reason (see
+  // targetWithoutUserInfo). Only the path shown: the host is decided from it as sent, as
   // taking them out can make it read as another URL (`x@http://evil.test/`).
   const shownTarget = target !== undefined && built ? targetWithoutUserInfo(target) : target;
   const shown =

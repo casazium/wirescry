@@ -320,6 +320,38 @@ describe('requests the proxy cannot read', () => {
     expect(inTunnel).toMatchObject({ host: '127.0.0.1:abc', path: '/abs-tunnel?t=1', status: 400 });
   });
 
+  it("doesn't mark a bad Host inside a tunnel to a host name: the request goes to the tunnel's host", async () => {
+    // Wirescry sends a request in a tunnel to the tunnel's host and doesn't read its Host header, so
+    // a Host whose port isn't a number is no reason to refuse it (most HTTPS traffic is like this).
+    const answer = await rawExchange(backend.proxyPort, [
+      `CONNECT localhost:${upstreamPort} HTTP/1.1\r\nHost: localhost:${upstreamPort}\r\n\r\n`,
+      'GET /tunnel-name-bad-host HTTP/1.1\r\nHost: localhost:abc\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 200/);
+    expect(answer).toContain('ok /tunnel-name-bad-host');
+    expect(seen).toContain('GET /tunnel-name-bad-host');
+    await expect.poll(() => rowsFor('/tunnel-name-bad-host').length).toBe(1);
+    const row = rowsFor('/tunnel-name-bad-host')[0]!;
+    // The tunnel's host, not the Host header's.
+    expect(row.host).toBe(`localhost:${upstreamPort}`);
+    await expect.poll(() => latestExchange(client.messages, (e) => e.id === row.id)?.status).toBe(200);
+    expect(latestExchange(client.messages, (e) => e.id === row.id)?.failure).toBeUndefined();
+  });
+
+  it('marks a bad Host inside a tunnel to an IP address, and sends nothing on', async () => {
+    // A tunnel to an IP address: Mockttp reads the host from the Host header, and refuses its port.
+    const answer = await rawExchange(backend.proxyPort, [
+      `CONNECT 127.0.0.1:${upstreamPort} HTTP/1.1\r\nHost: 127.0.0.1:${upstreamPort}\r\n\r\n`,
+      'GET /tunnel-ip-bad-host HTTP/1.1\r\nHost: 127.0.0.1:abc\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 200/);
+    expect(answer).toMatch(/\r\n\r\nHTTP\/1\.1 400/);
+    const row = await invalidAt('/tunnel-ip-bad-host');
+    expect(row.failure).toMatchObject({ kind: 'invalid', code: 'PREPROCESSING_FAILED' });
+    expect(row.failure!.message).toContain('Invalid port: abc');
+    expect(seen).not.toContain('GET /tunnel-ip-bad-host');
+  });
+
   it('keeps the path and says why, for a proxy request whose URL has a port out of range', async () => {
     const answer = await rawExchange(backend.proxyPort, [
       'GET http://example.com:99999/abs-big-port HTTP/1.1\r\nHost: example.com\r\n\r\n',
@@ -895,7 +927,7 @@ describe('requests the proxy cannot read', () => {
     await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
     const row = latestExchange(client.messages, pick)!;
     expect(row.failure!.code).toBe('PREPROCESSING_FAILED');
-    // Without its user name and password, as a row's URL leaves them out.
+    // Without its user name and password: an Invalid row's reason leaves them out.
     const shown = long.replace('user:pw@', '');
     expect(row.failure!.message).toBe(
       `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ${shown.slice(0, MAX_QUOTED - 'Invalid request path: '.length)}…).`,
