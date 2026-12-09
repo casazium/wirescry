@@ -49,6 +49,15 @@ const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
+/** A header's value as sent, before cleaning. */
+function rawHeader(raw: unknown, name: string): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const pair: unknown = raw.find(
+    (p: unknown) => Array.isArray(p) && typeof p[0] === 'string' && p[0].toLowerCase() === name,
+  );
+  return Array.isArray(pair) && typeof pair[1] === 'string' ? pair[1] : undefined;
+}
+
 /** The raw headers as text pairs, cleaned, keeping at most MAX_HEADER_BYTES. */
 function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
   const headers: Header[] = [];
@@ -148,9 +157,17 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     }
   }
   const destination = request.destination;
+  const urlHost = usableHost(absolute?.host) ?? usableHost(unparsed?.host);
+  // A URL whose own host isn't usable (a % escape, a look-alike) gets the Host header's host, a
+  // guess, and its path would read as a path on that host: the path is /. Unless the URL's host is
+  // the Host header's as sent, as when Mockttp builds the URL of a request sent with a path from it.
+  const sentHost = absolute?.host ?? unparsed?.host;
+  const pathFromOtherHost =
+    sentHost !== undefined &&
+    urlHost === undefined &&
+    sentHost.toLowerCase() !== rawHeader(request.rawHeaders, 'host')?.toLowerCase();
   const host =
-    usableHost(absolute?.host) ??
-    usableHost(unparsed?.host) ??
+    urlHost ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
     (destination && typeof destination.hostname === 'string'
@@ -174,7 +191,7 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
       : rawUrl.startsWith('/')
         ? rawUrl
         : (header(headers, ':path') ?? '/');
-  const path = clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
+  const path = pathFromOtherHost ? '/' : clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
   // Mockttp gives whatever follows "HTTP/" in the request line, which may be anything: a tab and
   // text after it would show as part of the protocol.
   const version =

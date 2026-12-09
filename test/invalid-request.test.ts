@@ -438,7 +438,8 @@ describe('reading a client-error event', () => {
       path: '/p/x?q=a\\b&r=c\\d',
     });
     expect(bad('http://127.0.0.1:abc?q=a\\b')).toMatchObject({ path: '/?q=a\\b' });
-    expect(bad('http:///p:abc', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/p:abc' });
+    // No host in the URL: the Host header's, and not the URL's path on it.
+    expect(bad('http:///p:abc', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
     expect(bad('http:///p:abc')).toBeUndefined();
     expect(bad('http://exa mple.com:abc/p')).toBeUndefined();
     expect(bad('ftp://example.com:abc/p', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
@@ -920,5 +921,56 @@ describe('an invalid request elsewhere in Wirescry', () => {
     for (const target of ['evil.test:443', '*', 'ftp://x/y', 'no-slash', 42, undefined]) {
       expect(at(target)?.path).toBe('/');
     }
+  });
+
+  it("shows path / for a URL whose own host is refused, unless that host is the Host header's", () => {
+    const at = (url: string, host?: string) =>
+      parseClientError(event({ method: 'GET', url, rawHeaders: host ? [['Host', host]] : [] }));
+    // Another host: the URL's path would read as a path on it.
+    for (const url of [
+      'http://%67oogle.com/secret',
+      // A Cyrillic look-alike as it arrives: its UTF-8 bytes read one byte to a character.
+      'http://g\u00d0\u00be\u00d0\u00begle.com/secret',
+      'http://goo\u00adgle.com/secret',
+      'http://exa mple.com:abc/secret',
+    ]) {
+      expect(at(url, 'other.test:abc')).toMatchObject({ host: 'other.test:abc', path: '/' });
+      expect(at(url, 'other.test')).toMatchObject({ host: 'other.test', path: '/' });
+    }
+    // A URL that parses, with a host too long to show (over 260 characters).
+    expect(at(`http://${'a'.repeat(300)}.test/secret`, 'other.test')).toMatchObject({
+      host: 'other.test',
+      path: '/',
+    });
+    // The same host (as Mockttp builds the URL of a request sent with a path), in any case, with
+    // its hidden characters cleaned the same way: the path is kept.
+    expect(at('http://goo\u00adgle.com/secret', 'goo\u00adgle.com')).toMatchObject({
+      host: 'goo\uFFFDgle.com',
+      path: '/secret',
+    });
+    expect(at('http://GOO\u200bGLE.com/secret', 'goo\u200bgle.COM')?.path).toBe('/secret');
+    expect(at('http://a\u0085.test/secret', 'a\u0085.test')?.path).toBe('/secret');
+    // Close isn't the same: a different hidden character, or one more.
+    expect(at('http://goo\u00adgle.com/secret', 'goo\u200bgle.com')?.path).toBe('/');
+    expect(at('http://goo\u00adgle.com/secret', 'goo\u00ad\u00adgle.com')?.path).toBe('/');
+    expect(at('http://goo\u00adgle.com/secret', 'goo\uFFFDgle.com')?.path).toBe('/');
+    expect(at('http://goo\u00adgle.com/secret', 'google.com')).toMatchObject({
+      host: 'google.com',
+      path: '/',
+    });
+    // A URL whose host is usable keeps its path, whatever the Host header says: a look-alike sent
+    // as text is shown as punycode, not as the name it looks like.
+    expect(at('http://g\u043e\u043egle.com/secret', 'other.test')).toMatchObject({
+      host: 'xn--ggle-55da.com',
+      path: '/secret',
+    });
+    expect(at('http://real.test/secret', 'other.test:abc')).toMatchObject({
+      host: 'real.test',
+      path: '/secret',
+    });
+    expect(at('http://real.test:abc/secret', 'other.test')).toMatchObject({
+      host: 'real.test:abc',
+      path: '/secret',
+    });
   });
 });
