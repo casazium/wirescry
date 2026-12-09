@@ -43,7 +43,8 @@ const clean = (text: string): string => text.replace(HIDDEN_ALL, '\uFFFD');
 
 // Not global, as HIDDEN.
 const NOT_ASCII = /[\u0080-\u{10ffff}]/u;
-const PERCENT_IN_AUTHORITY = /^https?:\/\/[^/?#\\]*%/i;
+// After the scheme: URL skips any slashes and backslashes before the host.
+const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
@@ -73,21 +74,28 @@ function usableHost(host: string | undefined): string | undefined {
   // so a bidi control there could make the row show another host), or a URL's other parts: not a
   // host. The Host header's own value, cleaned, is tried next.
   if (!host || host.length > MAX_HOST || /[\s/?#@]/.test(host) || HIDDEN.test(host)) return undefined;
-  // The name, without a port (which can't pass for a name, whatever it holds).
+  // The name, and the port after its last colon (after the brackets of an IPv6 address).
   const colon = host.startsWith('[') ? host.indexOf(']') + 1 : host.lastIndexOf(':');
   const name = colon > 0 ? host.slice(0, colon) : host;
-  const port = colon > 0 ? host.slice(colon) : '';
+  const rawPort = colon > 0 ? host.slice(colon) : '';
+  if (rawPort && !rawPort.startsWith(':')) return undefined;
+  // A port that isn't a number is often why the request was refused, so it's shown; but
+  // characters outside ASCII in it are shown as U+FFFD, so it can't hold a name that reads as
+  // another ("x:g\u043e\u043egle.com").
+  const port = rawPort.replace(/[\u0080-\u{10ffff}]/gu, '\uFFFD');
   // A % escape is no part of a name, and URL reads "%67oogle.com" as google.com.
   if (name.includes('%')) return undefined;
   // ASCII, or ASCII and U+FFFD where a hidden character was: as it is.
-  if (!NOT_ASCII.test(name.replaceAll('\uFFFD', ''))) return host;
-  // A name outside ASCII as punycode, which no other name has: Cyrillic "g\u043e\u043egle.com" looks like
-  // google.com, and shows as xn--ggle-55da.com. Only a name that comes back from punycode as it
-  // was sent: IDNA maps some characters a person sees to others ("gººgle.com", full-width
+  if (!NOT_ASCII.test(name.replaceAll('\uFFFD', ''))) return name + port;
+  // A name outside ASCII as punycode, which no other name has: Cyrillic "g\u043e\u043egle.com"
+  // looks like google.com, and shows as xn--ggle-55da.com. Only a name that comes back from
+  // punycode as it was sent: IDNA maps some characters a person sees to others ("gººgle.com", full-width
   // "ｇｏｏｇｌｅ.com" and "google。com" are all google.com), and such a name is no host to show.
   // IDNA refuses U+FFFD, so a name with one as well as other characters outside ASCII is none.
   const ascii = domainToASCII(name);
-  return ascii && domainToUnicode(ascii) === name.toLowerCase() ? ascii + port : undefined;
+  // Compared composed (NFC), as IDNA composes: a Mac may send "café" as e and a combining accent.
+  const composed = name.normalize('NFC').toLowerCase();
+  return ascii && domainToUnicode(ascii) === composed ? ascii + port : undefined;
 }
 
 interface Parsed {

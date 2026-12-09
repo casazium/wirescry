@@ -7,14 +7,14 @@
 import { INVISIBLE } from '../../shared/visible';
 
 /**
- * INVISIBLE, less what ordinary text has: a carriage return (a form's line breaks are CRLF), and
- * an emoji's own joins: U+FE0F after an emoji ("\u2764\uFE0F") and U+200D between two (families,
- * professions). Elsewhere those two are still marked.
+ * INVISIBLE, less what ordinary text has: a carriage return before a line feed (a form's line
+ * breaks are CRLF), and an emoji's own joins: U+FE0F after an emoji ("\u2764\uFE0F") and U+200D
+ * between two (families, professions). Elsewhere those are still marked.
  */
 const MARKED = new RegExp(
-  '(?!\\r)' +
+  '(?!\\r\\n)' +
     '(?!(?<=\\p{Extended_Pictographic})\\uFE0F)' +
-    '(?!(?<=\\p{Extended_Pictographic}\\uFE0F?|[\\u{1F3FB}-\\u{1F3FF}])\\u200D(?=\\p{Extended_Pictographic}))' +
+    '(?!(?<=\\p{Extended_Pictographic}(?:\\uFE0F|[\\u{1F3FB}-\\u{1F3FF}])?)\\u200D(?=\\p{Extended_Pictographic}))' +
     `(?:${INVISIBLE.source})`,
   'gu',
 );

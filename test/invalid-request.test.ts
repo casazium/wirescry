@@ -655,6 +655,11 @@ describe('reading a client-error event', () => {
       expect(at('/p', [['Host', name]])).toBeUndefined();
     }
     // URL reads % escapes in a host: each of these is google.com to it.
+    // URL skips extra slashes and a backslash before the host, so these too.
+    for (const url of ['http:///%67oogle.com/p', 'http:////%67oogle.com/p', 'http://\\%67oogle.com/p']) {
+      expect(at(url, [['Host', 'h.test']])).toBe('h.test');
+      expect(at(url)).toBeUndefined();
+    }
     for (const name of ['%67oogle.com', 'g%C2%BA%C2%BAgle.com', 'goo%C2%ADgle.com', 'google%E3%80%82com']) {
       expect(at(`http://${name}/p`, [['Host', 'h.test']])).toBe('h.test');
       expect(at(`http://${name}/p`)).toBeUndefined();
@@ -664,7 +669,14 @@ describe('reading a client-error event', () => {
     expect(at('http://a.test/p%20q')).toBe('a.test');
     expect(at('/p', [['Host', 'a.test:%41']])).toBe('a.test:%41');
     // A port outside ASCII can't pass for a name: kept as it is.
-    expect(at('/p', [['Host', 'a.test:\u00e9']])).toBe('a.test:\u00e9');
+    expect(at('/p', [['Host', 'a.test:\u00e9']])).toBe('a.test:\uFFFD');
+    expect(at('/p', [['Host', 'x:g\u043e\u043egle.com']])).toBe('x:g\uFFFD\uFFFDgle.com');
+    // After an IPv6 address's brackets, only a port.
+    expect(at('/p', [['Host', '[::1]:8080']])).toBe('[::1]:8080');
+    expect(at('/p', [['Host', '[a]g\u043e\u043egle.com']])).toBeUndefined();
+    expect(at('/p', [['Host', '[a]google.com']])).toBeUndefined();
+    // A name sent decomposed (e and a combining accent, as a Mac may) is the same name.
+    expect(at('/p', [['Host', 'cafe\u0301.test']])).toBe('xn--caf-dma.test');
     // U+FFFD where a hidden character was is shown, with ASCII around it; with a name outside
     // ASCII it can't be made punycode, so there's no host.
     expect(at('/p', [['Host', 'goo\u00adgle.com']])).toBe('goo\uFFFDgle.com');

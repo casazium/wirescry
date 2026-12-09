@@ -1057,7 +1057,8 @@ describe('requests the proxy cannot read', () => {
     ]);
     expect(answer).toMatch(/^HTTP\/1\.1 400/);
     const row = await invalidAt('/c1-lone');
-    expect(row.host).toBe('a\uFFFDb:x\uFFFDy\u00e9');
+    // The port's \u00e9 too: a port can't hold characters outside ASCII that could read as a name.
+    expect(row.host).toBe('a\uFFFDb:x\uFFFDy\uFFFD');
     expect(row.failure!.message).toBe(
       "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\uFFFDy\u00e9).",
     );

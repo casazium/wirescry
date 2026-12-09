@@ -475,7 +475,6 @@ describe('parseHar', () => {
       kind: 'dns',
       code: 'E\ufffdX',
       message: 'Could not find goo\ufffdgle\ufffd.com\ufffd',
-      // A detail may have lines: its line breaks and tabs stay.
       // A detail may have lines: its line breaks (CR and LF) and tabs stay.
       detail: 'line one\n\tline two\ufffd\ufffd\r\ufffd\ufffd',
     });

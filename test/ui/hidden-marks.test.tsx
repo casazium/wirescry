@@ -53,6 +53,12 @@ describe('the marks for hidden characters', () => {
     const marked = render(<Marked text={'a\ufe0f g\u200doogle \u{1F468}\u200d end\u200d\u{1F469}'} />);
     expect(marksIn(marked.container)).toEqual(['U+FE0F', 'U+200D', 'U+200D', 'U+200D']);
     expect(plainMarked('a\ufe0fb')).toBe('a[U+FE0F]b');
+    // A carriage return alone, a second U+FE0F, two joins in a row, a join after a skin tone with
+    // no emoji before it: marked.
+    expect(plainMarked('a\rb')).toBe('a[U+000D]b');
+    expect(plainMarked('\u2764\ufe0f\ufe0f')).toBe('\u2764\ufe0f[U+FE0F]');
+    expect(plainMarked('\u{1F468}\u200d\u200d\u{1F469}')).toBe('\u{1F468}[U+200D][U+200D]\u{1F469}');
+    expect(plainMarked('a\u{1F3FD}\u200d\u2764')).toBe('a\u{1F3FD}[U+200D]\u2764');
   });
 
   it('has a text form for titles, and names characters past U+FFFF whole', () => {
