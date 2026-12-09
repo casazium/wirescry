@@ -905,6 +905,20 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.detail).toBeUndefined();
   });
 
+  it('shows the path of a target Node refused without its user name and password', async () => {
+    await rawExchange(backend.proxyPort, [
+      'GET http:/user:hunter2@127.0.0.1/userinfo-path HTTP/1.1\r\nHost: pathcreds.test\r\n\r\n',
+    ]);
+    const pick = (e: ExchangeSummary) => e.host === 'pathcreds.test';
+    await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
+    const row = latestExchange(client.messages, pick)!;
+    expect(row).toMatchObject({
+      path: '/http:/127.0.0.1/userinfo-path',
+      url: 'http://pathcreds.test/http:/127.0.0.1/userinfo-path',
+    });
+    expect(JSON.stringify(row)).not.toContain('hunter2');
+  });
+
   it('shows no user name or password as the host of a URL whose host parsers disagree on', async () => {
     // A browser reads "user" as the host (a backslash ends it) and "pw" as its port; another parser
     // reads the host after the "@".

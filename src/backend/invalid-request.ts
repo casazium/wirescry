@@ -7,7 +7,7 @@
  * very long, or not text at all (a port probe, an SSH banner). So nothing here trusts it.
  */
 import type * as mockttp from 'mockttp';
-import { describeInvalidRequest, type ExchangeFailure } from '../shared/failure';
+import { describeInvalidRequest, targetWithoutUserInfo, type ExchangeFailure } from '../shared/failure';
 import type { ExchangeDetail, ExchangeSource, Header } from '../shared/api';
 import { isLoopbackHost } from './upstream-target';
 import { domainToASCII, domainToUnicode } from 'node:url';
@@ -159,7 +159,19 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   const method = typeof request.method === 'string' ? request.method : header(headers, ':method');
   if (!method || !METHOD.test(method)) return undefined;
 
-  const rawUrl = typeof request.url === 'string' ? request.url : '';
+  // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
+  const sentTarget = typeof request.path === 'string' ? request.path : undefined;
+  const sentUrl = typeof request.url === 'string' ? request.url : '';
+  // A target that is neither a path nor an http(s) URL, which Node refused (`http:/user:pw@a.test/x`,
+  // `user:pw@a.test/x`): Mockttp joins it to the host as a path, and it shows as one. Its user name
+  // and password come out first, as a URL's do in a row and in the reason, and everything below reads
+  // it without them.
+  // (A path that starts with "/" has no authority, so nothing comes out of it. Mockttp's URL always
+  // ends with the target; checked, as the URL is rebuilt from it.)
+  const hidesUserInfo =
+    sentTarget !== undefined && !ABSOLUTE.test(sentTarget) && sentUrl.endsWith(sentTarget);
+  const target = hidesUserInfo ? targetWithoutUserInfo(sentTarget) : sentTarget;
+  const rawUrl = hidesUserInfo ? sentUrl.slice(0, sentUrl.length - sentTarget.length) + target : sentUrl;
   let absolute: URL | undefined;
   // An absolute URL that doesn't parse (a port that isn't a number, or is out of range) is
   // often why the request was refused: keep its parts as sent.
@@ -195,12 +207,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     }
   }
   const destination = request.destination;
-  // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
   // For a target that is a path, Mockttp builds the URL from the host it found (the Host header's,
   // or a tunnel's), joined in as it is: one that is empty, or has a character that ends a URL's
   // host ("u@x.test", "x.test\\evil", "[::1]/evil"), then reads as another host and a path never
   // sent. Such a URL says nothing: no host from it, and the path as sent.
-  const target = typeof request.path === 'string' ? request.path : undefined;
   const built = target !== undefined && !ABSOLUTE.test(target) && ABSOLUTE.test(rawUrl);
   const joinedHost = built ? hostJoinedTo(rawUrl, target) : undefined;
   const unreadable = built && (!joinedHost || /[\\/?#@]/.test(joinedHost));

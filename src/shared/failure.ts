@@ -219,22 +219,24 @@ const QUOTES_TARGET = /^(Invalid request path|Ambiguous request URL): /;
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]+/;
 
 /**
- * Mockttp's message, with the user name and password (`user:password@`) taken out of the target it
- * quotes, as a request's row leaves them out of its URL. The target's authority, after the scheme
- * and its slashes (or from its start, with none), ends at the next `/`, `?` or `#`; everything up to its last `@`
- * goes. Where a parser would end it sooner (a `\`), more is taken out, never less.
+ * A request target with the user name and password (`user:password@`) taken out, as a request's
+ * row leaves them out of its URL. Its authority, after a scheme and the slashes after it (or from
+ * its start, with none), ends at the next `/`, `?` or `#`; everything up to its last `@` goes. Where
+ * a parser would end it sooner (a `\`), more is taken out, never less.
  */
-function withoutUserInfo(text: string): string {
-  const quote = QUOTES_TARGET.exec(text);
-  if (!quote) return text;
-  const target = text.slice(quote[0].length);
+export function targetWithoutUserInfo(target: string): string {
   const from = SCHEME.exec(target)?.[0].length ?? 0;
   const rest = target.slice(from);
   const end = rest.search(/[/?#]/);
   const authority = end < 0 ? rest : rest.slice(0, end);
   const at = authority.lastIndexOf('@');
-  if (at < 0) return text;
-  return `${quote[0]}${target.slice(0, from)}${rest.slice(at + 1)}`;
+  return at < 0 ? target : `${target.slice(0, from)}${rest.slice(at + 1)}`;
+}
+
+/** Mockttp's message, with the user name and password taken out of the target it quotes. */
+function withoutUserInfo(text: string): string {
+  const quote = QUOTES_TARGET.exec(text);
+  return quote ? `${quote[0]}${targetWithoutUserInfo(text.slice(quote[0].length))}` : text;
 }
 
 /** An error's text as it may be shown: hidden characters replaced, cut (with "…") if too long. */

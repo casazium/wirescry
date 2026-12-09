@@ -1202,6 +1202,41 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(sent('http://\\user:pw@a.test/x', 'h.test')).toMatchObject({ host: 'a.test', path: '/x' });
     expect(sent('http://\\\\user:pw@a.test/x', 'h.test')).toMatchObject({ host: 'a.test', path: '/x' });
     expect(sent('http://u:p@a.test:abc/x', 'h.test')).toMatchObject({ host: 'a.test:abc', path: '/x' });
+    // A target that is neither a path nor an http(s) URL, which Node refuses: shown as a path, without
+    // its user name and password, as a URL's are left out. The rest as sent.
+    const userInfo: [string, string][] = [
+      ['http:/user:pw@a.test/x', '/http:/a.test/x'],
+      ['http:user:pw@a.test/x', '/a.test/x'],
+      ['user:pw@a.test/x', '/a.test/x'],
+      ['ftp:\\\\user:pw@a.test/x', '/ftp://a.test/x'],
+      ['http:\\\\user:pw@a.test/x', '/http://a.test/x'],
+      ['http:/\\user:pw@a.test/x', '/http://a.test/x'],
+      ['\\\\user:pw@a.test/x', '/a.test/x'],
+      ['u@a.test?q', '/a.test?q'],
+      ['user:pw@a.test', '/a.test'],
+      ['user:pw@', '/'],
+      ['u:p@ss@a.test/x', '/a.test/x'],
+    ];
+    for (const [target, path] of userInfo) {
+      expect(sent(target, 'h.test'), target).toMatchObject({ host: 'h.test', path });
+    }
+    // A fragment, never part of a path, with an "@" in it: as before.
+    expect(sent('a.test#x@y', 'h.test')).toMatchObject({ host: 'h.test', path: '/a.test' });
+    // In a tunnel (whose host comes before the Host header's), and with a Host that can't be read
+    // (no row): the same.
+    expect(sent('user:pw@a.test/x', undefined, { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '/a.test/x',
+    });
+    expect(sent('user:pw@a.test/x', 'x.test\\evil')).toBeUndefined();
+    expect(sent('user:pw@a.test/x', 'x.test\\evil', { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '/a.test/x',
+    });
+    // Kept as sent: an "@" only after the authority, and targets with none.
+    for (const target of ['a.test/x@y', 'a.test?u=x@y', 'secret', '*', 'http:/a.test/x']) {
+      expect(sent(target, 'h.test'), target).toMatchObject({ host: 'h.test', path: `/${target}` });
+    }
     // An empty target (two spaces in the request line): Mockttp builds the URL from the host alone.
     expect(sent('', 'x.test\\evil')).toBeUndefined();
     expect(sent('', '[::1]@evil.test')).toBeUndefined();
