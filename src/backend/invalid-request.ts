@@ -88,8 +88,8 @@ function fromDoubtfulUrl(url: string, hostname: string): boolean {
  * "x.test:80\evil" port 80. The host it gives, and the URL it builds from it, were never sent.
  * (A tunnel's host, which Mockttp takes over the Host header, only matches by chance.)
  */
-function portMisread(hostHeader: string | undefined, destination: unknown): boolean {
-  if (!hostHeader || !destination) return false;
+function portMisread(hostHeader: string, destination: unknown): boolean {
+  if (!destination) return false;
   const { hostname, port } = destination as { hostname?: unknown; port?: unknown };
   // Its name and port as Mockttp splits them. Where it splits otherwise (a bare IPv6 address, a `/`
   // or `@`, or no colon), the name read here isn't the one it gives.
@@ -98,6 +98,19 @@ function portMisread(hostHeader: string | undefined, destination: unknown): bool
   const name = bracketed ? hostHeader.slice(1, colon - 1) : hostHeader.slice(0, colon);
   const rawPort = hostHeader.slice(colon + 1);
   return !/^\d*$/.test(rawPort) && name === hostname && Number.parseInt(rawPort, 10) === port;
+}
+
+/**
+ * Whether Mockttp's destination is its misreading of the request's Host header or `:authority`
+ * (see portMisread). Read from the raw headers: the ones kept stop at MAX_HEADER_BYTES, and a Host
+ * can come after.
+ */
+function destinationMisread(request: { rawHeaders?: unknown; destination?: unknown }): boolean {
+  const raw = Array.isArray(request.rawHeaders) ? (request.rawHeaders as unknown[]) : [];
+  return ['host', ':authority'].some((name) => {
+    const pair = raw.find((h) => Array.isArray(h) && typeof h[0] === 'string' && h[0].toLowerCase() === name);
+    return Array.isArray(pair) && typeof pair[1] === 'string' && portMisread(pair[1], request.destination);
+  });
 }
 
 /** The host Mockttp joined into `url`, built from it and `target`: what is between them. */
@@ -236,7 +249,7 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   // destination isn't a host either.
   const built = target !== undefined && !ABSOLUTE.test(target) && ABSOLUTE.test(rawUrl);
   const joinedHost = built ? hostJoinedTo(rawUrl, target) : undefined;
-  const misread = portMisread(header(headers, 'host'), destination);
+  const misread = destinationMisread(request);
   const unreadable = built && (misread || !joinedHost || /[\\/?#@]/.test(joinedHost));
   const urlHost = unreadable ? undefined : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
   // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
@@ -403,7 +416,7 @@ export function invalidExchange(
     ...(destination &&
     typeof destination.hostname === 'string' &&
     typeof destination.port === 'number' &&
-    !portMisread(header(parsed.headers, 'host'), destination) &&
+    !destinationMisread(event.request) &&
     !fromDoubtfulUrl(typeof event.request.url === 'string' ? event.request.url : '', destination.hostname)
       ? (() => {
           const hostname = usableHost(destination.hostname);

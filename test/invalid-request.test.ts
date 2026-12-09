@@ -397,6 +397,28 @@ describe('reading a client-error event', () => {
     expect(e.fromThisComputer).toBe(true);
   });
 
+  it('reads a Host with no value, or a value that is no text, as no Host', () => {
+    for (const rawHeaders of [
+      [['Host']],
+      [['Host', 8]],
+      [['Host', null]],
+      [[':authority']],
+      'Host: a.test',
+    ]) {
+      const e = invalidExchange(
+        event({
+          method: 'GET',
+          url: 'http://h.test/x',
+          rawHeaders,
+          destination: { hostname: 'h.test', port: 80 },
+        }),
+        options,
+      );
+      expect(e?.summary, JSON.stringify(rawHeaders)).toMatchObject({ host: 'h.test', path: '/x' });
+      expect(e?.destination).toEqual({ hostname: 'h.test', port: 80 });
+    }
+  });
+
   it('keeps no destination Mockttp read from a URL whose host parsers disagree on, and keeps others', () => {
     // Node read it, so Mockttp took the destination from URL: the host a browser reads.
     const doubtful = invalidExchange(
@@ -1408,6 +1430,27 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(detail('/secret', 'x.test:8e1', { servername: 'tun.test' })?.destination).toEqual({
       hostname: 'tun.test',
       port: 80,
+    });
+    // A Host after more headers than a row keeps (16 KB): still checked, from the headers as sent.
+    const long = tryToParseHttpRequest(
+      Buffer.from(
+        `GET /secret HTTP/1.1\r\nX-Big: ${'b'.repeat(17_000)}\r\nHost: x.test:8e1\r\nBad Header: x\r\n\r\n`,
+      ),
+      {},
+    );
+    expect(long).toMatchObject({ destination: { hostname: 'x.test', port: 8 } });
+    // The Host is past what's kept, so there's no host to show: no row, rather than x.test:8.
+    expect(parseClientError({ request: long } as never)).toBeUndefined();
+    // The same Host sooner is shown as sent.
+    const sooner = tryToParseHttpRequest(
+      Buffer.from(
+        `GET /secret HTTP/1.1\r\nHost: x.test:8e1\r\nX-Big: ${'b'.repeat(17_000)}\r\nBad Header: x\r\n\r\n`,
+      ),
+      {},
+    );
+    expect(parseClientError({ request: sooner } as never)).toMatchObject({
+      host: 'x.test:8e1',
+      path: '/secret',
     });
     // A tunnel to the port Mockttp would read, on another host; and to the same host on another port.
     expect(sent('/secret', 'x.test:8e1', { servername: 'tun.test:8' })).toMatchObject({

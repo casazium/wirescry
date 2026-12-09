@@ -413,6 +413,33 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toContain('abc');
   });
 
+  it("shows an HTTP/2 request's :authority as sent when Mockttp read its port as another", async () => {
+    const session = http2.connect('http://example.com', {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = session.request({ ':path': '/h2-misread-port', ':authority': 'x.test:99999x' });
+        req.on('response', (h) => resolve(Number(h[':status'])));
+        req.on('error', reject);
+        req.resume();
+        req.end();
+      });
+      expect(status).toBe(400);
+    } finally {
+      session.close();
+    }
+    // Mockttp read it as x.test, port 99999: neither the row's host nor a destination.
+    const row = await invalidAt('/h2-misread-port');
+    expect(row).toMatchObject({ httpVersion: '2.0', host: 'x.test:99999x', path: '/h2-misread-port' });
+    const detail = await client.send<{ destination?: unknown }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.destination).toBeUndefined();
+  });
+
   it('leaves a good HTTP/2 request alone on a session with a bad one', async () => {
     const session = http2.connect(`http://${target()}`, {
       createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
