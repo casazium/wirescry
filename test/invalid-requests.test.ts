@@ -895,11 +895,28 @@ describe('requests the proxy cannot read', () => {
     await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
     const row = latestExchange(client.messages, pick)!;
     expect(row.failure!.code).toBe('PREPROCESSING_FAILED');
+    // Without its user name and password, as a row's URL leaves them out.
+    const shown = long.replace('user:pw@', '');
     expect(row.failure!.message).toBe(
-      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ${long.slice(0, MAX_QUOTED - 'Invalid request path: '.length)}…).`,
+      `Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ${shown.slice(0, MAX_QUOTED - 'Invalid request path: '.length)}…).`,
     );
+    expect(row.failure!.message).not.toContain('user:pw');
     expect(row.failure!.message).not.toContain('r'.repeat(MAX_QUOTED));
     expect(row.failure!.detail).toBeUndefined();
+  });
+
+  it("leaves a URL's user name and password out of the reason, and keeps the rest of it", async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      'GET ftp://user:hunter2@127.0.0.1/creds?q=1 HTTP/1.1\r\nHost: creds.test\r\n\r\n',
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const pick = (e: ExchangeSummary) => e.host === 'creds.test';
+    await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
+    const row = latestExchange(client.messages, pick)!;
+    expect(row.failure!.message).toBe(
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid request path: ftp://127.0.0.1/creds?q=1).",
+    );
+    expect(JSON.stringify(row)).not.toContain('hunter2');
   });
 
   it('replaces a tab, the one control character HTTP lets through, in the port the reason quotes', async () => {
