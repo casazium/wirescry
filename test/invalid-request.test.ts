@@ -397,6 +397,28 @@ describe('reading a client-error event', () => {
     expect(e.fromThisComputer).toBe(true);
   });
 
+  it('reads a Host with no value, or a value that is no text, as no Host', () => {
+    for (const rawHeaders of [
+      [['Host']],
+      [['Host', 8]],
+      [['Host', null]],
+      [[':authority']],
+      'Host: a.test',
+    ]) {
+      const e = invalidExchange(
+        event({
+          method: 'GET',
+          url: 'http://h.test/x',
+          rawHeaders,
+          destination: { hostname: 'h.test', port: 80 },
+        }),
+        options,
+      );
+      expect(e?.summary, JSON.stringify(rawHeaders)).toMatchObject({ host: 'h.test', path: '/x' });
+      expect(e?.destination).toEqual({ hostname: 'h.test', port: 80 });
+    }
+  });
+
   it('keeps no destination Mockttp read from a URL whose host parsers disagree on, and keeps others', () => {
     // Node read it, so Mockttp took the destination from URL: the host a browser reads.
     const doubtful = invalidExchange(
@@ -1340,5 +1362,109 @@ describe('an invalid request elsewhere in Wirescry', () => {
       ),
     } as never);
     expect(twice).toMatchObject({ path: '/secret' });
+  });
+
+  it('shows no host whose port Mockttp read as another, and keeps the ones it read right', () => {
+    // Mockttp's own guess at the refused request, as the proxy gets it (the installed, patched copy).
+    const require = createRequire(import.meta.url);
+    const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
+    const { LastHopEncrypted } = require(path.join(packageDir, 'dist/util/socket-extensions.js')) as {
+      LastHopEncrypted: symbol;
+    };
+    const { tryToParseHttpRequest } = require(path.join(packageDir, 'dist/util/request-utils.js')) as {
+      tryToParseHttpRequest(input: Buffer, socket: object): Record<string, unknown>;
+    };
+    const guess = (target: string, host: string, socket: object = {}) =>
+      tryToParseHttpRequest(
+        Buffer.from(`GET ${target} HTTP/1.1\r\nHost: ${host}\r\nBad Header: x\r\n\r\n`),
+        socket,
+      );
+    const sent = (target: string, host: string, socket: object = {}) =>
+      parseClientError({ request: guess(target, host, socket) } as never);
+    const detail = (target: string, host: string, socket: object = {}) =>
+      invalidExchange(event({ ...guess(target, host, socket), id: 'id-1' }), options);
+
+    // Mockttp reads a port up to its first character that isn't a digit: x.test:8e1 is x.test:8.
+    // The Host as sent is shown, as a port that isn't a number is, with the path.
+    for (const host of ['x.test:8e1', 'x.test:8080x', 'x.test:+80', 'x.test:80.5', 'X.Test:8e1']) {
+      expect(sent('/secret?q=1', host), host).toMatchObject({ host, path: '/secret?q=1' });
+      expect(detail('/secret', host)?.destination, host).toBeUndefined();
+    }
+    // As Mockttp first read it, for the record: x.test, port 8.
+    expect(guess('/secret', 'x.test:8e1')).toMatchObject({ destination: { hostname: 'x.test', port: 8 } });
+    // The default port read from "80x": the URL Mockttp built has no port, and read as x.test.
+    expect(sent('/secret', 'x.test:80x')).toMatchObject({ host: 'x.test:80x', path: '/secret' });
+    // In brackets, an IPv6 address.
+    expect(sent('/secret', '[::1]:80x')).toMatchObject({ host: '[::1]:80x', path: '/secret' });
+    // Over TLS, the default port 443 read from "443x".
+    expect(sent('/secret', 'x.test:443x', { [LastHopEncrypted]: true })).toMatchObject({
+      protocol: 'https',
+      host: 'x.test:443x',
+      path: '/secret',
+    });
+    // A port with a character that ends a host: no host to show, so no row, rather than x.test.
+    for (const host of ['x.test:80\\evil', 'x.test:8080\\evil', 'x.test:80 evil']) {
+      expect(guess('/secret', host).destination, host).toMatchObject({ hostname: 'x.test' });
+      expect(sent('/secret', host), host).toBeUndefined();
+      expect(detail('/secret', host), host).toBeUndefined();
+    }
+
+    // Read right: as before, with the destination.
+    expect(sent('/secret', 'x.test:8080')).toMatchObject({ host: 'x.test:8080', path: '/secret' });
+    expect(detail('/secret', 'x.test:8080')?.destination).toEqual({ hostname: 'x.test', port: 8080 });
+    expect(sent('/secret', 'x.test')).toMatchObject({ host: 'x.test', path: '/secret' });
+    expect(detail('/secret', 'x.test')?.destination).toEqual({ hostname: 'x.test', port: 80 });
+    expect(sent('/secret', 'x.test:0080')).toMatchObject({ host: 'x.test', path: '/secret' });
+    expect(sent('/secret', '[::1]:8080')).toMatchObject({ host: '[::1]:8080', path: '/secret' });
+    expect(detail('/secret', '[::1]:8080')?.destination).toEqual({ hostname: '::1', port: 8080 });
+    expect(sent('/secret', '::1')).toMatchObject({ path: '/secret' });
+    // Not a number at all: Mockttp has no destination, as before.
+    expect(sent('/secret', 'x.test:abc')).toMatchObject({ host: 'x.test:abc', path: '/secret' });
+    // An empty port: the default, read right.
+    expect(sent('/secret', 'x.test:')).toMatchObject({ path: '/secret' });
+    // Inside a tunnel, the tunnel's host, whatever the Host's port says.
+    expect(sent('/secret', 'x.test:8e1', { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '/secret',
+    });
+    expect(detail('/secret', 'x.test:8e1', { servername: 'tun.test' })?.destination).toEqual({
+      hostname: 'tun.test',
+      port: 80,
+    });
+    // A Host after more headers than a row keeps (16 KB): still checked, from the headers as sent.
+    const long = tryToParseHttpRequest(
+      Buffer.from(
+        `GET /secret HTTP/1.1\r\nX-Big: ${'b'.repeat(17_000)}\r\nHost: x.test:8e1\r\nBad Header: x\r\n\r\n`,
+      ),
+      {},
+    );
+    expect(long).toMatchObject({ destination: { hostname: 'x.test', port: 8 } });
+    // The Host is past what's kept, so there's no host to show: no row, rather than x.test:8.
+    expect(parseClientError({ request: long } as never)).toBeUndefined();
+    // The same Host sooner is shown as sent.
+    const sooner = tryToParseHttpRequest(
+      Buffer.from(
+        `GET /secret HTTP/1.1\r\nHost: x.test:8e1\r\nX-Big: ${'b'.repeat(17_000)}\r\nBad Header: x\r\n\r\n`,
+      ),
+      {},
+    );
+    expect(parseClientError({ request: sooner } as never)).toMatchObject({
+      host: 'x.test:8e1',
+      path: '/secret',
+    });
+    // A tunnel to the port Mockttp would read, on another host; and to the same host on another port.
+    expect(sent('/secret', 'x.test:8e1', { servername: 'tun.test:8' })).toMatchObject({
+      host: 'tun.test:8',
+      path: '/secret',
+    });
+    expect(sent('/secret', 'x.test:8e1', { servername: 'x.test' })).toMatchObject({
+      host: 'x.test',
+      path: '/secret',
+    });
+    // An absolute URL keeps its own host, whatever the Host's port says.
+    expect(sent('http://real.test/secret', 'x.test:8e1')).toMatchObject({
+      host: 'real.test',
+      path: '/secret',
+    });
   });
 });

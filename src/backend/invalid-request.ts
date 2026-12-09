@@ -81,6 +81,38 @@ function fromDoubtfulUrl(url: string, hostname: string): boolean {
   return [name, `[${name}]`].some((form) => read === form || read.startsWith(`${form}:`));
 }
 
+/**
+ * Whether `destination` is Mockttp's reading of a Host header whose port it read as another. It
+ * splits a Host at its last colon (after the brackets of an IPv6 address) and reads the port with
+ * parseInt, which stops at the first character that isn't a digit: "x.test:8e1" is port 8, and
+ * "x.test:80\evil" port 80. The host it gives, and the URL it builds from it, were never sent.
+ * (A tunnel's host, which Mockttp takes over the Host header, only matches by chance.)
+ */
+function portMisread(hostHeader: string, destination: unknown): boolean {
+  if (!destination) return false;
+  const { hostname, port } = destination as { hostname?: unknown; port?: unknown };
+  // Its name and port as Mockttp splits them. Where it splits otherwise (a bare IPv6 address, a `/`
+  // or `@`, or no colon), the name read here isn't the one it gives.
+  const bracketed = hostHeader.startsWith('[');
+  const colon = bracketed ? hostHeader.indexOf(']:') + 1 : hostHeader.lastIndexOf(':');
+  const name = bracketed ? hostHeader.slice(1, colon - 1) : hostHeader.slice(0, colon);
+  const rawPort = hostHeader.slice(colon + 1);
+  return !/^\d*$/.test(rawPort) && name === hostname && Number.parseInt(rawPort, 10) === port;
+}
+
+/**
+ * Whether Mockttp's destination is its misreading of the request's Host header or `:authority`
+ * (see portMisread). Read from the raw headers: the ones kept stop at MAX_HEADER_BYTES, and a Host
+ * can come after.
+ */
+function destinationMisread(request: { rawHeaders?: unknown; destination?: unknown }): boolean {
+  const raw = Array.isArray(request.rawHeaders) ? (request.rawHeaders as unknown[]) : [];
+  return ['host', ':authority'].some((name) => {
+    const pair = raw.find((h) => Array.isArray(h) && typeof h[0] === 'string' && h[0].toLowerCase() === name);
+    return Array.isArray(pair) && typeof pair[1] === 'string' && portMisread(pair[1], request.destination);
+  });
+}
+
 /** The host Mockttp joined into `url`, built from it and `target`: what is between them. */
 function hostJoinedTo(url: string, target: string): string | undefined {
   const rest = url.replace(ABSOLUTE, '');
@@ -213,9 +245,12 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   // or a tunnel's), joined in as it is: one that is empty, or has a character that ends a URL's
   // host ("u@x.test", "x.test\\evil", "[::1]/evil"), then reads as another host and a path never
   // sent. Such a URL says nothing: no host from it, and the path as sent.
+  // So does one built from a host whose port Mockttp read as another ("x.test:8e1" as port 8): its
+  // destination isn't a host either.
   const built = target !== undefined && !ABSOLUTE.test(target) && ABSOLUTE.test(rawUrl);
   const joinedHost = built ? hostJoinedTo(rawUrl, target) : undefined;
-  const unreadable = built && (!joinedHost || /[\\/?#@]/.test(joinedHost));
+  const misread = destinationMisread(request);
+  const unreadable = built && (misread || !joinedHost || /[\\/?#@]/.test(joinedHost));
   const urlHost = unreadable ? undefined : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
   // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
   // its path would read as a path on that host: the path is /. Unless Mockttp built the URL itself
@@ -227,7 +262,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     urlHost ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
-    (destination && typeof destination.hostname === 'string' && !fromDoubtfulUrl(rawUrl, destination.hostname)
+    (destination &&
+    typeof destination.hostname === 'string' &&
+    !misread &&
+    !fromDoubtfulUrl(rawUrl, destination.hostname)
       ? usableHost(
           typeof destination.port === 'number'
             ? `${destination.hostname}:${destination.port}`
@@ -373,10 +411,12 @@ export function invalidExchange(
     timing: { startTimestamp: options.startTimestamp },
     // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable,
     // in the form a row shows (punycode for a name outside ASCII).
-    // Not one Mockttp read from a URL whose host parsers disagree on: that's no host either.
+    // Not one Mockttp read from a URL whose host parsers disagree on, or from a Host whose port it
+    // read as another: that's no host either.
     ...(destination &&
     typeof destination.hostname === 'string' &&
     typeof destination.port === 'number' &&
+    !destinationMisread(event.request) &&
     !fromDoubtfulUrl(typeof event.request.url === 'string' ? event.request.url : '', destination.hostname)
       ? (() => {
           const hostname = usableHost(destination.hostname);

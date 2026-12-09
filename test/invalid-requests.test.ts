@@ -246,6 +246,25 @@ describe('requests the proxy cannot read', () => {
       'GET http://real.test/ho-secret HTTP/1.1\r\nHost: other.test:abc\r\nBad Header: x\r\n\r\n',
     ]);
     expect(await invalidAt('/ho-secret')).toMatchObject({ host: 'real.test', path: '/ho-secret' });
+    // A Host whose port Mockttp reads as another, up to its first character that isn't a digit
+    // (8e1 as 8): shown as sent, with the path. With a backslash after the port: no row, not x.test.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-port-8e1?q=1 HTTP/1.1\r\nHost: x.test:8e1\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-port-8e1')).toMatchObject({ host: 'x.test:8e1', path: '/ho-port-8e1?q=1' });
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-port-backslash HTTP/1.1\r\nHost: x.test:80\\evil\r\nBad Header: x\r\n\r\n',
+    ]);
+    await rawExchange(backend.proxyPort, [
+      `GET /ho-port-after HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    await invalidAt('/ho-port-after');
+    expect(rowsFor('/ho-port-backslash')).toEqual([]);
+    // A port read right: as before.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-port-good HTTP/1.1\r\nHost: x.test:8080\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-port-good')).toMatchObject({ host: 'x.test:8080', path: '/ho-port-good' });
     // A Host with a backslash: Mockttp joins it into its URL, which read as x.test with the path
     // /evil/ho-backslash. No host to show, so no row.
     await rawExchange(backend.proxyPort, [
@@ -407,6 +426,33 @@ describe('requests the proxy cannot read', () => {
     const row = await invalidAt('/h2-bad');
     expect(row).toMatchObject({ method: 'DELETE', httpVersion: '2.0', host: 'example.com:abc', status: 400 });
     expect(row.failure!.message).toContain('abc');
+  });
+
+  it("shows an HTTP/2 request's :authority as sent when Mockttp read its port as another", async () => {
+    const session = http2.connect('http://example.com', {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = session.request({ ':path': '/h2-misread-port', ':authority': 'x.test:99999x' });
+        req.on('response', (h) => resolve(Number(h[':status'])));
+        req.on('error', reject);
+        req.resume();
+        req.end();
+      });
+      expect(status).toBe(400);
+    } finally {
+      session.close();
+    }
+    // Mockttp read it as x.test, port 99999: neither the row's host nor a destination.
+    const row = await invalidAt('/h2-misread-port');
+    expect(row).toMatchObject({ httpVersion: '2.0', host: 'x.test:99999x', path: '/h2-misread-port' });
+    const detail = await client.send<{ destination?: unknown }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.destination).toBeUndefined();
   });
 
   it('leaves a good HTTP/2 request alone on a session with a bad one', async () => {
