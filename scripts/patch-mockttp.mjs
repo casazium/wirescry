@@ -120,6 +120,8 @@ export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
 export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
 /** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
 export const TARGET_PATH_MARKER = 'Wirescry patch: target as sent';
+/** Marks the part of the patch that takes a port only when it is digits. */
+export const STRICT_PORT_MARKER = 'Wirescry patch: ports are digits';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -754,6 +756,20 @@ export const URL_EDITS = [
       '    }\n' +
       '    const parsed = tryToSplitHostAndPort(host);\n',
   },
+  {
+    // parseInt reads a port up to its first character that isn't a digit: a tunnel to
+    // "x.test:8e1", or a Host naming it, went to port 8, and "x.test:80\evil" to port 80, as if the
+    // client had named them. Mockttp already refuses a port that isn't a number at all ("abc"),
+    // for a tunnel and a request alike; a port with anything but digits is refused the same way.
+    name: 'strict-port',
+    tag: `    // ${STRICT_PORT_MARKER}:`,
+    find: '    const port = portString\n        ? parseInt(portString, 10)\n',
+    replace:
+      `    // ${STRICT_PORT_MARKER}: parseInt read "8e1" as 8 and "80\\evil" as 80, so a port\n` +
+      "    // that isn't one sent the request to another. Anything but ASCII digits is no port.\n" +
+      '    const port = portString\n' +
+      '        ? (/^[0-9]+$/.test(portString) ? parseInt(portString, 10) : NaN)\n',
+  },
 ];
 
 /** The text the packaging check looks for in TARGET: every part of the patch is in place. */
@@ -769,7 +785,7 @@ export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_
 export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
 
 /** The same for URL_TARGET. */
-export const URL_MARKERS = [IPV6_AUTHORITY_MARKER];
+export const URL_MARKERS = [IPV6_AUTHORITY_MARKER, STRICT_PORT_MARKER];
 
 /** The same for CERT_TARGET. */
 export const CERT_MARKERS = [TUNNEL_CERT_MARKER];
@@ -843,7 +859,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);
