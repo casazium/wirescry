@@ -221,9 +221,11 @@ const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]+/;
 /**
  * A request target with the user name and password (`user:password@`) taken out. An Invalid row
  * shows a target the proxy couldn't read as text, in its path or its reason, where they would read
- * as part of it; Wirescry didn't send it on. (An ordinary row's URL keeps them, as sent.) Its authority, after a scheme and the slashes after it (or from
- * its start, with none), ends at the next `/`, `?` or `#`; everything up to its last `@` goes. Where
- * a parser would end it sooner (a `\`), more is taken out, never less.
+ * as part of it; Wirescry didn't send it on. (An ordinary row's URL keeps them, as sent.)
+ *
+ * The target's authority, after a scheme and the slashes after it (or from its start, with none),
+ * ends at the next `/`, `?` or `#`; everything up to its last `@` goes. Where a parser would end it
+ * sooner (a `\`), more is taken out, never less.
  */
 export function targetWithoutUserInfo(target: string): string {
   const from = SCHEME.exec(target)?.[0].length ?? 0;
