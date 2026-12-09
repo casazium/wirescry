@@ -28,15 +28,23 @@ import {
 
 type Client = Awaited<ReturnType<typeof apiClient>>;
 
+// The answer to headers too large: Node sends its 431 and closes with the client's bytes unread, so
+// the connection can be reset before the client reads the 431 (seen on Windows, and about 1 in 20
+// times on macOS). The row has the status that was sent, and the tests check it there.
+const refusedPartWay = /^(HTTP\/1\.1 431|$)/;
+
 /**
  * Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back.
- * With `stopOnAnswer`, writes nothing more once anything has come back.
+ * With `stopOnAnswer`, writes nothing more once anything has come back. The connection is closed
+ * after `closeAfterMs` if the proxy hasn't closed it by then: long enough for an answer the proxy
+ * closes after, on a busy machine, where a test waits on that answer.
  */
 function rawExchange(
   port: number,
   chunks: (string | Buffer)[],
   gapMs = 150,
   stopOnAnswer = false,
+  closeAfterMs = 2000,
 ): Promise<string> {
   return new Promise((resolve) => {
     let answer = '';
@@ -51,7 +59,7 @@ function rawExchange(
     socket.on('data', (data: string) => (answer += data));
     socket.on('error', () => undefined);
     socket.on('close', () => resolve(answer));
-    setTimeout(() => socket.destroy(), 2000);
+    setTimeout(() => socket.destroy(), closeAfterMs);
   });
 }
 
@@ -173,10 +181,17 @@ describe('requests the proxy cannot read', () => {
 
   it('shows headers too large as 431, keeping only the first 16 KB of them', async () => {
     const big = 'a'.repeat(40_000);
-    const answer = await rawExchange(backend.proxyPort, [
-      `GET http://${target()}/too-big HTTP/1.1\r\nHost: ${target()}\r\nX-Small: 1\r\nCookie: ${big}\r\n\r\n`,
-    ]);
-    expect(answer).toMatch(/^HTTP\/1\.1 431/);
+    // Node answers 431 and closes the connection: waited for, however busy the machine.
+    const answer = await rawExchange(
+      backend.proxyPort,
+      [
+        `GET http://${target()}/too-big HTTP/1.1\r\nHost: ${target()}\r\nX-Small: 1\r\nCookie: ${big}\r\n\r\n`,
+      ],
+      150,
+      false,
+      10_000,
+    );
+    expect(answer).toMatch(refusedPartWay);
     const row = await invalidAt('/too-big');
     expect(row.status).toBe(431);
     expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
@@ -1309,8 +1324,14 @@ describe('requests the proxy cannot read', () => {
 
     it('shows headers too large as 431 when they came in two reads', async () => {
       const head = bigHead('/split-big-two');
-      const answer = await rawExchange(backend.proxyPort, [head.slice(0, 10_000), head.slice(10_000)], 50);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(
+        backend.proxyPort,
+        [head.slice(0, 10_000), head.slice(10_000)],
+        50,
+        false,
+        10_000,
+      );
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-big-two');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
@@ -1318,10 +1339,6 @@ describe('requests the proxy cannot read', () => {
       // The cookie was cut part way: it isn't shown cut, as if it were whole.
       await expectCutBeforeCookie(row);
     });
-
-    // A client still sending once the head was refused: Windows resets a connection closed with
-    // bytes unread, and the client can lose the answer then. The row has the status Mockttp sent.
-    const refusedPartWay = /^(HTTP\/1\.1 431|$)/;
 
     it('shows them when they came in pieces the size of network packets', async () => {
       const answer = await rawExchange(
@@ -1389,9 +1406,14 @@ describe('requests the proxy cannot read', () => {
           head.slice(10_000),
         ],
         80,
+        false,
+        10_000,
       );
-      // Each answer follows the last one's body directly.
-      expect(answer.match(/HTTP\/1\.1 \d+/g)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 200', 'HTTP/1.1 431']);
+      // Each answer follows the last one's body directly. The 431 can be lost to a reset (see
+      // refusedPartWay); the two 200s came long before it.
+      const answers = answer.match(/HTTP\/1\.1 \d+/g);
+      expect(answers?.slice(0, 2)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 200']);
+      expect([['HTTP/1.1 431'], []]).toContainEqual(answers?.slice(2));
       const row = await invalidAt('/split-ka-big');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       const post = latestExchange(client.messages, (e) => e.path === '/split-ka-post')!;
@@ -1447,8 +1469,8 @@ describe('requests the proxy cannot read', () => {
 
     it('shows no cookie text as a header when a plain head over 64 KB came in one write', async () => {
       const head = bigHead('/split-plain-once').replace('c'.repeat(40_000), 'c'.repeat(150_000));
-      const answer = await rawExchange(backend.proxyPort, [head], 50);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(backend.proxyPort, [head], 50, false, 10_000);
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-plain-once');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       await expectCutBeforeCookie(row);
@@ -1458,8 +1480,8 @@ describe('requests the proxy cannot read', () => {
       // Node counts the request line toward its 16 KB too: every header here is shown.
       const p = `/split-long-url-${'u'.repeat(12_000)}`;
       const head = `GET http://${target()}${p} HTTP/1.1\r\nHost: ${target()}\r\nX-A: ${'a'.repeat(5000)}\r\nX-B: 1\r\n\r\n`;
-      const answer = await rawExchange(backend.proxyPort, [head], 50);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(backend.proxyPort, [head], 50, false, 10_000);
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-long-url-');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure!.message).toMatch(/Headers after its first 16 KB aren't shown\.$/);
@@ -1481,8 +1503,13 @@ describe('requests the proxy cannot read', () => {
           head.slice(10_000),
         ],
         150,
+        false,
+        10_000,
       );
-      expect(answer.match(/^HTTP\/1\.1 \d+/gm)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 431']);
+      // The tunnel's 200, then the 431, which can be lost to a reset (see refusedPartWay).
+      const answers = answer.match(/^HTTP\/1\.1 \d+/gm);
+      expect(answers?.[0]).toBe('HTTP/1.1 200');
+      expect([['HTTP/1.1 431'], []]).toContainEqual(answers?.slice(1));
       const row = await invalidAt('/split-connect-big');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
     });
