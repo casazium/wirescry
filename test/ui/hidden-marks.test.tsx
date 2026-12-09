@@ -9,7 +9,7 @@ import type { BodyContent, ExchangeSummary } from '../../src/shared/api';
 import { BodyView } from '../../src/renderer/src/BodyView';
 import { DetailPane } from '../../src/renderer/src/DetailPane';
 import { Marked } from '../../src/renderer/src/hidden-marks';
-import { codePointName, plainMarked } from '../../src/renderer/src/hidden-text';
+import { codePointName, plainMarked, previewOf } from '../../src/renderer/src/hidden-text';
 import { TrafficList } from '../../src/renderer/src/TrafficList';
 import { detail, summary } from './fixtures';
 
@@ -295,5 +295,25 @@ describe('form fields', () => {
       // A textarea's CRLF line break isn't marked.
       [[], []],
     ]);
+  });
+});
+
+describe('previewOf', () => {
+  it('cuts at the length asked, and before a character past U+FFFF it would cut in two', () => {
+    expect(previewOf('abcdef', 3)).toBe('abc');
+    expect(previewOf('abc', 3)).toBe('abc');
+    expect(previewOf('ab', 3)).toBe('ab');
+    // A text no longer than asked is whole, even one that ends in half of a pair: nothing is cut.
+    expect(previewOf('ab\ud83d', 3)).toBe('ab\ud83d');
+    // The emoji is units 2 and 3: cut at 3, the preview ends before it.
+    expect(previewOf('ab\u{1F600}c', 3)).toBe('ab');
+    // Cut after it whole, it stays.
+    expect(previewOf('ab\u{1F600}c', 4)).toBe('ab\u{1F600}');
+    // A character just below the halves (U+D7FF) or a low half alone isn't the start of a pair.
+    expect(previewOf('ab\ud7ffc', 3)).toBe('ab\ud7ff');
+    expect(previewOf('ab\udc00c', 3)).toBe('ab\udc00');
+    expect(previewOf('ab\udbffc', 3)).toBe('ab');
+    expect(previewOf('ab\ud800c', 3)).toBe('ab');
+    expect(previewOf('ab\ue000c', 3)).toBe('ab\ue000');
   });
 });

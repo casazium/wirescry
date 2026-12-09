@@ -199,6 +199,35 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toMatch(/its destination isn't valid \(.*abc.*\)/);
   });
 
+  it("keeps the path of a request Wirescry can't read whose Host has a port that isn't a number", async () => {
+    // Before, Mockttp's guess gave no URL here, and the row's path was /.
+    for (const [p, host] of [
+      ['/ho-bad-port-host?q=1', 'example.com:abc'],
+      ['/ho-lookalike-port', 'x:g\u043e\u043egle.com'],
+    ] as const) {
+      const answer = await rawExchange(backend.proxyPort, [
+        Buffer.from(`GET ${p} HTTP/1.1\r\nHost: ${host}\r\nBad Header: x\r\n\r\n`, 'utf8'),
+      ]);
+      expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    }
+    expect(await invalidAt('/ho-bad-port-host?q=1')).toMatchObject({
+      host: 'example.com:abc',
+      path: '/ho-bad-port-host?q=1',
+    });
+    expect(await invalidAt('/ho-lookalike-port')).toMatchObject({
+      host: 'x:g\ufffd\ufffdgle.com',
+      path: '/ho-lookalike-port',
+    });
+    // A good port: the path as before, from the URL.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-good-port HTTP/1.1\r\nHost: example.com:8080\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-good-port')).toMatchObject({
+      host: 'example.com:8080',
+      path: '/ho-good-port',
+    });
+  });
+
   it('keeps the path and says why, for a proxy request whose URL has a port that is not a number', async () => {
     const answer = await rawExchange(backend.proxyPort, [
       'GET http://example.com:abc/abs-bad-port?q=1 HTTP/1.1\r\nHost: example.com:abc\r\n\r\n',

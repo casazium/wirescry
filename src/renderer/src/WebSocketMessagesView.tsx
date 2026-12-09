@@ -8,6 +8,8 @@ import type {
 } from '../../shared/api';
 import type { Command } from './api-client';
 import { BodyView } from './BodyView';
+import { Marked } from './hidden-marks';
+import { previewOf } from './hidden-text';
 import { base64ToBytes, bytesToText, formatBytes, looksLikeText } from './bytes';
 import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
@@ -329,17 +331,19 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
               {m.fromClient ? '↑' : '↓'}
             </span>
             <span className="ws-preview">
-              {m.masked && 'hidden' in m.masked
-                ? `Hidden: ${m.masked.hidden}`
-                : heldAs(m) === 'checking'
-                  ? 'Hiding secrets…'
-                  : heldAs(m) === 'left'
-                    ? 'Hidden: it holds a value Wirescry knows but couldn’t hide in it.'
-                    : heldAs(m) === 'unchecked'
-                      ? 'Hidden: Couldn’t check this message for secrets.'
-                      : m.isBinary || m.text === undefined
-                        ? `Binary, ${formatBytes(m.size)}`
-                        : m.text.slice(0, 200)}
+              {m.masked && 'hidden' in m.masked ? (
+                `Hidden: ${m.masked.hidden}`
+              ) : heldAs(m) === 'checking' ? (
+                'Hiding secrets…'
+              ) : heldAs(m) === 'left' ? (
+                'Hidden: it holds a value Wirescry knows but couldn’t hide in it.'
+              ) : heldAs(m) === 'unchecked' ? (
+                'Hidden: Couldn’t check this message for secrets.'
+              ) : m.isBinary || m.text === undefined ? (
+                `Binary, ${formatBytes(m.size)}`
+              ) : (
+                <Marked text={previewOf(m.text, 200)} />
+              )}
             </span>
             <span className="ws-size">{formatBytes(m.size)}</span>
             <span className="ws-time">{formatTime(m.time)}</span>

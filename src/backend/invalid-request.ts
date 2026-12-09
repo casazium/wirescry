@@ -173,7 +173,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
         : unparsed.path
       : rawUrl.startsWith('/')
         ? rawUrl
-        : (header(headers, ':path') ?? '/');
+        : // With a Host whose port isn't a number, Mockttp gives no URL, but still the path.
+          typeof request.path === 'string' && request.path.startsWith('/')
+          ? request.path
+          : (header(headers, ':path') ?? '/');
   const path = clean(rawPath.startsWith('/') ? rawPath : '/').slice(0, MAX_PATH);
   // Mockttp gives whatever follows "HTTP/" in the request line, which may be anything: a tab and
   // text after it would show as part of the protocol.

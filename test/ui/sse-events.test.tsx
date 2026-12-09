@@ -265,3 +265,62 @@ describe('the details of an event stream', () => {
     expect(send).not.toHaveBeenCalled();
   });
 });
+
+describe('characters a person does not see', () => {
+  const marks = (el: Element) => [...el.querySelectorAll('.hidden-char')].map((m) => m.textContent);
+
+  it("marks them in an event's type, id and data, and in a comment", async () => {
+    const send = backend({
+      items: [
+        { kind: 'comment', index: 1, text: 'hi\u200bthere' },
+        event(2, 'pay\u00adpal\nline two\r\n\u202eend', { type: 'ti\u2066ck', id: '9\u00ad' }),
+      ] as SseItem[],
+    });
+    render(<SseEventsView exchangeId="s" responding received={10} size={undefined} send={send} />);
+    await settle();
+    const comment = screen.getByTestId('sse-comment');
+    expect(comment.textContent).toBe('Comment: hiU+200Bthere');
+    expect(marks(comment)).toEqual(['U+200B']);
+    const shown = screen.getByTestId('sse-event');
+    expect(marks(shown.querySelector('.sse-type')!)).toEqual(['U+2066']);
+    expect(marks(shown.querySelector('.sse-meta .muted')!)).toEqual(['U+00AD']);
+    // A line break (LF, or CRLF) isn't marked; the data keeps its lines.
+    const data = shown.querySelector('.sse-data')!;
+    expect(marks(data)).toEqual(['U+00AD', 'U+202E']);
+    expect(data.textContent).toBe('payU+00ADpal\nline two\r\nU+202Eend');
+  });
+
+  it('leaves ordinary text alone: accents, other scripts, emoji, tabs', async () => {
+    const text = 'caf\u00e9 \u05e9\u05dc\u05d5\u05dd \u2764\ufe0f\t\u{1F468}\u200d\u{1F469}';
+    const send = backend({
+      items: [
+        { kind: 'comment', index: 1, text } as SseItem,
+        event(2, text, { type: 'm\u00e9', id: '\u00e9' }),
+      ],
+    });
+    render(<SseEventsView exchangeId="s" responding received={10} size={undefined} send={send} />);
+    await settle();
+    expect(marks(screen.getByTestId('sse-comment'))).toEqual([]);
+    expect(marks(screen.getByTestId('sse-event'))).toEqual([]);
+    expect(screen.getByTestId('sse-event').querySelector('.sse-data')!.textContent).toBe(text);
+  });
+
+  it("marks them in a long event's preview, and never cuts a character past U+FFFF in two", async () => {
+    // 4,095 letters, then an emoji whose two halves are units 4,096 and 4,097: the preview ends
+    // before it, not in its middle (a lone half would be marked as U+D83D).
+    const data = `\u00ad${'a'.repeat(4094)}\u{1F600}tail`;
+    render(
+      <SseEventsView
+        exchangeId="s"
+        responding
+        received={10}
+        size={undefined}
+        send={backend({ items: [event(1, data)] })}
+      />,
+    );
+    await settle();
+    const pre = screen.getByTestId('sse-event').querySelector('.sse-data')!;
+    expect(marks(pre)).toEqual(['U+00AD']);
+    expect(pre.textContent).toBe(`U+00AD${'a'.repeat(4094)}\u2026`);
+  });
+});

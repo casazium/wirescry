@@ -907,4 +907,35 @@ describe('an invalid request elsewhere in Wirescry', () => {
   it("can't be asked of its server: it never reached one", () => {
     expect(upstreamTargetOf(invalid, [])).toEqual({ refused: "It didn't reach a server." });
   });
+
+  it("keeps the path Mockttp gives when it gives no URL, as for a Host whose port isn't a number", () => {
+    // Mockttp's guess at a refused request: a path, but no URL, when the Host's port isn't one.
+    const at = (request: Record<string, unknown>) => parseClientError(event({ method: 'GET', ...request }));
+    expect(at({ path: '/ho-port?q=1', rawHeaders: [['Host', 'a.test:abc']] })).toMatchObject({
+      host: 'a.test:abc',
+      path: '/ho-port?q=1',
+    });
+    // Cleaned, as any path is.
+    expect(at({ path: '/a\u202eb', rawHeaders: [['Host', 'a.test:abc']] })?.path).toBe('/a\ufffdb');
+    // A URL, when there is one, still wins.
+    expect(at({ url: '/from-url', path: '/from-path', rawHeaders: [['Host', 'a.test']] })?.path).toBe(
+      '/from-url',
+    );
+    expect(
+      at({ url: 'http://a.test/from-url', path: '/from-path', rawHeaders: [['Host', 'a.test']] })?.path,
+    ).toBe('/from-url');
+    // A path that isn't one, or isn't text: the HTTP/2 :path header, then /.
+    expect(at({ path: 'no-slash', rawHeaders: [['Host', 'a.test']] })?.path).toBe('/');
+    expect(at({ path: 42, rawHeaders: [['Host', 'a.test']] })?.path).toBe('/');
+    expect(
+      at({
+        path: 'x',
+        rawHeaders: [
+          [':authority', 'a.test'],
+          [':path', '/h2'],
+        ],
+      })?.path,
+    ).toBe('/h2');
+    expect(at({ rawHeaders: [['Host', 'a.test']] })?.path).toBe('/');
+  });
 });
