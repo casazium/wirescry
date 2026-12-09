@@ -51,6 +51,34 @@ const header = (headers: Header[], name: string): string | undefined =>
 
 const ABSOLUTE = /^https?:\/\//i;
 
+/**
+ * Whether URL parsers disagree on a URL's host, so that it can't be shown. A browser's parser ends
+ * the authority at a backslash too, and one that follows the URL standard (RFC 3986) doesn't: in
+ * `http://user:pw\@a.test/x` one reads the host "user" (and the port "pw"), the other a.test with
+ * the user details "user:pw\". Only an "@" after the backslash, before the next `/`, `?` or `#`,
+ * makes them disagree; without one, both read the host that ends at the backslash.
+ */
+function hostInDoubt(url: string): boolean {
+  // Backslashes right after the "//" a browser skips, and the other puts before the "@": both
+  // read the host after it.
+  const authority = (/^https?:\/\/([^/?#]*)/i.exec(url)?.[1] ?? '').replace(/^\\+/, '');
+  const backslash = authority.indexOf('\\');
+  return backslash >= 0 && authority.indexOf('@', backslash) >= 0;
+}
+
+/**
+ * Whether `hostname`, Mockttp's destination, is the one it read from a URL whose host is in doubt.
+ * Mockttp reads a URL's host only when there is no tunnel and no Host header, as what follows the
+ * "//" up to the first `/`, `\`, `?` or `#` ("user" in `http://user\@a.test/x`, user details and
+ * port included), and gives its name without the port.
+ */
+function fromDoubtfulUrl(url: string, hostname: string): boolean {
+  if (!hostInDoubt(url)) return false;
+  const read = (/^https?:\/\/([^/\\?#]*)/i.exec(url)?.[1] ?? '').toLowerCase();
+  const name = hostname.toLowerCase();
+  return [name, `[${name}]`].some((form) => read === form || read.startsWith(`${form}:`));
+}
+
 /** The host Mockttp joined into `url`, built from it and `target`: what is between them. */
 function hostJoinedTo(url: string, target: string): string | undefined {
   const rest = url.replace(ABSOLUTE, '');
@@ -134,7 +162,11 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   // An absolute URL that doesn't parse (a port that isn't a number, or is out of range) is
   // often why the request was refused: keep its parts as sent.
   let unparsed: { scheme: string; host: string; path: string } | undefined;
-  if (/^https?:\/\//i.test(rawUrl)) {
+  if (/^https?:\/\//i.test(rawUrl) && hostInDoubt(rawUrl)) {
+    // Parsers don't agree on its host: its parts as sent, with no host to show.
+    const scheme = rawUrl.slice(0, rawUrl.indexOf(':')).toLowerCase();
+    unparsed = { scheme, host: '', path: '/' };
+  } else if (/^https?:\/\//i.test(rawUrl)) {
     try {
       // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), tabs and
       // newlines anywhere, and extra slashes before the host, so a URL sent with one would show as
@@ -161,12 +193,6 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     }
   }
   const destination = request.destination;
-  // Mockttp builds the URL of a request sent with a path from its destination (the Host header's
-  // host, or a tunnel's), joined in as it is. A host with a character that ends a URL's host
-  // ("u@x.test", "[::1]\\evil"), or none, then reads as another host and a path never sent, so
-  // such a URL says nothing: no host from it, and the path as sent. Mockttp's own form of the host
-  // isn't always the header's ("[::1]\\evil" gains ":80"), so a URL that starts with the Host header
-  // as sent counts as built from it too.
   // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
   // For a target that is a path, Mockttp builds the URL from the host it found (the Host header's,
   // or a tunnel's), joined in as it is: one that is empty, or has a character that ends a URL's
@@ -187,7 +213,7 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     urlHost ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
-    (destination && typeof destination.hostname === 'string'
+    (destination && typeof destination.hostname === 'string' && !fromDoubtfulUrl(rawUrl, destination.hostname)
       ? usableHost(
           typeof destination.port === 'number'
             ? `${destination.hostname}:${destination.port}`

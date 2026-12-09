@@ -1105,6 +1105,59 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(
       parseClientError({ request: { method: 'GET', url: 'http://a.test/secret', path: '/secret' } } as never),
     ).toMatchObject({ host: 'a.test', path: '/secret' });
+    // A URL with a backslash and then an "@" in its authority: a browser reads the host before the
+    // backslash ("user"), another parser the one after the "@". No host from it, so no user name or
+    // password shows as one: the Host header's host, and path /.
+    for (const target of [
+      'http://user:pw\\@a.test:abc/x',
+      'http://user:pw\\@a.test/x',
+      'http://user\\@a.test/x',
+      'https://user:pw\\@a.test/x',
+      'HTTP://u\\@a.test/x',
+      'http://a.test\\x@b.test/y',
+      'http://a.test\\\\x@b.test/y',
+    ]) {
+      expect(sent(target, 'h.test'), target).toMatchObject({ host: 'h.test', path: '/' });
+      expect(sent(target, undefined), target).toBeUndefined();
+    }
+    // In a tunnel, with no Host header: the tunnel's host, which Mockttp takes before the URL's. One
+    // named as the browser reads the URL's host can't be told from it: no row.
+    expect(sent('http://user\\@a.test/x', undefined, { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test:80',
+      path: '/',
+    });
+    expect(sent('http://user:pw\\@a.test/x', undefined, { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test:80',
+      path: '/',
+    });
+    expect(sent('http://USER\\@a.test/x', undefined, { servername: 'user' })).toBeUndefined();
+    // User details before the host a browser reads, too: Mockttp's destination is the host after them.
+    expect(sent('http://u@user\\@a.test/x', undefined)).toBeUndefined();
+    expect(sent('http://u:p@user:pw\\@a.test/x', undefined)).toBeUndefined();
+    // Read with its port, or as an IPv6 address, which Mockttp gives without brackets.
+    expect(sent('http://user:8080\\@a.test/x', undefined)).toBeUndefined();
+    expect(sent('http://[::1]\\@a.test/x', undefined)).toBeUndefined();
+    expect(sent('http://USER\\@a.test/x', undefined)).toBeUndefined();
+    expect(sent('http://[::1]:8080\\@a.test/x', undefined)).toBeUndefined();
+    // A tunnel's host that only starts as the URL's does is another host.
+    expect(sent('http://user\\@a.test/x', undefined, { servername: 'use' })).toMatchObject({
+      host: 'use:80',
+      path: '/',
+    });
+    expect(sent('http://user.test\\@a.test/x', undefined, { servername: 'user' })).toMatchObject({
+      host: 'user:80',
+      path: '/',
+    });
+    // Both read the same host: an "@" only after the authority, none, one before the backslash, or
+    // backslashes right after the "//", which a browser skips.
+    expect(sent('http://a.test\\x/y@z', 'h.test')).toMatchObject({ host: 'a.test', path: '/x/y@z' });
+    expect(sent('http://a.test\\x?y@z', 'h.test')).toMatchObject({ host: 'a.test', path: '/x?y@z' });
+    expect(sent('http://a.test\\x#y@z', 'h.test')).toMatchObject({ host: 'a.test', path: '/x' });
+    expect(sent('http://a.test:abc\\x/y', 'h.test')).toMatchObject({ host: 'a.test:abc', path: '/x/y' });
+    expect(sent('http://u@a.test\\b/x', 'h.test')).toMatchObject({ host: 'a.test', path: '/b/x' });
+    expect(sent('http://\\user:pw@a.test/x', 'h.test')).toMatchObject({ host: 'a.test', path: '/x' });
+    expect(sent('http://\\\\user:pw@a.test/x', 'h.test')).toMatchObject({ host: 'a.test', path: '/x' });
+    expect(sent('http://u:p@a.test:abc/x', 'h.test')).toMatchObject({ host: 'a.test:abc', path: '/x' });
     // An empty target (two spaces in the request line): Mockttp builds the URL from the host alone.
     expect(sent('', 'x.test\\evil')).toBeUndefined();
     expect(sent('', '[::1]@evil.test')).toBeUndefined();

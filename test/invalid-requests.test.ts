@@ -905,6 +905,20 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.detail).toBeUndefined();
   });
 
+  it('shows no user name or password as the host of a URL whose host parsers disagree on', async () => {
+    // A browser reads "user" as the host (a backslash ends it) and "pw" as its port; another parser
+    // reads the host after the "@".
+    await rawExchange(backend.proxyPort, [
+      'GET http://user:hunter2\\@127.0.0.1:abc/doubt HTTP/1.1\r\nHost: doubt.test\r\n\r\n',
+    ]);
+    const pick = (e: ExchangeSummary) => e.host === 'doubt.test';
+    await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
+    const row = latestExchange(client.messages, pick)!;
+    expect(row).toMatchObject({ host: 'doubt.test', path: '/' });
+    expect(JSON.stringify(row)).not.toContain('hunter2');
+    expect(exchangesIn(client.messages).some((e) => e.host.startsWith('user'))).toBe(false);
+  });
+
   it("leaves a URL's user name and password out of the reason, and keeps the rest of it", async () => {
     const answer = await rawExchange(backend.proxyPort, [
       'GET ftp://user:hunter2@127.0.0.1/creds?q=1 HTTP/1.1\r\nHost: creds.test\r\n\r\n',
