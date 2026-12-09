@@ -106,6 +106,10 @@ describe('describing a request the proxy could not read', () => {
     expect(path('ftp://@a.test/x')).toBe('Invalid request path: ftp://a.test/x');
     expect(path('ftp://u:p@ss@a.test/x')).toBe('Invalid request path: ftp://a.test/x');
     expect(path('FTP+X.Y-Z://u:p@a.test#f')).toBe('Invalid request path: FTP+X.Y-Z://a.test#f');
+    // After any number of slashes, either way: an empty authority doesn't end it first.
+    expect(path('ftp:///user:hunter2@a.test/x')).toBe('Invalid request path: ftp:///a.test/x');
+    expect(path('ftp:\\\\user:hunter2@a.test/x')).toBe('Invalid request path: ftp:\\\\a.test/x');
+    expect(path('ftp:/user:hunter2@a.test/x')).toBe('Invalid request path: ftp:/a.test/x');
     // With no scheme, the target's start is the authority.
     expect(path('u:hunter2@a.test/x')).toBe('Invalid request path: a.test/x');
     expect(path('u:hunter2@a.test:443')).toBe('Invalid request path: a.test:443');

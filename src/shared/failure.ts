@@ -212,13 +212,16 @@ export function withoutHidden(text: string, keepLines = false): string {
 
 /** Mockttp's messages that quote the request target as sent. */
 const QUOTES_TARGET = /^(Invalid request path|Ambiguous request URL): /;
-/** A scheme and `://`, as a URL starts. */
-const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\//;
+/**
+ * A scheme and the slashes after it, as a URL starts: any number of `/` or `\`, so an empty
+ * authority (`ftp:///user:pw@host`) doesn't hide the one after it.
+ */
+const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]+/;
 
 /**
  * Mockttp's message, with the user name and password (`user:password@`) taken out of the target it
  * quotes, as a request's row leaves them out of its URL. The target's authority, after the scheme
- * (or from its start, with none), ends at the first `/`, `?` or `#`; everything up to its last `@`
+ * and its slashes (or from its start, with none), ends at the next `/`, `?` or `#`; everything up to its last `@`
  * goes. Where a parser would end it sooner (a `\`), more is taken out, never less.
  */
 function withoutUserInfo(text: string): string {
