@@ -231,6 +231,25 @@ describe('requests the proxy cannot read', () => {
       'GET http://real.test/ho-secret HTTP/1.1\r\nHost: other.test:abc\r\nBad Header: x\r\n\r\n',
     ]);
     expect(await invalidAt('/ho-secret')).toMatchObject({ host: 'real.test', path: '/ho-secret' });
+    // A Host whose port Mockttp reads as another, up to its first character that isn't a digit
+    // (8e1 as 8): shown as sent, with the path. With a backslash after the port: no row, not x.test.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-port-8e1?q=1 HTTP/1.1\r\nHost: x.test:8e1\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-port-8e1')).toMatchObject({ host: 'x.test:8e1', path: '/ho-port-8e1?q=1' });
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-port-backslash HTTP/1.1\r\nHost: x.test:80\\evil\r\nBad Header: x\r\n\r\n',
+    ]);
+    await rawExchange(backend.proxyPort, [
+      `GET /ho-port-after HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    await invalidAt('/ho-port-after');
+    expect(rowsFor('/ho-port-backslash')).toEqual([]);
+    // A port read right: as before.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-port-good HTTP/1.1\r\nHost: x.test:8080\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-port-good')).toMatchObject({ host: 'x.test:8080', path: '/ho-port-good' });
     // A Host with a backslash: Mockttp joins it into its URL, which read as x.test with the path
     // /evil/ho-backslash. No host to show, so no row.
     await rawExchange(backend.proxyPort, [
