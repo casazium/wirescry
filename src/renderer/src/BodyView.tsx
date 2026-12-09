@@ -4,6 +4,7 @@ import { exchangeType } from '../../shared/exchange-type';
 import { base64ToBytes, bytesToText, formatBytes, hexDump, looksLikeText } from './bytes';
 import { fieldsText, formFields, type FormField } from '../../shared/form-fields';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
+import { Marked } from './hidden-marks';
 
 type Kind = 'json' | 'image' | 'code' | 'form' | 'text' | 'binary';
 type Mode = 'formatted' | 'text' | 'hex';
@@ -44,8 +45,12 @@ function FormFields({ fields }: { fields: FormField[] }): React.JSX.Element {
         <tbody>
           {fields.slice(0, MAX_FIELD_ROWS).map(({ name, value }, i) => (
             <tr key={i}>
-              <th scope="row">{name}</th>
-              <td>{value}</td>
+              <th scope="row">
+                <Marked text={name} />
+              </th>
+              <td>
+                <Marked text={value} />
+              </td>
             </tr>
           ))}
         </tbody>

@@ -59,6 +59,7 @@ import {
   EXCHANGE_TARGET,
   PROXY_REFUSAL_MARKER,
   WHOLE_HEAD_MARKER,
+  REQUEST_LINE_MARKER,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import type { BackendPlugin } from '../src/plugin-api/backend';
@@ -255,6 +256,44 @@ describe('the Mockttp patch script', () => {
     );
   });
 
+  it('reads a refused request line one byte to a character, and adds that part to an older file', () => {
+    const edit = UTILS_EDITS.find((e) => e.name === 'request-line-latin1')!;
+    expect(edit.find).toContain("toString('ascii')");
+    expect(edit.replace).toContain("toString('latin1')");
+    expect(edit.replace).not.toContain("toString('ascii')");
+    const pristine = UTILS_EDITS.map((e) => `before\n${e.find}after\n`).join('');
+    const older = patchText(
+      pristine,
+      UTILS_EDITS.filter((e) => e !== edit),
+      UTILS_TARGET,
+    );
+    expect(older).not.toContain(REQUEST_LINE_MARKER);
+    expect(patchText(older, UTILS_EDITS, UTILS_TARGET)).toBe(patchText(pristine, UTILS_EDITS, UTILS_TARGET));
+    expect(() => patchText('nothing here\n', [edit], UTILS_TARGET)).toThrow(
+      /"request-line-latin1" part of the patch matches 0 places/,
+    );
+  });
+
+  it("guesses a refused request's line from the installed Mockttp with each byte kept", () => {
+    const require = createRequire(import.meta.url);
+    const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
+    const { tryToParseHttpRequest } = require(path.join(packageDir, UTILS_TARGET)) as {
+      tryToParseHttpRequest(input: Buffer, socket: object): { method?: string; url?: string };
+    };
+    const guess = (line: string) =>
+      tryToParseHttpRequest(Buffer.from(`${line}\r\nX-A: 1\r\n\r\n`, 'latin1'), {});
+    // 0xE7 was read as "g" (its top bit cleared), 0xAD as "-", 0xF0 0xE1 as "pa".
+    expect(guess('GET http://goo\xe7le.com/x HTTP/1.1').url).toBe('http://goo\u00e7le.com/x');
+    expect(guess('GET http://local\xadhost/\xf0\xe1 HTTP/1.1').url).toBe(
+      'http://local\u00adhost/\u00f0\u00e1',
+    );
+    // Plain ASCII is as it was.
+    expect(guess('GET http://example.com/a?b=c HTTP/1.1')).toMatchObject({
+      method: 'GET',
+      url: 'http://example.com/a?b=c',
+    });
+  });
+
   it("keeps a head's chunks only on Node's HTTP/1 server, lets tunnels go, and only for errors with bytes", () => {
     const helper = SERVER_EDITS.find((edit) => edit.name === 'whole-head-helper')!.replace;
     const use = SERVER_EDITS.find((edit) => edit.name === 'whole-head-use')!.replace;
@@ -321,7 +360,7 @@ describe('the Mockttp patch script', () => {
     };
     expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER]);
-    expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER]);
+    expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER, REQUEST_LINE_MARKER]);
     expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
     expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
@@ -691,13 +730,15 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
     expect(patchText(once, UTILS_EDITS, UTILS_TARGET)).toBe(once);
   });
 
-  it('has the per-connection parts only: Mockttp 4.7.0 records response headers right itself', () => {
+  it('has the per-connection parts and the request line only: Mockttp 4.7.0 records response headers right itself', () => {
     expect(UTILS_EDITS.map((edit) => edit.name)).toEqual([
       'connection-helper',
       'connection-trailers',
       'connection-write-head',
+      'request-line-latin1',
     ]);
-    for (const edit of UTILS_EDITS) expect(edit.tag).toContain(CONNECTION_MARKER);
+    for (const edit of UTILS_EDITS.slice(0, 3)) expect(edit.tag).toContain(CONNECTION_MARKER);
+    expect(UTILS_EDITS[3]!.tag).toContain(REQUEST_LINE_MARKER);
     // HTTP/2 heads, from rules' replies (callbacks included) and Mockttp's own error replies.
     expect(UTILS_EDITS[2]!.replace).toContain(
       'const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers)',

@@ -12,6 +12,8 @@ import {
 } from '../../shared/grpc';
 import { formatBytes } from './bytes';
 import { CHECKING, CHECKING_LABEL } from './secrets';
+import { Marked } from './hidden-marks';
+import { plainMarked } from './hidden-text';
 
 const ROW_HEIGHT = 24;
 /** Extra rows drawn above and below the visible ones, so fast scrolling doesn't show gaps. */
@@ -84,7 +86,7 @@ function deviceBadge(label: string): string {
 
 /** A field's text, or "Checking…" said as what it is. */
 function Field({ text }: { text: string }): React.JSX.Element {
-  if (text !== CHECKING) return <>{text}</>;
+  if (text !== CHECKING) return <Marked text={text} />;
   return (
     <span className="checking">
       <span aria-hidden="true">{CHECKING}</span>
@@ -203,7 +205,7 @@ export function TrafficList({
                 <span
                   role="cell"
                   className={`${statusClass(e)}${receiving(e, staleIds.has(e.id)) ? ' receiving' : ''}`}
-                  title={statusTitle(e, staleIds.has(e.id))}
+                  title={plainMarked(statusTitle(e, staleIds.has(e.id)))}
                 >
                   {grpcClientSideStatus(e) !== undefined
                     ? grpcStatusLabel(grpcClientSideStatus(e)!)
@@ -214,14 +216,14 @@ export function TrafficList({
                         : (e.status ?? '…')}
                   {receiving(e, staleIds.has(e.id)) && <span className="visually-hidden"> (receiving)</span>}
                 </span>
-                <span role="cell" className="muted col-type" title={e.contentType}>
+                <span role="cell" className="muted col-type" title={plainMarked(e.contentType)}>
                   {/* A kind, from the row as captured: it says nothing secret. */}
                   {row.status !== undefined && !row.failure ? exchangeType(row) : ''}
                 </span>
-                <span role="cell" className="col-host" title={e.host}>
+                <span role="cell" className="col-host" title={plainMarked(e.host)}>
                   <Field text={e.host} />
                 </span>
-                <span role="cell" className="path" title={e.url}>
+                <span role="cell" className="path" title={plainMarked(e.url)}>
                   {e.imported && (
                     <span className="rule-badge imported-badge" title="Loaded from a HAR file">
                       HAR

@@ -48,6 +48,7 @@ import { Splitter } from './Splitter';
 import { TrafficList } from './TrafficList';
 import { useBackend } from './useBackend';
 import { useUndoableClear } from './useUndoableClear';
+import { plainMarked } from './hidden-text';
 
 // A UI plugin built for another API version is left out; its backend half reports why.
 const compatiblePlugins = uiPlugins.filter((p) => p.apiVersion === PLUGIN_API_VERSION);
@@ -750,7 +751,7 @@ export function App(): React.JSX.Element {
                 : composed.failure
                   ? 'The request failed.'
                   : composed.status !== undefined
-                    ? `Response: ${`${composed.status} ${composedShown?.statusMessage ?? ''}`.trim()}${
+                    ? `Response: ${`${composed.status} ${plainMarked(composedShown?.statusMessage) ?? ''}`.trim()}${
                         composed.responding && !staleIds.has(composed.id) ? ', still receiving' : ''
                       }`
                     : 'Waiting for the response…'

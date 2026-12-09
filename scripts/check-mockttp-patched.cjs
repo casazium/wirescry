@@ -20,7 +20,10 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: whole heads for client errors',
   ],
   // UTILS_MARKERS.
-  'dist/util/request-utils.js': ['Wirescry patch: HTTP/2 per-connection headers'],
+  'dist/util/request-utils.js': [
+    'Wirescry patch: HTTP/2 per-connection headers',
+    'Wirescry patch: request line as latin1',
+  ],
   // LISTEN_MARKERS.
   'dist/server/mockttp-server.js': [
     'Wirescry patch: listening address',

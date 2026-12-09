@@ -455,6 +455,70 @@ describe('parseHar', () => {
     expect(e!.summary.failure).toEqual(failure);
   });
 
+  it("replaces characters a person doesn't see in a file's failure text, which is shown in Wirescry's words", async () => {
+    // A bidi override, a zero-width space, a soft hyphen, a line separator and a C1 control: each
+    // could hide part of the explanation or make it read as something else.
+    const own = entry({
+      _wirescryFailure: {
+        kind: 'dns',
+        code: 'E\u202eX',
+        message: 'Could not find goo\u00adgle\u202e.com\u200b',
+        detail: 'line one\n\tline two\u2028\u0085',
+      },
+    });
+    const browsers = entry({
+      response: { status: 0, headers: [], content: { size: 0 } },
+      _error: 'net::ERR\u202e_X\u2028y',
+    });
+    const [a, b] = (await parseHar(har([own, browsers]), 10)).exchanges;
+    expect(a!.summary.failure).toEqual({
+      kind: 'dns',
+      code: 'E\ufffdX',
+      message: 'Could not find goo\ufffdgle\ufffd.com\ufffd',
+      // A detail may have lines: its line breaks and tabs stay.
+      detail: 'line one\n\tline two\ufffd\ufffd',
+    });
+    expect(b!.summary.failure).toEqual({
+      kind: 'other',
+      code: 'IMPORTED',
+      message: 'net::ERR\ufffd_X\ufffdy',
+    });
+  });
+
+  it("keeps a failure's visible text as written, and a line break in a message is replaced", async () => {
+    const visible = entry({
+      _wirescryFailure: {
+        kind: 'other',
+        code: 'X',
+        message: 'Caf\u00e9 \u05d0 \u4e2d \u{1F600}\u00a0~ a\nb',
+        detail: 'd',
+      },
+    });
+    const [e] = (await parseHar(har([visible]), 10)).exchanges;
+    expect(e!.summary.failure).toEqual({
+      kind: 'other',
+      code: 'X',
+      message: 'Caf\u00e9 \u05d0 \u4e2d \u{1F600}\u00a0~ a\ufffdb',
+      detail: 'd',
+    });
+  });
+
+  it("keeps a file's header values, status text and path as written: the window marks what can't be seen", async () => {
+    const raw = entry({
+      request: {
+        method: 'GET',
+        url: 'https://api.example.com/p\u202eath',
+        headers: [{ name: 'X-N\u202eame', value: 'a\u200bb\u00adc\u0085' }],
+      },
+      response: { status: 200, statusText: 'O\u202eK', headers: [], content: { size: 0 } },
+    });
+    const [e] = (await parseHar(har([raw]), 10)).exchanges;
+    expect(e!.requestHeaders).toEqual([['X-N\u202eame', 'a\u200bb\u00adc\u0085']]);
+    expect(e!.summary.statusMessage).toBe('O\u202eK');
+    // URL writes the path's override as %E2%80%AE.
+    expect(e!.summary.path).toBe('/p%E2%80%AEath');
+  });
+
   it('stops at the most the list can hold', async () => {
     const result = await parseHar(har([entry(), entry(), entry()]), 2);
     expect(result.exchanges).toHaveLength(2);

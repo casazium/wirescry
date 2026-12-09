@@ -40,6 +40,9 @@ const HIDDEN_ALL = new RegExp(HIDDEN_SOURCE, 'gu');
 
 const clean = (text: string): string => text.replace(HIDDEN_ALL, '\uFFFD');
 
+// Not global, as HIDDEN.
+const NOT_ASCII = /[\u0080-\u{10ffff}]/u;
+
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
@@ -95,8 +98,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     try {
       // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), tabs and
       // newlines anywhere, and extra slashes before the host, so a URL sent with one would show as
-      // another without it. Such a URL is kept as sent, as one that doesn't parse is, and cleaned.
-      if (HIDDEN.test(rawUrl)) throw new Error('hidden characters');
+      // another without it. It also maps characters a person sees to others in a host: "gººgle.com"
+      // and full-width "ｇｏｏｇｌｅ.com" both become google.com. So a URL with a hidden or non-ASCII
+      // character is kept as sent, as one that doesn't parse is, and cleaned.
+      if (HIDDEN.test(rawUrl) || NOT_ASCII.test(rawUrl)) throw new Error('not as sent');
       absolute = new URL(rawUrl);
     } catch {
       // As URL parsers do, a backslash also ends the authority and stands for a slash in the

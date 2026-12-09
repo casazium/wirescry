@@ -114,6 +114,8 @@ export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 export const PROXY_REFUSAL_MARKER = 'Wirescry patch: upstream proxy refusals';
 /** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
 export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors';
+/** Marks the part that reads a refused request's first line one byte to a character (UTILS_TARGET). */
+export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -569,7 +571,8 @@ exports.wirescryDropConnectionHeaders = wirescryDropConnectionHeaders;
 export const UTILS_TARGET = 'dist/util/request-utils.js';
 
 /**
- * The edits to UTILS_TARGET: they leave out per-connection headers and trailers over HTTP/2.
+ * The edits to UTILS_TARGET: they leave out per-connection headers and trailers over HTTP/2, and
+ * read a refused request's first line one byte to a character.
  * (Mockttp 4.7.0 has its own fix for recorded response headers, httptoolkit/mockttp#232, which
  * this patch used to carry.)
  */
@@ -604,6 +607,18 @@ export const UTILS_EDITS = [
       CONNECTION_MARKER +
       ': left out over HTTP/2.\n' +
       '        const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers) ? (0, header_utils_1.rawHeadersToObject)(headers) : headers ?? {});\n',
+  },
+  {
+    // Mockttp's guess at a request Node refused read its first line as 'ascii', which in Node
+    // clears each byte's top bit: 0xE7 became "g", so "goo\xE7le.com" was shown as google.com.
+    // 'latin1' keeps one byte to a character, as Node reads header values.
+    name: 'request-line-latin1',
+    tag: `        // ${REQUEST_LINE_MARKER}`,
+    find: "        const requestLine = lines[0].subarray(0, lines[0].length).toString('ascii');\n",
+    replace:
+      `        // ${REQUEST_LINE_MARKER}: 'ascii' clears each byte's top bit, so 0xE7\n` +
+      '        // read as "g". One byte to a character instead, as Node reads header values.\n' +
+      "        const requestLine = lines[0].subarray(0, lines[0].length).toString('latin1');\n",
   },
 ];
 
@@ -712,7 +727,7 @@ export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
-export const UTILS_MARKERS = [CONNECTION_MARKER];
+export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER];
 
 /** The same for LISTEN_TARGET. */
 export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
@@ -792,7 +807,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

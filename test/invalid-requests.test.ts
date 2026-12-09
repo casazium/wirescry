@@ -847,7 +847,7 @@ describe('requests the proxy cannot read', () => {
   it('replaces C1 controls (U+0080 to U+009F, sent as UTF-8) in the headers, host and reason', async () => {
     // A bad header makes Node refuse the request, and Mockttp's own guess at it reads header values
     // as UTF-8 (so a C1 control arrives only as its two UTF-8 bytes; a lone byte 0x80 to 0x9F is
-    // already U+FFFD) and the request line as 7-bit ASCII. A request Node parsed and Mockttp
+    // already U+FFFD) and the request line one byte to a character. A request Node parsed and Mockttp
     // refused keeps its bytes one to a character: see the next test.
     const utf8 = (text: string) => Buffer.from(text, 'utf8');
     const answer = await rawExchange(backend.proxyPort, [
@@ -937,12 +937,86 @@ describe('requests the proxy cannot read', () => {
       url: 'http://goo\uFFFDgle.com/hidden-dropped',
     });
 
-    // A visible host outside ASCII is still a row's host: Mockttp's URL gives it as punycode.
+    // A visible host outside ASCII is still a row's host, as sent.
     const visibleHost = await rawExchange(backend.proxyPort, [
       utf8('GET /visible-host HTTP/1.1\r\nHost: café.test\r\nBad Header: x\r\n\r\n'),
     ]);
     expect(visibleHost).toMatch(/^HTTP\/1\.1 400/);
-    expect((await invalidAt('/visible-host')).host).toBe('xn--caf-dma.test');
+    expect((await invalidAt('/visible-host')).host).toBe('café.test');
+  });
+
+  it('shows a host outside ASCII as sent, never as the host URL would map it to', async () => {
+    // URL maps these to ASCII hosts: º and ª to o and a, full-width letters to ASCII ones, the
+    // ideographic full stop to a dot. Each would have read as google.com or apple.com.
+    const utf8 = (text: string) => Buffer.from(text, 'utf8');
+    for (const [p, host] of [
+      ['/glyph-ordinal', 'g\u00ba\u00bagle.com'],
+      ['/glyph-feminine', '\u00aapple.com'],
+      ['/glyph-fullwidth', '\uff47\uff4f\uff4f\uff47\uff4c\uff45.com'],
+      ['/glyph-stop', 'google\u3002com'],
+    ] as const) {
+      const answer = await rawExchange(backend.proxyPort, [
+        utf8(`GET ${p} HTTP/1.1\r\nHost: ${host}\r\nBad Header: x\r\n\r\n`),
+      ]);
+      expect(answer).toMatch(/^HTTP\/1\.1 400/);
+      expect(await invalidAt(p)).toMatchObject({ host, url: `http://${host}${p}` });
+    }
+    // An ASCII URL is still read by URL, which tidies it: the scheme and host in lower case, and
+    // dot segments resolved.
+    const ascii = await rawExchange(backend.proxyPort, [
+      `GET HTTP://Glyph-Ascii.TEST/x/../glyph-ascii HTTP/1.1\r\nBad Header: x\r\n\r\n`,
+    ]);
+    expect(ascii).toMatch(/^HTTP\/1\.1 400/);
+    expect(await invalidAt('/glyph-ascii')).toMatchObject({ host: 'glyph-ascii.test', path: '/glyph-ascii' });
+  });
+
+  it("keeps each byte of a refused request's first line, so a byte can't turn into another letter", async () => {
+    // Node refuses any byte from 0x80 in a request's first line. Mockttp's guess read that line as
+    // 'ascii', which clears each byte's top bit: 0xE7 read as "g", so the row read google.com.
+    const latin1 = (text: string) => Buffer.from(text, 'latin1');
+    const noHost = await rawExchange(backend.proxyPort, [
+      latin1('GET http://goo\xe7le.com/line-e7 HTTP/1.1\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(noHost).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/line-e7');
+    expect(row).toMatchObject({ host: 'goo\u00e7le.com', url: 'http://goo\u00e7le.com/line-e7' });
+    const detail = await client.send<{ destination?: { hostname: string } }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.destination?.hostname).toBe('goo\u00e7le.com');
+
+    // The URL's host is the row's host even with a Host header, as before.
+    const withHost = await rawExchange(backend.proxyPort, [
+      latin1(`GET http://goo\xe7le.com/line-e7-host HTTP/1.1\r\nHost: ${target()}\r\n\r\n`),
+    ]);
+    expect(withHost).toMatch(/^HTTP\/1\.1 400/);
+    expect((await invalidAt('/line-e7-host')).host).toBe('goo\u00e7le.com');
+
+    // In the path: 0xF0 0xE1 read as "pa".
+    const inPath = await rawExchange(backend.proxyPort, [
+      latin1(`GET /line-path-\xf0\xe1 HTTP/1.1\r\nHost: ${target()}\r\n\r\n`),
+    ]);
+    expect(inPath).toMatch(/^HTTP\/1\.1 400/);
+    expect(await invalidAt('/line-path-')).toMatchObject({ host: target(), path: '/line-path-\u00f0\u00e1' });
+
+    // 0xAD (a soft hyphen) read as "-". Now it is a hidden character: with a Host header the row
+    // takes that host; with none, there's no host to show and no row.
+    const shy = await rawExchange(backend.proxyPort, [
+      latin1(`GET http://local\xadhost/line-shy HTTP/1.1\r\nHost: ${target()}\r\n\r\n`),
+    ]);
+    expect(shy).toMatch(/^HTTP\/1\.1 400/);
+    expect(await invalidAt('/line-shy')).toMatchObject({ host: target(), path: '/line-shy' });
+    const shyAlone = await rawExchange(backend.proxyPort, [
+      latin1('GET http://local\xadhost/line-shy-alone HTTP/1.1\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(shyAlone).toMatch(/^HTTP\/1\.1 400/);
+    // A row after it shows the event was handled; the one before it never came.
+    await rawExchange(backend.proxyPort, [
+      `GET /line-after HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    await invalidAt('/line-after');
+    expect(rowsFor('/line-shy-alone')).toEqual([]);
   });
 
   it('replaces a lone byte 0x80 to 0x9F in a request Node parsed, where it arrives as a C1 control', async () => {
