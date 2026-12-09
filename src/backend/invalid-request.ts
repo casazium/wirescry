@@ -10,6 +10,7 @@ import type * as mockttp from 'mockttp';
 import { describeInvalidRequest, type ExchangeFailure } from '../shared/failure';
 import type { ExchangeDetail, ExchangeSource, Header } from '../shared/api';
 import { isLoopbackHost } from './upstream-target';
+import { domainToASCII, domainToUnicode } from 'node:url';
 import { INVISIBLE } from '../shared/visible';
 
 /** Mockttp's event, with the reason Wirescry's patch adds ("client error reasons"). */
@@ -40,6 +41,11 @@ const HIDDEN_ALL = new RegExp(HIDDEN_SOURCE, 'gu');
 
 const clean = (text: string): string => text.replace(HIDDEN_ALL, '\uFFFD');
 
+// Not global, as HIDDEN.
+const NOT_ASCII = /[\u0080-\u{10ffff}]/u;
+// After the scheme: URL skips any slashes and backslashes before the host.
+const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
+
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
@@ -59,13 +65,37 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
   return { headers, cut: false };
 }
 
-/** A host as sent: without spaces or hidden characters, of a sensible length. */
+/**
+ * A host as a row may show it: without spaces or hidden characters, of a sensible length, and in a
+ * form that can't read as another host. Undefined when it isn't one.
+ */
 function usableHost(host: string | undefined): string | undefined {
   // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
   // so a bidi control there could make the row show another host), or a URL's other parts: not a
   // host. The Host header's own value, cleaned, is tried next.
   if (!host || host.length > MAX_HOST || /[\s/?#@]/.test(host) || HIDDEN.test(host)) return undefined;
-  return host;
+  // The name, and the port after its last colon (after the brackets of an IPv6 address).
+  const colon = host.startsWith('[') ? host.indexOf(']') + 1 : host.lastIndexOf(':');
+  const name = colon > 0 ? host.slice(0, colon) : host;
+  const rawPort = colon > 0 ? host.slice(colon) : '';
+  if (rawPort && !rawPort.startsWith(':')) return undefined;
+  // A port that isn't a number is often why the request was refused, so it's shown; but
+  // characters outside ASCII in it are shown as U+FFFD, so it can't hold a name that reads as
+  // another ("x:g\u043e\u043egle.com").
+  const port = rawPort.replace(/[\u0080-\u{10ffff}]/gu, '\uFFFD');
+  // A % escape is no part of a name, and URL reads "%67oogle.com" as google.com.
+  if (name.includes('%')) return undefined;
+  // ASCII, or ASCII and U+FFFD where a hidden character was: as it is.
+  if (!NOT_ASCII.test(name.replaceAll('\uFFFD', ''))) return name + port;
+  // A name outside ASCII as punycode, which no other name has: Cyrillic "g\u043e\u043egle.com"
+  // looks like google.com, and shows as xn--ggle-55da.com. Only a name that comes back from
+  // punycode as it was sent: IDNA maps some characters a person sees to others ("gººgle.com", full-width
+  // "ｇｏｏｇｌｅ.com" and "google。com" are all google.com), and such a name is no host to show.
+  // IDNA refuses U+FFFD, so a name with one as well as other characters outside ASCII is none.
+  const ascii = domainToASCII(name);
+  // Compared composed (NFC), as IDNA composes: a Mac may send "café" as e and a combining accent.
+  const composed = name.normalize('NFC').toLowerCase();
+  return ascii && domainToUnicode(ascii) === composed ? ascii + port : undefined;
 }
 
 interface Parsed {
@@ -95,8 +125,13 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     try {
       // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), tabs and
       // newlines anywhere, and extra slashes before the host, so a URL sent with one would show as
-      // another without it. Such a URL is kept as sent, as one that doesn't parse is, and cleaned.
-      if (HIDDEN.test(rawUrl)) throw new Error('hidden characters');
+      // another without it. It also maps characters a person sees to others in a host: "gººgle.com"
+      // and full-width "ｇｏｏｇｌｅ.com" both become google.com, and it reads % escapes in a host
+      // ("%67oogle.com"). So a URL with a hidden or non-ASCII character, or a % before its path, is
+      // kept as sent, as one that doesn't parse is, and cleaned; usableHost decides on its host.
+      if (HIDDEN.test(rawUrl) || NOT_ASCII.test(rawUrl) || PERCENT_IN_AUTHORITY.test(rawUrl)) {
+        throw new Error('not as sent');
+      }
       absolute = new URL(rawUrl);
     } catch {
       // As URL parsers do, a backslash also ends the authority and stands for a slash in the
@@ -250,12 +285,13 @@ export function invalidExchange(
     requestHeaders: parsed.headers,
     ...(answer.responseHeaders ? { responseHeaders: answer.responseHeaders } : {}),
     timing: { startTimestamp: options.startTimestamp },
-    // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable.
-    ...(destination &&
-    typeof destination.hostname === 'string' &&
-    typeof destination.port === 'number' &&
-    usableHost(destination.hostname)
-      ? { destination: { hostname: destination.hostname, port: destination.port } }
+    // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable,
+    // in the form a row shows (punycode for a name outside ASCII).
+    ...(destination && typeof destination.hostname === 'string' && typeof destination.port === 'number'
+      ? (() => {
+          const hostname = usableHost(destination.hostname);
+          return hostname ? { destination: { hostname, port: destination.port } } : {};
+        })()
       : {}),
     ...(typeof remote === 'string' && isLoopbackHost(remote) ? { fromThisComputer: true as const } : {}),
   };

@@ -14,7 +14,12 @@ import type {
   Header,
   WebSocketMessages,
 } from '../shared/api';
-import { describePartialFailure, type ExchangeFailure, type FailureKind } from '../shared/failure';
+import {
+  describePartialFailure,
+  withoutHidden,
+  type ExchangeFailure,
+  type FailureKind,
+} from '../shared/failure';
 import { formFields } from '../shared/form-fields';
 import { isFormEncoded, queryString } from '../shared/har-fields';
 import { messageCut } from '../shared/message-cut';
@@ -437,8 +442,10 @@ const FAILURE_KINDS: FailureKind[] = [
 
 /** A failure from Wirescry's own field, or a browser's `_error` message. */
 function failureOf(wirescry: unknown, error: unknown): ExchangeFailure | undefined {
-  const text = (value: unknown, max: number): string | undefined =>
-    typeof value === 'string' && value !== '' ? value.slice(0, max) : undefined;
+  // Shown as Wirescry's explanation, so a file can't hide or reorder part of it with characters a
+  // person doesn't see (a bidi override, a zero-width space): each is replaced with U+FFFD.
+  const text = (value: unknown, max: number, keepLines = false): string | undefined =>
+    typeof value === 'string' && value !== '' ? withoutHidden(value.slice(0, max), keepLines) : undefined;
   if (
     isObject(wirescry) &&
     FAILURE_KINDS.includes(wirescry.kind as FailureKind) &&
@@ -448,7 +455,7 @@ function failureOf(wirescry: unknown, error: unknown): ExchangeFailure | undefin
       kind: wirescry.kind as FailureKind,
       code: text(wirescry.code, 64) ?? 'IMPORTED',
       message: text(wirescry.message, 500)!,
-      ...(text(wirescry.detail, 2000) ? { detail: text(wirescry.detail, 2000) } : {}),
+      ...(text(wirescry.detail, 2000, true) ? { detail: text(wirescry.detail, 2000, true) } : {}),
       ...(wirescry.partial === true ? { partial: true } : {}),
     };
   }
@@ -501,7 +508,7 @@ function exchangeOf(entry: unknown): ImportedExchange {
   try {
     url = new URL(request.url);
   } catch {
-    throw new Error(`invalid URL ${request.url.slice(0, 80)}`);
+    throw new Error(`invalid URL ${withoutHidden(request.url.slice(0, 80))}`);
   }
   if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
     if (['data:', 'blob:', 'about:', 'chrome-extension:', 'moz-extension:'].includes(url.protocol))
@@ -805,5 +812,6 @@ function sourceOf(value: unknown): { source: ExchangeSource } | undefined {
   const { kind, id, label } = value as Record<string, unknown>;
   if (kind !== 'android' || typeof id !== 'string' || typeof label !== 'string') return undefined;
   if (!id || id.length > 200 || !label || label.length > 100) return undefined;
-  return { source: { kind, id, label } };
+  // The label is shown as the device's name: a file can't hide or reorder part of it.
+  return { source: { kind, id, label: withoutHidden(label) } };
 }

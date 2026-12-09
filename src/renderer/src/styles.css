@@ -563,6 +563,21 @@ table.headers td {
   font-size: 12px;
 }
 
+/* A character you can't see in captured text (hidden-marks.tsx), named so it shows. */
+.hidden-char {
+  display: inline-block;
+  margin: 0 1px;
+  padding: 0 3px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--muted);
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  font-style: normal;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
 /* A binary (-bin) gRPC header's bytes, under its base64 value. */
 table.headers td .decoded {
   display: block;

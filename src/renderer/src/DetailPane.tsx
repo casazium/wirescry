@@ -35,6 +35,8 @@ import { SseEventsView } from './SseEventsView';
 import { isEventStream } from '../../shared/sse';
 import { DETAIL_PANE_ID } from './Splitter';
 import { useBody, type BodyState, type Held } from './useBody';
+import { Marked } from './hidden-marks';
+import { plainMarked } from './hidden-text';
 
 /** A plugin's action on this exchange, such as Pro's "Mock…". */
 export interface ExchangeActionButton {
@@ -82,9 +84,11 @@ function HeaderTable({ headers, grpc }: { headers: Header[]; grpc?: boolean }): 
               : undefined;
           return (
             <tr key={i}>
-              <th>{name}</th>
+              <th>
+                <Marked text={name} />
+              </th>
               <td>
-                {value}
+                <Marked text={value} />
                 {hex !== undefined && (
                   <span className="decoded muted" title="Decoded from base64">
                     <span className="visually-hidden">Decoded: </span>
@@ -394,8 +398,8 @@ export function DetailPane({
     <aside className="detail" id={DETAIL_PANE_ID} aria-label="Exchange details">
       <div className="detail-header">
         <strong>{shown.method}</strong>
-        <span className="detail-url" title={urlShown}>
-          {urlShown}
+        <span className="detail-url" title={plainMarked(urlShown)}>
+          <Marked text={urlShown} />
         </span>
         <button type="button" className="icon" aria-label="Close details" onClick={onClose}>
           ×
@@ -440,8 +444,14 @@ export function DetailPane({
         )}
         {shown.failure && !canceled && (
           <div className="failure" role="alert">
-            <strong>{shown.failure.message}</strong>
-            {shown.failure.detail && <code>{shown.failure.detail}</code>}
+            <strong>
+              <Marked text={shown.failure.message} />
+            </strong>
+            {shown.failure.detail && (
+              <code>
+                <Marked text={shown.failure.detail} />
+              </code>
+            )}
             {shown.failure.partial ? (
               <span className="muted">
                 The server had started responding. The body below is what arrived before the connection broke.
@@ -473,19 +483,25 @@ export function DetailPane({
           <dl className="facts">
             <dt>Status</dt>
             <dd>
-              {canceled
-                ? 'Canceled by the client'
-                : summary.grpcDeadlineExceeded && summary.grpcStatus === undefined
-                  ? 'Deadline passed'
-                  : shown.failure
-                    ? `Failed (${shown.failure.code})`
-                    : shown.status !== undefined
-                      ? receiving
-                        ? `${`${shown.status} ${shown.statusMessage ?? ''}`.trim()} (receiving)`
-                        : neverFinished
-                          ? `${`${shown.status} ${shown.statusMessage ?? ''}`.trim()} (never finished: the proxy restarted)`
-                          : `${shown.status} ${shown.statusMessage ?? ''}`
-                      : 'Waiting for response'}
+              {canceled ? (
+                'Canceled by the client'
+              ) : summary.grpcDeadlineExceeded && summary.grpcStatus === undefined ? (
+                'Deadline passed'
+              ) : shown.failure ? (
+                <Marked text={`Failed (${shown.failure.code})`} />
+              ) : shown.status !== undefined ? (
+                receiving ? (
+                  <Marked text={`${`${shown.status} ${shown.statusMessage ?? ''}`.trim()} (receiving)`} />
+                ) : neverFinished ? (
+                  <Marked
+                    text={`${`${shown.status} ${shown.statusMessage ?? ''}`.trim()} (never finished: the proxy restarted)`}
+                  />
+                ) : (
+                  <Marked text={`${shown.status} ${shown.statusMessage ?? ''}`} />
+                )
+              ) : (
+                'Waiting for response'
+              )}
             </dd>
             {deadline && (
               <>
@@ -498,7 +514,7 @@ export function DetailPane({
                 <dt>gRPC status</dt>
                 <dd>
                   {grpcStatusName(summary.grpcStatus)} ({summary.grpcStatus})
-                  {shown.grpcMessage ? `: ${shown.grpcMessage}` : ''}
+                  {shown.grpcMessage ? <Marked text={`: ${shown.grpcMessage}`} /> : ''}
                 </dd>
               </>
             )}
@@ -516,10 +532,10 @@ export function DetailPane({
                         overviewHeading.current?.focus();
                       }}
                     >
-                      {redirectShown}
+                      <Marked text={redirectShown ?? ''} />
                     </button>
                   ) : (
-                    redirectShown
+                    <Marked text={redirectShown ?? ''} />
                   )}
                 </dd>
               </>
@@ -529,7 +545,7 @@ export function DetailPane({
                 <dt>Closed</dt>
                 <dd>
                   Code {summary.closeCode}
-                  {shown.closeReason ? `: ${shown.closeReason}` : ''}
+                  {shown.closeReason ? <Marked text={`: ${shown.closeReason}`} /> : ''}
                 </dd>
               </>
             )}
