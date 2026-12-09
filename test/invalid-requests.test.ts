@@ -905,6 +905,57 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.detail).toBeUndefined();
   });
 
+  it('shows the path of a target Node refused without its user name and password', async () => {
+    await rawExchange(backend.proxyPort, [
+      'GET http:/user:hunter2@127.0.0.1/userinfo-path HTTP/1.1\r\nHost: pathcreds.test\r\n\r\n',
+    ]);
+    const pick = (e: ExchangeSummary) => e.host === 'pathcreds.test';
+    await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
+    const row = latestExchange(client.messages, pick)!;
+    expect(row).toMatchObject({
+      path: '/http:/127.0.0.1/userinfo-path',
+      url: 'http://pathcreds.test/http:/127.0.0.1/userinfo-path',
+    });
+    expect(JSON.stringify(row)).not.toContain('hunter2');
+  });
+
+  it('shows no user name or password as the host of a URL whose host parsers disagree on', async () => {
+    // A browser reads "user" as the host (a backslash ends it) and "pw" as its port; another parser
+    // reads the host after the "@".
+    await rawExchange(backend.proxyPort, [
+      'GET http://user:hunter2\\@127.0.0.1:abc/doubt HTTP/1.1\r\nHost: doubt.test\r\n\r\n',
+    ]);
+    const pick = (e: ExchangeSummary) => e.host === 'doubt.test';
+    await expect.poll(() => latestExchange(client.messages, pick)?.failure?.kind).toBe('invalid');
+    const row = latestExchange(client.messages, pick)!;
+    expect(row).toMatchObject({ host: 'doubt.test', path: '/' });
+    expect(JSON.stringify(row)).not.toContain('hunter2');
+    expect(exchangesIn(client.messages).some((e) => e.host.startsWith('user'))).toBe(false);
+
+    // With a third slash before it, which a browser skips: Node reads this one, and Mockttp refuses it.
+    await rawExchange(backend.proxyPort, [
+      'GET http:///user:12345\\@127.0.0.1/doubt-slash HTTP/1.1\r\nHost: doubt-slash.test\r\n\r\n',
+    ]);
+    const slashed = (e: ExchangeSummary) => e.host === 'doubt-slash.test';
+    await expect.poll(() => latestExchange(client.messages, slashed)?.failure?.kind).toBe('invalid');
+    expect(latestExchange(client.messages, slashed)).toMatchObject({ host: 'doubt-slash.test', path: '/' });
+    expect(exchangesIn(client.messages).some((e) => e.host.startsWith('user'))).toBe(false);
+
+    // With no Host header (HTTP/1.0), Mockttp's destination is the host a browser reads: no row.
+    // Then one that is shown, so this one's row would be there by now.
+    await rawExchange(backend.proxyPort, ['GET http:///user:12345\\@127.0.0.1/doubt-none HTTP/1.0\r\n\r\n']);
+    // And a backslash among them, which Node refuses itself: no host from the URL either.
+    await rawExchange(backend.proxyPort, [
+      'GET http://\\/user:12345\\@127.0.0.1/doubt-none HTTP/1.0\r\n\r\n',
+    ]);
+    await rawExchange(backend.proxyPort, [
+      'GET http:///127.0.0.1/doubt-after HTTP/1.1\r\nHost: doubt-after.test\r\nBad Header: x\r\n\r\n',
+    ]);
+    await expect.poll(() => rowsFor('/doubt-after').length).toBeGreaterThan(0);
+    expect(exchangesIn(client.messages).some((e) => e.host.startsWith('user'))).toBe(false);
+    expect(rowsFor('/@127.0.0.1')).toEqual([]);
+  });
+
   it("leaves a URL's user name and password out of the reason, and keeps the rest of it", async () => {
     const answer = await rawExchange(backend.proxyPort, [
       'GET ftp://user:hunter2@127.0.0.1/creds?q=1 HTTP/1.1\r\nHost: creds.test\r\n\r\n',

@@ -7,7 +7,7 @@
  * very long, or not text at all (a port probe, an SSH banner). So nothing here trusts it.
  */
 import type * as mockttp from 'mockttp';
-import { describeInvalidRequest, type ExchangeFailure } from '../shared/failure';
+import { describeInvalidRequest, targetWithoutUserInfo, type ExchangeFailure } from '../shared/failure';
 import type { ExchangeDetail, ExchangeSource, Header } from '../shared/api';
 import { isLoopbackHost } from './upstream-target';
 import { domainToASCII, domainToUnicode } from 'node:url';
@@ -50,6 +50,36 @@ const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
 const ABSOLUTE = /^https?:\/\//i;
+
+/**
+ * Whether URL parsers disagree on a URL's host, so that it can't be shown. A browser's parser ends
+ * the authority at a backslash too, and one that follows the URL standard (RFC 3986) doesn't: in
+ * `http://user:pw\@a.test/x` one reads the host "user" (and the port "pw"), the other a.test with
+ * the user details "user:pw\". Only an "@" after the backslash, before the next `/`, `?` or `#`,
+ * makes them disagree; without one, both read the host that ends at the backslash.
+ */
+function hostInDoubt(url: string): boolean {
+  // A browser skips every slash and backslash after the scheme, so its host can follow three
+  // slashes, or two and a backslash. The other parser puts backslashes before the host in the user
+  // details (`http://\\user:pw@a.test`): with none after the host's start, both read the host after
+  // the "@".
+  const authority = /^https?:[/\\]*([^/?#]*)/i.exec(url)?.[1] ?? '';
+  const backslash = authority.indexOf('\\');
+  return backslash >= 0 && authority.indexOf('@', backslash) >= 0;
+}
+
+/**
+ * Whether `hostname`, Mockttp's destination, is the one it read from a URL whose host is in doubt.
+ * Mockttp reads a URL's host only when there is no tunnel and no Host header, as what follows the
+ * "//" up to the first `/`, `\`, `?` or `#` ("user" in `http://user\@a.test/x`, user details and
+ * port included), and gives its name without the port.
+ */
+function fromDoubtfulUrl(url: string, hostname: string): boolean {
+  if (!hostInDoubt(url)) return false;
+  const read = (/^https?:[/\\]*([^/\\?#]*)/i.exec(url)?.[1] ?? '').toLowerCase();
+  const name = hostname.toLowerCase();
+  return [name, `[${name}]`].some((form) => read === form || read.startsWith(`${form}:`));
+}
 
 /** The host Mockttp joined into `url`, built from it and `target`: what is between them. */
 function hostJoinedTo(url: string, target: string): string | undefined {
@@ -121,20 +151,23 @@ interface Parsed {
   headersCut: boolean;
 }
 
-/** What can be read of the request, or undefined when that isn't enough to show it. */
-export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
-  const request = event.request;
-  if (!request || typeof request !== 'object') return undefined;
-  const { headers, cut } = keptHeaders(request.rawHeaders);
-  const method = typeof request.method === 'string' ? request.method : header(headers, ':method');
-  if (!method || !METHOD.test(method)) return undefined;
-
-  const rawUrl = typeof request.url === 'string' ? request.url : '';
+/**
+ * An absolute http(s) URL read as Wirescry reads one: parsed (`absolute`), or its parts as sent
+ * (`unparsed`) when it doesn't parse, or would read as another one parsed.
+ */
+function readUrl(rawUrl: string): {
+  absolute?: URL;
+  unparsed?: { scheme: string; host: string; path: string };
+} {
   let absolute: URL | undefined;
   // An absolute URL that doesn't parse (a port that isn't a number, or is out of range) is
   // often why the request was refused: keep its parts as sent.
   let unparsed: { scheme: string; host: string; path: string } | undefined;
-  if (/^https?:\/\//i.test(rawUrl)) {
+  if (/^https?:\/\//i.test(rawUrl) && hostInDoubt(rawUrl)) {
+    // Parsers don't agree on its host: its parts as sent, with no host to show.
+    const scheme = rawUrl.slice(0, rawUrl.indexOf(':')).toLowerCase();
+    unparsed = { scheme, host: '', path: '/' };
+  } else if (/^https?:\/\//i.test(rawUrl)) {
     try {
       // URL drops some hidden characters from a host (a soft hyphen, a zero-width space), tabs and
       // newlines anywhere, and extra slashes before the host, so a URL sent with one would show as
@@ -160,19 +193,26 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
       }
     }
   }
-  const destination = request.destination;
-  // Mockttp builds the URL of a request sent with a path from its destination (the Host header's
-  // host, or a tunnel's), joined in as it is. A host with a character that ends a URL's host
-  // ("u@x.test", "[::1]\\evil"), or none, then reads as another host and a path never sent, so
-  // such a URL says nothing: no host from it, and the path as sent. Mockttp's own form of the host
-  // isn't always the header's ("[::1]\\evil" gains ":80"), so a URL that starts with the Host header
-  // as sent counts as built from it too.
+  return { absolute, unparsed };
+}
+
+/** What can be read of the request, or undefined when that isn't enough to show it. */
+export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
+  const request = event.request;
+  if (!request || typeof request !== 'object') return undefined;
+  const { headers, cut } = keptHeaders(request.rawHeaders);
+  const method = typeof request.method === 'string' ? request.method : header(headers, ':method');
+  if (!method || !METHOD.test(method)) return undefined;
+
   // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
+  const target = typeof request.path === 'string' ? request.path : undefined;
+  const rawUrl = typeof request.url === 'string' ? request.url : '';
+  const { absolute, unparsed } = readUrl(rawUrl);
+  const destination = request.destination;
   // For a target that is a path, Mockttp builds the URL from the host it found (the Host header's,
   // or a tunnel's), joined in as it is: one that is empty, or has a character that ends a URL's
   // host ("u@x.test", "x.test\\evil", "[::1]/evil"), then reads as another host and a path never
   // sent. Such a URL says nothing: no host from it, and the path as sent.
-  const target = typeof request.path === 'string' ? request.path : undefined;
   const built = target !== undefined && !ABSOLUTE.test(target) && ABSOLUTE.test(rawUrl);
   const joinedHost = built ? hostJoinedTo(rawUrl, target) : undefined;
   const unreadable = built && (!joinedHost || /[\\/?#@]/.test(joinedHost));
@@ -187,7 +227,7 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     urlHost ??
     usableHost(header(headers, 'host')) ??
     usableHost(header(headers, ':authority')) ??
-    (destination && typeof destination.hostname === 'string'
+    (destination && typeof destination.hostname === 'string' && !fromDoubtfulUrl(rawUrl, destination.hostname)
       ? usableHost(
           typeof destination.port === 'number'
             ? `${destination.hostname}:${destination.port}`
@@ -199,14 +239,24 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   const scheme =
     absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
+  // A target that is neither a path nor an http(s) URL, which Node refused (`http:/user:pw@a.test/x`,
+  // `user:pw@a.test/x`), shows as a path: without its user name and password, as a URL's are left
+  // out of a row and of the reason. Only the path shown: the host is decided from it as sent, as
+  // taking them out can make it read as another URL (`x@http://evil.test/`).
+  const shownTarget = target !== undefined && built ? targetWithoutUserInfo(target) : target;
+  const shown =
+    // (Built from a host that can be read, Mockttp's URL ends with the target.)
+    built && !unreadable
+      ? readUrl(rawUrl.slice(0, rawUrl.length - target!.length) + shownTarget)
+      : { absolute, unparsed };
   const rawPath = unreadable
-    ? `${target!.startsWith('/') ? '' : '/'}${target!}`
-    : absolute
-      ? `${absolute.pathname}${absolute.search}`
-      : unparsed
-        ? unparsed.path.startsWith('?')
-          ? `/${unparsed.path}`
-          : unparsed.path
+    ? `${shownTarget!.startsWith('/') ? '' : '/'}${shownTarget!}`
+    : shown.absolute
+      ? `${shown.absolute.pathname}${shown.absolute.search}`
+      : shown.unparsed
+        ? shown.unparsed.path.startsWith('?')
+          ? `/${shown.unparsed.path}`
+          : shown.unparsed.path
         : rawUrl.startsWith('/')
           ? rawUrl
           : (header(headers, ':path') ?? '/');
@@ -323,7 +373,11 @@ export function invalidExchange(
     timing: { startTimestamp: options.startTimestamp },
     // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable,
     // in the form a row shows (punycode for a name outside ASCII).
-    ...(destination && typeof destination.hostname === 'string' && typeof destination.port === 'number'
+    // Not one Mockttp read from a URL whose host parsers disagree on: that's no host either.
+    ...(destination &&
+    typeof destination.hostname === 'string' &&
+    typeof destination.port === 'number' &&
+    !fromDoubtfulUrl(typeof event.request.url === 'string' ? event.request.url : '', destination.hostname)
       ? (() => {
           const hostname = usableHost(destination.hostname);
           return hostname ? { destination: { hostname, port: destination.port } } : {};
