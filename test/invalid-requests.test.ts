@@ -28,6 +28,11 @@ import {
 
 type Client = Awaited<ReturnType<typeof apiClient>>;
 
+// The answer to headers too large: Node sends its 431 and closes with the client's bytes unread, so
+// the connection can be reset before the client reads the 431 (seen on Windows, and about 1 in 20
+// times on macOS). The row has the status that was sent, and the tests check it there.
+const refusedPartWay = /^(HTTP\/1\.1 431|$)/;
+
 /**
  * Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back.
  * With `stopOnAnswer`, writes nothing more once anything has come back. The connection is closed
@@ -186,7 +191,7 @@ describe('requests the proxy cannot read', () => {
       false,
       10_000,
     );
-    expect(answer).toMatch(/^HTTP\/1\.1 431/);
+    expect(answer).toMatch(refusedPartWay);
     const row = await invalidAt('/too-big');
     expect(row.status).toBe(431);
     expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
@@ -1326,7 +1331,7 @@ describe('requests the proxy cannot read', () => {
         false,
         10_000,
       );
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-big-two');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
@@ -1334,10 +1339,6 @@ describe('requests the proxy cannot read', () => {
       // The cookie was cut part way: it isn't shown cut, as if it were whole.
       await expectCutBeforeCookie(row);
     });
-
-    // A client still sending once the head was refused: Windows resets a connection closed with
-    // bytes unread, and the client can lose the answer then. The row has the status Mockttp sent.
-    const refusedPartWay = /^(HTTP\/1\.1 431|$)/;
 
     it('shows them when they came in pieces the size of network packets', async () => {
       const answer = await rawExchange(
@@ -1463,8 +1464,8 @@ describe('requests the proxy cannot read', () => {
 
     it('shows no cookie text as a header when a plain head over 64 KB came in one write', async () => {
       const head = bigHead('/split-plain-once').replace('c'.repeat(40_000), 'c'.repeat(150_000));
-      const answer = await rawExchange(backend.proxyPort, [head], 50);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(backend.proxyPort, [head], 50, false, 10_000);
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-plain-once');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       await expectCutBeforeCookie(row);
@@ -1474,8 +1475,8 @@ describe('requests the proxy cannot read', () => {
       // Node counts the request line toward its 16 KB too: every header here is shown.
       const p = `/split-long-url-${'u'.repeat(12_000)}`;
       const head = `GET http://${target()}${p} HTTP/1.1\r\nHost: ${target()}\r\nX-A: ${'a'.repeat(5000)}\r\nX-B: 1\r\n\r\n`;
-      const answer = await rawExchange(backend.proxyPort, [head], 50);
-      expect(answer).toMatch(/^HTTP\/1\.1 431/);
+      const answer = await rawExchange(backend.proxyPort, [head], 50, false, 10_000);
+      expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-long-url-');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure!.message).toMatch(/Headers after its first 16 KB aren't shown\.$/);
