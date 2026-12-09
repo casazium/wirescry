@@ -326,6 +326,11 @@ describe('the Mockttp patch script', () => {
     // A path: as before, with the URL built from the Host header.
     expect(guess('/secret?q')).toMatchObject({ url: 'http://h.test/secret?q', path: '/secret?q' });
     expect(guess('*')).toMatchObject({ url: 'http://h.test/*', path: '*' });
+    // An empty target: kept, not dropped, so the URL is still known to be built.
+    expect(tryToParseHttpRequest(Buffer.from('GET  HTTP/1.1\r\nHost: h.test\r\n\r\n'), {})).toMatchObject({
+      url: 'http://h.test/',
+      path: '',
+    });
   });
 
   it("guesses a refused request's URL from the installed Mockttp when its Host's port isn't a number", () => {

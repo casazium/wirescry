@@ -1042,6 +1042,16 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(
       parseClientError({ request: { method: 'GET', url: 'http://a.test/secret', path: '/secret' } } as never),
     ).toMatchObject({ host: 'a.test', path: '/secret' });
+    // An empty target (two spaces in the request line): Mockttp builds the URL from the host alone.
+    expect(sent('', 'x.test\\evil')).toBeUndefined();
+    expect(sent('', '[::1]@evil.test')).toBeUndefined();
+    expect(sent('', undefined, { servername: 'tun.test?q:80' })).toBeUndefined();
+    expect(sent('', 'x.test')).toMatchObject({ host: 'x.test', path: '/' });
+    // A target without its slash, with a host that can't be read: the path as Mockttp gives it.
+    expect(sent('secret', 'x.test', { servername: 'tun.test?q:80' })).toMatchObject({
+      host: 'x.test',
+      path: '/secret',
+    });
     // Empty brackets are no host.
     expect(sent('/secret', '[]')).toBeUndefined();
     // A Host with no name: Mockttp's URL (http:///secret) would read as host secret.

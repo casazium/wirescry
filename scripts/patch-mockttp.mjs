@@ -653,7 +653,8 @@ export const UTILS_EDITS = [
       `            // ${TARGET_PATH_MARKER}: the URL below is built from the host for a target\n` +
       '            // that is a path, and is the target for one that is a URL. Only the target as sent\n' +
       '            // tells which, and so whether the URL holds a host the client never sent as one.\n' +
-      '            req.path = rawUri || undefined;\n',
+      '            // An empty target too: the URL is then built from the host alone.\n' +
+      '            req.path = rawUri;\n',
   },
 ];
 

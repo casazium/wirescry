@@ -200,7 +200,7 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
   const rawPath = unreadable
-    ? target!
+    ? `${target!.startsWith('/') ? '' : '/'}${target!}`
     : absolute
       ? `${absolute.pathname}${absolute.search}`
       : unparsed
