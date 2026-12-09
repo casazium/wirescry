@@ -332,6 +332,8 @@ describe('requests the proxy cannot read', () => {
     expect(seen).toContain('GET /tunnel-name-bad-host');
     await expect.poll(() => rowsFor('/tunnel-name-bad-host').length).toBe(1);
     const row = rowsFor('/tunnel-name-bad-host')[0]!;
+    // The tunnel's host, not the Host header's.
+    expect(row.host).toBe(`localhost:${upstreamPort}`);
     await expect.poll(() => latestExchange(client.messages, (e) => e.id === row.id)?.status).toBe(200);
     expect(latestExchange(client.messages, (e) => e.id === row.id)?.failure).toBeUndefined();
   });
