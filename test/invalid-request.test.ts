@@ -90,6 +90,69 @@ describe('describing a request the proxy could not read', () => {
     );
   });
 
+  it("leaves the user name and password out of a request target the reason quotes, as a row's URL does", () => {
+    const reason = (text: string, code = 'PREPROCESSING_FAILED') => {
+      const message = describeInvalidRequest(code, text).message;
+      const m = /its destination isn't valid \(([^]*)\)\.$/.exec(message);
+      return m ? m[1] : message;
+    };
+    const path = (target: string) => reason(`Invalid request path: ${target}`);
+    // Taken out: a user name and password, a user name alone, an empty one, an "@" in the password.
+    expect(path('ftp://user:hunter2@a.test/x?token=abc')).toBe(
+      'Invalid request path: ftp://a.test/x?token=abc',
+    );
+    expect(path('ws://user@a.test/x')).toBe('Invalid request path: ws://a.test/x');
+    expect(path('ftp://:hunter2@a.test')).toBe('Invalid request path: ftp://a.test');
+    expect(path('ftp://@a.test/x')).toBe('Invalid request path: ftp://a.test/x');
+    expect(path('ftp://u:p@ss@a.test/x')).toBe('Invalid request path: ftp://a.test/x');
+    expect(path('FTP+X.Y-Z://u:p@a.test#f')).toBe('Invalid request path: FTP+X.Y-Z://a.test#f');
+    // After any number of slashes, either way: an empty authority doesn't end it first.
+    expect(path('ftp:///user:hunter2@a.test/x')).toBe('Invalid request path: ftp:///a.test/x');
+    expect(path('ftp:\\\\user:hunter2@a.test/x')).toBe('Invalid request path: ftp:\\\\a.test/x');
+    expect(path('ftp:/user:hunter2@a.test/x')).toBe('Invalid request path: ftp:/a.test/x');
+    // With no scheme, the target's start is the authority.
+    expect(path('u:hunter2@a.test/x')).toBe('Invalid request path: a.test/x');
+    expect(path('u:hunter2@a.test:443')).toBe('Invalid request path: a.test:443');
+    // A scheme only at its start: one later in the target isn't where the authority starts.
+    expect(path('u:hunter2@a.test/x://y')).toBe('Invalid request path: a.test/x://y');
+    // A "\" doesn't end it: more is taken out, never less.
+    expect(path('ftp://u:p\\w@a.test/x')).toBe('Invalid request path: ftp://a.test/x');
+    expect(path('ftp://a.test\\x@b.test/y')).toBe('Invalid request path: ftp://b.test/y');
+    // Mockttp's other message that quotes the target.
+    expect(reason('Ambiguous request URL: http://u:p@a.test/x')).toBe(
+      'Ambiguous request URL: http://a.test/x',
+    );
+    // Kept: an "@" after the authority (in the path, query or fragment), and targets with none.
+    for (const target of [
+      'ftp://a.test/x@y',
+      'ftp://a.test?u=a@b.test',
+      'ftp://a.test#a@b',
+      'a.test/u:p@b.test',
+      'evil.test:443',
+      '*',
+      'ftp://a.test',
+      '',
+    ]) {
+      expect(path(target), target).toBe(`Invalid request path: ${target}`.trim());
+    }
+    // Only Mockttp's messages that quote a target: others are left as they are.
+    expect(reason('Invalid port: u@a')).toBe('Invalid port: u@a');
+    expect(reason('Unknown problem: ftp://u:p@a.test/x')).toBe('Unknown problem: ftp://u:p@a.test/x');
+    expect(reason('Wrapped Invalid request path: ftp://u:p@a.test/x')).toBe(
+      'Wrapped Invalid request path: ftp://u:p@a.test/x',
+    );
+    expect(reason('Wrapped Invalid request path: u:p@a.test')).toBe(
+      'Wrapped Invalid request path: u:p@a.test',
+    );
+    // Taken out before the text is cut, so no part of a long password is left.
+    const long = `Invalid request path: ftp://u:${'p'.repeat(5000)}@a.test/x`;
+    expect(reason(long)).toBe('Invalid request path: ftp://a.test/x');
+    // A reason that doesn't quote the error's text: nothing to take out.
+    expect(
+      describeInvalidRequest('HPE_INVALID_URL', 'Invalid request path: ftp://u:p@a.test').message,
+    ).not.toContain('u:p');
+  });
+
   it("caps the error's text it quotes, at MAX_QUOTED characters with an ellipsis", () => {
     const prefix =
       "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (";
