@@ -1014,6 +1014,36 @@ describe('an invalid request elsewhere in Wirescry', () => {
     expect(sent('http://a.test/secret', 'u@x.test')).toMatchObject({ host: 'a.test', path: '/secret' });
     expect(sent('http://a.test/secret', '')).toMatchObject({ host: 'a.test', path: '/secret' });
     expect(sent('http://u@a.test/secret', '')).toMatchObject({ host: 'a.test', path: '/secret' });
+    // Inside a tunnel whose host has one of those characters (CONNECT answered 200), with no Host
+    // header: no host to show. Mockttp writes some of them its own way ("[::1]@evil.test:80:80").
+    for (const servername of [
+      'tun.test/evil:80',
+      'tun.test?q:80',
+      'tun.test\\evil',
+      '[::1]@evil.test:80',
+      '[::1]/evil:80',
+      ':80',
+    ]) {
+      expect(sent('/secret', undefined, { servername }), servername).toBeUndefined();
+    }
+    // With a Host header there: its host, and the path as sent.
+    expect(sent('/secret', 'x.test', { servername: '[::1]@evil.test:80' })).toMatchObject({
+      host: 'x.test',
+      path: '/secret',
+    });
+    // A URL the client sent is read as sent, whatever the Host header: Mockttp didn't build it.
+    expect(sent('http://u@a.test/secret', 'u@a.test')).toMatchObject({ host: 'a.test', path: '/secret' });
+    expect(sent('http://u@a.test?q', 'u@a.test')).toMatchObject({ host: 'a.test', path: '/?q' });
+    // A URL that doesn't end with the path sent isn't one Mockttp built from a host it knows: no
+    // host from it.
+    expect(
+      parseClientError({ request: { method: 'GET', url: 'http://a.test/other', path: '/secret' } } as never),
+    ).toBeUndefined();
+    expect(
+      parseClientError({ request: { method: 'GET', url: 'http://a.test/secret', path: '/secret' } } as never),
+    ).toMatchObject({ host: 'a.test', path: '/secret' });
+    // Empty brackets are no host.
+    expect(sent('/secret', '[]')).toBeUndefined();
     // A Host with no name: Mockttp's URL (http:///secret) would read as host secret.
     expect(sent('/secret', ':80')).toBeUndefined();
     expect(sent('/secret', '')).toBeUndefined();

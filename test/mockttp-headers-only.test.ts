@@ -61,6 +61,7 @@ import {
   WHOLE_HEAD_MARKER,
   REQUEST_LINE_MARKER,
   HOST_PORT_MARKER,
+  TARGET_PATH_MARKER,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import type { BackendPlugin } from '../src/plugin-api/backend';
@@ -292,6 +293,41 @@ describe('the Mockttp patch script', () => {
     );
   });
 
+  it("gives a refused request's target as sent for its path, and adds that part to an older file", () => {
+    const edit = UTILS_EDITS.find((e) => e.name === 'target-path')!;
+    expect(edit.find).toContain('getPathFromAbsoluteUrl');
+    expect(edit.replace).not.toContain('getPathFromAbsoluteUrl');
+    const pristine = UTILS_EDITS.map((e) => `before\n${e.find}after\n`).join('');
+    const older = patchText(
+      pristine,
+      UTILS_EDITS.filter((e) => e !== edit),
+      UTILS_TARGET,
+    );
+    expect(older).not.toContain(TARGET_PATH_MARKER);
+    expect(patchText(older, UTILS_EDITS, UTILS_TARGET)).toBe(patchText(pristine, UTILS_EDITS, UTILS_TARGET));
+    expect(() => patchText('nothing here\n', [edit], UTILS_TARGET)).toThrow(
+      /"target-path" part of the patch matches 0 places/,
+    );
+  });
+
+  it('gives the target as sent from the installed Mockttp, a URL or a path, with the URL it builds', () => {
+    const require = createRequire(import.meta.url);
+    const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
+    const { tryToParseHttpRequest } = require(path.join(packageDir, UTILS_TARGET)) as {
+      tryToParseHttpRequest(input: Buffer, socket: object): { url?: string; path?: string };
+    };
+    const guess = (target: string) =>
+      tryToParseHttpRequest(Buffer.from(`GET ${target} HTTP/1.1\r\nHost: h.test\r\nX-A: 1\r\n\r\n`), {});
+    // A URL: before, the path was the URL's path alone, as for a path sent with the Host joined in.
+    expect(guess('http://u@a.test/secret')).toMatchObject({
+      url: 'http://u@a.test/secret',
+      path: 'http://u@a.test/secret',
+    });
+    // A path: as before, with the URL built from the Host header.
+    expect(guess('/secret?q')).toMatchObject({ url: 'http://h.test/secret?q', path: '/secret?q' });
+    expect(guess('*')).toMatchObject({ url: 'http://h.test/*', path: '*' });
+  });
+
   it("guesses a refused request's URL from the installed Mockttp when its Host's port isn't a number", () => {
     const require = createRequire(import.meta.url);
     const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
@@ -401,7 +437,12 @@ describe('the Mockttp patch script', () => {
     };
     expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER]);
-    expect(UTILS_MARKERS).toEqual([CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_MARKER]);
+    expect(UTILS_MARKERS).toEqual([
+      CONNECTION_MARKER,
+      REQUEST_LINE_MARKER,
+      HOST_PORT_MARKER,
+      TARGET_PATH_MARKER,
+    ]);
     expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
     expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
@@ -778,10 +819,12 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
       'connection-write-head',
       'request-line-latin1',
       'host-port-url',
+      'target-path',
     ]);
     for (const edit of UTILS_EDITS.slice(0, 3)) expect(edit.tag).toContain(CONNECTION_MARKER);
     expect(UTILS_EDITS[3]!.tag).toContain(REQUEST_LINE_MARKER);
     expect(UTILS_EDITS[4]!.tag).toContain(HOST_PORT_MARKER);
+    expect(UTILS_EDITS[5]!.tag).toContain(TARGET_PATH_MARKER);
     // HTTP/2 heads, from rules' replies (callbacks included) and Mockttp's own error replies.
     expect(UTILS_EDITS[2]!.replace).toContain(
       'const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers)',

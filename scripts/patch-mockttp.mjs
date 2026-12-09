@@ -118,6 +118,8 @@ export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors'
 export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
 /** Marks the part that keeps a refused request's URL when its Host has no valid port (UTILS_TARGET). */
 export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
+/** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
+export const TARGET_PATH_MARKER = 'Wirescry patch: target as sent';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -640,6 +642,19 @@ export const UTILS_EDITS = [
       '                    catch (e) { }\n' +
       '                }\n',
   },
+  {
+    name: 'target-path',
+    tag: `            // ${TARGET_PATH_MARKER}`,
+    find:
+      '            req.path = (isAbsolute\n' +
+      '                ? (0, url_1.getPathFromAbsoluteUrl)(rawUri)\n' +
+      '                : rawUri) || undefined;\n',
+    replace:
+      `            // ${TARGET_PATH_MARKER}: the URL below is built from the host for a target\n` +
+      '            // that is a path, and is the target for one that is a URL. Only the target as sent\n' +
+      '            // tells which, and so whether the URL holds a host the client never sent as one.\n' +
+      '            req.path = rawUri || undefined;\n',
+  },
 ];
 
 /** Mockttp's server, where it starts listening. */
@@ -747,7 +762,7 @@ export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
-export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_MARKER];
+export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_MARKER, TARGET_PATH_MARKER];
 
 /** The same for LISTEN_TARGET. */
 export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
@@ -827,7 +842,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

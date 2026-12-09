@@ -49,45 +49,13 @@ const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
-// Mockttp's form of a host that could be IPv6, which it puts in brackets with a port.
-const IPV6_LITERAL_FORM = /^[0-9a-fA-F.]*:[0-9a-fA-F:.]*(%.+)?$/;
+const ABSOLUTE = /^https?:\/\//i;
 
-/**
- * The host, if Mockttp built `url` from the request's destination and path, as it does for a request
- * sent with a path: its host is the destination written Mockttp's way (in brackets if it could be
- * IPv6, without the scheme's default port), and the rest is the path as sent.
- */
-function builtByMockttp(url: string, request: ClientErrorEvent['request']): string | undefined {
-  const { destination, protocol, path } = request;
-  if (!destination || typeof path !== 'string') return undefined;
-  // (Any other port or scheme, or a name already in brackets, can't match: the path is then /.)
-  // Inside a tunnel the destination is the tunnel's, and a URL sent naming that host matches too:
-  // the row is then the one a request sent with a path gives there.
-  const name = IPV6_LITERAL_FORM.test(destination.hostname)
-    ? `[${destination.hostname}]`
-    : destination.hostname;
-  const port = destination.port === (protocol === 'https' ? 443 : 80) ? '' : `:${destination.port}`;
-  const host = `${name}${port}`;
-  return url === `${protocol}://${host}${path.startsWith('/') ? '' : '/'}${path}` ? host : undefined;
-}
-
-/**
- * An absolute URL from the first / after its host, or undefined. (A URL whose host Mockttp ends at a
- * backslash, ? or # can't match the URL Mockttp builds from its host: that always has a / there.)
- */
-function pathOfAbsolute(url: string): string | undefined {
-  const scheme = /^https?:\/\//i.exec(url);
-  const at = scheme ? url.indexOf('/', scheme[0].length) : -1;
-  return at === -1 ? undefined : url.slice(at);
-}
-
-/** A header's value as sent, before cleaning: the first, if there are more. */
-function rawHeader(raw: unknown, name: string): string | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const pair: unknown = raw.find(
-    (p: unknown) => Array.isArray(p) && typeof p[0] === 'string' && p[0].toLowerCase() === name,
-  );
-  return Array.isArray(pair) && typeof pair[1] === 'string' ? pair[1] : undefined;
+/** The host Mockttp joined into `url`, built from it and `target`: what is between them. */
+function hostJoinedTo(url: string, target: string): string | undefined {
+  const rest = url.replace(ABSOLUTE, '');
+  const path = target.startsWith('/') ? target : `/${target}`;
+  return rest.endsWith(path) ? rest.slice(0, rest.length - path.length) : undefined;
 }
 
 /** The raw headers as text pairs, cleaned, keeping at most MAX_HEADER_BYTES. */
@@ -122,6 +90,8 @@ function usableHost(host: string | undefined): string | undefined {
   const name = colon > 0 ? host.slice(0, colon) : host;
   const rawPort = colon > 0 ? host.slice(colon) : '';
   if (rawPort && !rawPort.startsWith(':')) return undefined;
+  // Brackets with nothing in them: no name.
+  if (name === '[]') return undefined;
   // A port that isn't a number is often why the request was refused, so it's shown; but
   // characters outside ASCII in it are shown as U+FFFD, so it can't hold a name that reads as
   // another ("x:g\u043e\u043egle.com").
@@ -197,24 +167,22 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   // such a URL says nothing: no host from it, and the path as sent. Mockttp's own form of the host
   // isn't always the header's ("[::1]\\evil" gains ":80"), so a URL that starts with the Host header
   // as sent counts as built from it too.
-  const sentHost = rawHeader(request.rawHeaders, 'host');
-  // With no Host header (or an empty one), Mockttp takes its destination from a URL the client sent, which so matches
-  // what Mockttp would build. Such a URL's path is the path Mockttp gives; that of a URL built from
-  // a tunnel's host with a / in it ("tun.test/evil") isn't.
-  const sentAbsolute =
-    !sentHost && typeof request.path === 'string' && pathOfAbsolute(rawUrl) === request.path;
-  const builtHost = sentAbsolute ? undefined : builtByMockttp(rawUrl, request);
-  const joinedHost =
-    builtHost ??
-    (sentHost && rawUrl.startsWith(`${String(request.protocol)}://${sentHost}`) ? sentHost : undefined);
-  const unreadable = joinedHost !== undefined && (joinedHost === '' || /[\\/?#@]/.test(joinedHost));
+  // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
+  // For a target that is a path, Mockttp builds the URL from the host it found (the Host header's,
+  // or a tunnel's), joined in as it is: one that is empty, or has a character that ends a URL's
+  // host ("u@x.test", "x.test\\evil", "[::1]/evil"), then reads as another host and a path never
+  // sent. Such a URL says nothing: no host from it, and the path as sent.
+  const target = typeof request.path === 'string' ? request.path : undefined;
+  const built = target !== undefined && !ABSOLUTE.test(target) && ABSOLUTE.test(rawUrl);
+  const joinedHost = built ? hostJoinedTo(rawUrl, target) : undefined;
+  const unreadable = built && (!joinedHost || /[\\/?#@]/.test(joinedHost));
   const urlHost = unreadable ? undefined : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
   // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
   // its path would read as a path on that host: the path is /. Unless Mockttp built the URL itself
   // from the Host header, for a request sent with a path: the row's host is then that header's (the
   // destination's, the URL's, is as unusable).
   const pathFromOtherHost =
-    urlHost === undefined && (absolute !== undefined || unparsed !== undefined) && builtHost === undefined;
+    urlHost === undefined && (absolute !== undefined || unparsed !== undefined) && !built;
   const host =
     urlHost ??
     usableHost(header(headers, 'host')) ??
@@ -232,9 +200,7 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
   const rawPath = unreadable
-    ? typeof request.path === 'string'
-      ? request.path
-      : '/'
+    ? target!
     : absolute
       ? `${absolute.pathname}${absolute.search}`
       : unparsed
