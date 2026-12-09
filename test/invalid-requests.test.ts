@@ -1406,9 +1406,14 @@ describe('requests the proxy cannot read', () => {
           head.slice(10_000),
         ],
         80,
+        false,
+        10_000,
       );
-      // Each answer follows the last one's body directly.
-      expect(answer.match(/HTTP\/1\.1 \d+/g)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 200', 'HTTP/1.1 431']);
+      // Each answer follows the last one's body directly. The 431 can be lost to a reset (see
+      // refusedPartWay); the two 200s came long before it.
+      const answers = answer.match(/HTTP\/1\.1 \d+/g);
+      expect(answers?.slice(0, 2)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 200']);
+      expect([['HTTP/1.1 431'], []]).toContainEqual(answers?.slice(2));
       const row = await invalidAt('/split-ka-big');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       const post = latestExchange(client.messages, (e) => e.path === '/split-ka-post')!;
@@ -1498,8 +1503,13 @@ describe('requests the proxy cannot read', () => {
           head.slice(10_000),
         ],
         150,
+        false,
+        10_000,
       );
-      expect(answer.match(/^HTTP\/1\.1 \d+/gm)).toEqual(['HTTP/1.1 200', 'HTTP/1.1 431']);
+      // The tunnel's 200, then the 431, which can be lost to a reset (see refusedPartWay).
+      const answers = answer.match(/^HTTP\/1\.1 \d+/gm);
+      expect(answers?.[0]).toBe('HTTP/1.1 200');
+      expect([['HTTP/1.1 431'], []]).toContainEqual(answers?.slice(1));
       const row = await invalidAt('/split-connect-big');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
     });
