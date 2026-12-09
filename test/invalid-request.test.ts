@@ -1220,6 +1220,33 @@ describe('an invalid request elsewhere in Wirescry', () => {
     for (const [target, path] of userInfo) {
       expect(sent(target, 'h.test'), target).toMatchObject({ host: 'h.test', path });
     }
+    // Taking them out can leave a URL (`x@http://evil.test/secret`): never read as one. Mockttp keeps
+    // such a target, with "://" in it, as its URL, which isn't one: the Host header's host and path /,
+    // as before; with no Host, no row.
+    for (const target of [
+      'x@http://evil.test/secret',
+      'sekrit:hunter2@http://evil.test/secret',
+      'x@HTTPS://evil.test/secret',
+      'x@y@http://evil.test/secret',
+      'x@http:///evil.test/secret',
+    ]) {
+      expect(sent(target, 'h.test'), target).toMatchObject({ host: 'h.test', path: '/' });
+      expect(sent(target, undefined), target).toBeUndefined();
+      expect(JSON.stringify(sent(target, undefined, { servername: 'tun.test' })), target).not.toContain(
+        'evil',
+      );
+    }
+    // Or a path: still on the tunnel's host, with the path as sent less them.
+    expect(sent('x@/secret', 'h.test', { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '//secret',
+    });
+    expect(sent('x@/secret', 'h.test')).toMatchObject({ host: 'h.test', path: '//secret' });
+    // Joined to a tunnel's host that can't be read, with a Host header to show: the path as sent, less them.
+    expect(sent('user:pw@a.test/x', 'x.test', { servername: 'tun.test?q:80' })).toMatchObject({
+      host: 'x.test',
+      path: '/a.test/x',
+    });
     // A fragment, never part of a path, with an "@" in it: as before.
     expect(sent('a.test#x@y', 'h.test')).toMatchObject({ host: 'h.test', path: '/a.test' });
     // In a tunnel (whose host comes before the Host header's), and with a Host that can't be read

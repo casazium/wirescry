@@ -151,27 +151,14 @@ interface Parsed {
   headersCut: boolean;
 }
 
-/** What can be read of the request, or undefined when that isn't enough to show it. */
-export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
-  const request = event.request;
-  if (!request || typeof request !== 'object') return undefined;
-  const { headers, cut } = keptHeaders(request.rawHeaders);
-  const method = typeof request.method === 'string' ? request.method : header(headers, ':method');
-  if (!method || !METHOD.test(method)) return undefined;
-
-  // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
-  const sentTarget = typeof request.path === 'string' ? request.path : undefined;
-  const sentUrl = typeof request.url === 'string' ? request.url : '';
-  // A target that is neither a path nor an http(s) URL, which Node refused (`http:/user:pw@a.test/x`,
-  // `user:pw@a.test/x`): Mockttp joins it to the host as a path, and it shows as one. Its user name
-  // and password come out first, as a URL's do in a row and in the reason, and everything below reads
-  // it without them.
-  // (A path that starts with "/" has no authority, so nothing comes out of it. Mockttp's URL always
-  // ends with the target; checked, as the URL is rebuilt from it.)
-  const hidesUserInfo =
-    sentTarget !== undefined && !ABSOLUTE.test(sentTarget) && sentUrl.endsWith(sentTarget);
-  const target = hidesUserInfo ? targetWithoutUserInfo(sentTarget) : sentTarget;
-  const rawUrl = hidesUserInfo ? sentUrl.slice(0, sentUrl.length - sentTarget.length) + target : sentUrl;
+/**
+ * An absolute http(s) URL read as Wirescry reads one: parsed (`absolute`), or its parts as sent
+ * (`unparsed`) when it doesn't parse, or would read as another one parsed.
+ */
+function readUrl(rawUrl: string): {
+  absolute?: URL;
+  unparsed?: { scheme: string; host: string; path: string };
+} {
   let absolute: URL | undefined;
   // An absolute URL that doesn't parse (a port that isn't a number, or is out of range) is
   // often why the request was refused: keep its parts as sent.
@@ -206,6 +193,21 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
       }
     }
   }
+  return { absolute, unparsed };
+}
+
+/** What can be read of the request, or undefined when that isn't enough to show it. */
+export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
+  const request = event.request;
+  if (!request || typeof request !== 'object') return undefined;
+  const { headers, cut } = keptHeaders(request.rawHeaders);
+  const method = typeof request.method === 'string' ? request.method : header(headers, ':method');
+  if (!method || !METHOD.test(method)) return undefined;
+
+  // Mockttp gives the request target as sent for its path (Wirescry's patch "target as sent").
+  const target = typeof request.path === 'string' ? request.path : undefined;
+  const rawUrl = typeof request.url === 'string' ? request.url : '';
+  const { absolute, unparsed } = readUrl(rawUrl);
   const destination = request.destination;
   // For a target that is a path, Mockttp builds the URL from the host it found (the Host header's,
   // or a tunnel's), joined in as it is: one that is empty, or has a character that ends a URL's
@@ -237,14 +239,24 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   const scheme =
     absolute?.protocol.slice(0, -1) ?? unparsed?.scheme ?? request.protocol ?? header(headers, ':scheme');
   const protocol = scheme === 'https' ? 'https' : 'http';
+  // A target that is neither a path nor an http(s) URL, which Node refused (`http:/user:pw@a.test/x`,
+  // `user:pw@a.test/x`), shows as a path: without its user name and password, as a URL's are left
+  // out of a row and of the reason. Only the path shown: the host is decided from it as sent, as
+  // taking them out can make it read as another URL (`x@http://evil.test/`).
+  const shownTarget = target !== undefined && built ? targetWithoutUserInfo(target) : target;
+  const shown =
+    // (Built from a host that can be read, Mockttp's URL ends with the target.)
+    built && !unreadable
+      ? readUrl(rawUrl.slice(0, rawUrl.length - target!.length) + shownTarget)
+      : { absolute, unparsed };
   const rawPath = unreadable
-    ? `${target!.startsWith('/') ? '' : '/'}${target!}`
-    : absolute
-      ? `${absolute.pathname}${absolute.search}`
-      : unparsed
-        ? unparsed.path.startsWith('?')
-          ? `/${unparsed.path}`
-          : unparsed.path
+    ? `${shownTarget!.startsWith('/') ? '' : '/'}${shownTarget!}`
+    : shown.absolute
+      ? `${shown.absolute.pathname}${shown.absolute.search}`
+      : shown.unparsed
+        ? shown.unparsed.path.startsWith('?')
+          ? `/${shown.unparsed.path}`
+          : shown.unparsed.path
         : rawUrl.startsWith('/')
           ? rawUrl
           : (header(headers, ':path') ?? '/');
