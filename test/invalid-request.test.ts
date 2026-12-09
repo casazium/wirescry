@@ -397,6 +397,44 @@ describe('reading a client-error event', () => {
     expect(e.fromThisComputer).toBe(true);
   });
 
+  it('keeps no destination Mockttp read from a URL whose host parsers disagree on, and keeps others', () => {
+    // Node read it, so Mockttp took the destination from URL: the host a browser reads.
+    const doubtful = invalidExchange(
+      event({
+        method: 'GET',
+        url: 'http:///user:12345\\@a.test/x',
+        rawHeaders: [['Host', 'h.test']],
+        destination: { hostname: 'user', port: 12345 },
+      }),
+      options,
+    )!;
+    expect(doubtful.summary).toMatchObject({ host: 'h.test', path: '/' });
+    expect(doubtful.destination).toBeUndefined();
+    expect(JSON.stringify(doubtful)).not.toContain('12345');
+    // The Host header's host or a tunnel's, with the same URL: kept.
+    const other = invalidExchange(
+      event({
+        method: 'GET',
+        url: 'http:///user:12345\\@a.test/x',
+        rawHeaders: [['Host', 'h.test']],
+        destination: { hostname: 'h.test', port: 80 },
+      }),
+      options,
+    )!;
+    expect(other.destination).toEqual({ hostname: 'h.test', port: 80 });
+    // A URL that isn't in doubt keeps its destination, even named as it reads.
+    const plain = invalidExchange(
+      event({
+        method: 'GET',
+        url: 'http://user:12345/x',
+        rawHeaders: [['Host', 'h.test']],
+        destination: { hostname: 'user', port: 12345 },
+      }),
+      options,
+    )!;
+    expect(plain.destination).toEqual({ hostname: 'user', port: 12345 });
+  });
+
   it('sets the source and leaves out fromThisComputer for another machine', () => {
     const source = { kind: 'android' as const, id: 'p', label: 'Pixel' };
     const e = invalidExchange(event({ method: 'GET', url: 'http://a.test/', remoteIpAddress: '10.0.0.9' }), {

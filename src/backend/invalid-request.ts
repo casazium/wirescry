@@ -351,7 +351,11 @@ export function invalidExchange(
     timing: { startTimestamp: options.startTimestamp },
     // Mockttp takes the hostname from the Host header as sent, uncleaned: kept only when usable,
     // in the form a row shows (punycode for a name outside ASCII).
-    ...(destination && typeof destination.hostname === 'string' && typeof destination.port === 'number'
+    // Not one Mockttp read from a URL whose host parsers disagree on: that's no host either.
+    ...(destination &&
+    typeof destination.hostname === 'string' &&
+    typeof destination.port === 'number' &&
+    !fromDoubtfulUrl(typeof event.request.url === 'string' ? event.request.url : '', destination.hostname)
       ? (() => {
           const hostname = usableHost(destination.hostname);
           return hostname ? { destination: { hostname, port: destination.port } } : {};
