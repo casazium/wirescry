@@ -508,7 +508,7 @@ function exchangeOf(entry: unknown): ImportedExchange {
   try {
     url = new URL(request.url);
   } catch {
-    throw new Error(`invalid URL ${request.url.slice(0, 80)}`);
+    throw new Error(`invalid URL ${withoutHidden(request.url.slice(0, 80))}`);
   }
   if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
     if (['data:', 'blob:', 'about:', 'chrome-extension:', 'moz-extension:'].includes(url.protocol))
@@ -812,5 +812,6 @@ function sourceOf(value: unknown): { source: ExchangeSource } | undefined {
   const { kind, id, label } = value as Record<string, unknown>;
   if (kind !== 'android' || typeof id !== 'string' || typeof label !== 'string') return undefined;
   if (!id || id.length > 200 || !label || label.length > 100) return undefined;
-  return { source: { kind, id, label } };
+  // The label is shown as the device's name: a file can't hide or reorder part of it.
+  return { source: { kind, id, label: withoutHidden(label) } };
 }

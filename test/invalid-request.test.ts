@@ -529,7 +529,8 @@ describe('reading a client-error event', () => {
       invalidExchange(event({ method: 'GET', url: '/p', rawHeaders }), options)?.summary.host;
     expect(from([['Host', 'a\u0085.test']])).toBe('a\uFFFD.test');
     expect(from([['Host', 'a\u0001.test']])).toBe('a\uFFFD.test');
-    expect(from([['Host', 'caf\u00e9.test']])).toBe('caf\u00e9.test');
+    // A name outside ASCII is shown as punycode: see 'shows a name outside ASCII…'.
+    expect(from([['Host', 'caf\u00e9.test']])).toBe('xn--caf-dma.test');
   });
 
   it("takes no host with a C1 control from a URL that doesn't parse, falling back to the cleaned Host", () => {
@@ -541,8 +542,8 @@ describe('reading a client-error event', () => {
     expect(from('http://a\u009f.test:abc/p')).toBeUndefined();
     // Either side of C1 is still a host.
     expect(from('http://a~b.test:abc/p')).toBe('a~b.test:abc');
-    expect(from('http://a\u00a1.test:abc/p')).toBe('a\u00a1.test:abc');
-    expect(from('http://caf\u00e9.test:abc/p')).toBe('caf\u00e9.test:abc');
+    expect(from('http://a\u00a1.test:abc/p')).toBe('xn--a-6ba.test:abc');
+    expect(from('http://caf\u00e9.test:abc/p')).toBe('xn--caf-dma.test:abc');
   });
 
   it('cleans characters a person does not see out of the path and headers, keeping visible ones', () => {
@@ -591,8 +592,8 @@ describe('reading a client-error event', () => {
     expect(from('http://a\u00ad.test:abc/p')).toBeUndefined();
     expect(from('/p', [['Host', 'a\u2066b.test']])).toBe('a\uFFFDb.test');
     // Visible characters are still a host.
-    expect(from('http://\u05d0.test:abc/p')).toBe('\u05d0.test:abc');
-    expect(from('http://café.test:abc/p')).toBe('café.test:abc');
+    expect(from('http://\u05d0.test:abc/p')).toBe('xn--4db.test:abc');
+    expect(from('http://caf\u00e9.test:abc/p')).toBe('xn--caf-dma.test:abc');
     expect(from('/p', [['Host', 'a\u00a0b.test']])).toBeUndefined();
   });
 
@@ -630,7 +631,44 @@ describe('reading a client-error event', () => {
     expect(withUser).toMatchObject({ host: 'a.test', path: '/p', url: 'http://a.test/p' });
     // A URL with nothing hidden in it gives its host.
     expect(at('http://google.com/p', [['Host', 'h.test']])?.host).toBe('google.com');
-    expect(at('http://caf\u00e9.test/p')?.host).toBe('xn--caf-dma.test');
+    // A path outside ASCII is as sent: URL would write it in % escapes of its UTF-8 bytes.
+    expect(at('http://a.test/\u00f0\u00e1')?.path).toBe('/\u00f0\u00e1');
+  });
+
+  it('shows a name outside ASCII as punycode, and takes no name that IDNA or a % escape would turn into another', () => {
+    const at = (url: string, rawHeaders: [string, string][] = []) =>
+      parseClientError(event({ method: 'GET', url, rawHeaders }))?.host;
+    // Punycode, which no other name has: Cyrillic o twice looks like google.com.
+    expect(at('http://g\u043e\u043egle.com/p')).toBe('xn--ggle-55da.com');
+    expect(at('/p', [['Host', 'g\u043e\u043egle.com:8080']])).toBe('xn--ggle-55da.com:8080');
+    expect(at('http://CAF\u00c9.test/p')).toBe('xn--caf-dma.test');
+    // IDNA maps these to ASCII: each would read as google.com or apple.com. Not a host; the
+    // Host header is tried next, and with none there is no row.
+    for (const name of [
+      'g\u00ba\u00bagle.com',
+      '\u00aapple.com',
+      '\uff47\uff4f\uff4f\uff47\uff4c\uff45.com',
+      'google\u3002com',
+    ]) {
+      expect(at(`http://${name}/p`, [['Host', 'h.test']])).toBe('h.test');
+      expect(at(`http://${name}/p`)).toBeUndefined();
+      expect(at('/p', [['Host', name]])).toBeUndefined();
+    }
+    // URL reads % escapes in a host: each of these is google.com to it.
+    for (const name of ['%67oogle.com', 'g%C2%BA%C2%BAgle.com', 'goo%C2%ADgle.com', 'google%E3%80%82com']) {
+      expect(at(`http://${name}/p`, [['Host', 'h.test']])).toBe('h.test');
+      expect(at(`http://${name}/p`)).toBeUndefined();
+      expect(at('/p', [['Host', name]])).toBeUndefined();
+    }
+    // A % in the path, or in a port, is no part of the name.
+    expect(at('http://a.test/p%20q')).toBe('a.test');
+    expect(at('/p', [['Host', 'a.test:%41']])).toBe('a.test:%41');
+    // A port outside ASCII can't pass for a name: kept as it is.
+    expect(at('/p', [['Host', 'a.test:\u00e9']])).toBe('a.test:\u00e9');
+    // U+FFFD where a hidden character was is shown, with ASCII around it; with a name outside
+    // ASCII it can't be made punycode, so there's no host.
+    expect(at('/p', [['Host', 'goo\u00adgle.com']])).toBe('goo\uFFFDgle.com');
+    expect(at('/p', [['Host', 'g\u043e\u00adgle.com']])).toBeUndefined();
   });
 
   it('checks each host it tries on its own, whatever came before', () => {

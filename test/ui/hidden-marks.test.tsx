@@ -23,9 +23,9 @@ const marksIn = (el: Element) => [...el.querySelectorAll('.hidden-char')].map((m
 
 describe('the marks for hidden characters', () => {
   it('names each one, in place, and keeps the text around them', () => {
-    const { container } = render(<Marked text={`goo${SHY}gle${NEL}.com ${RLO}x${ZWSP}y${TAG_A}`} />);
+    const { container } = render(<Marked text={`goo${SHY}gle${NEL}.com ${RLO}x${ZWSP}y${TAG_A}end`} />);
     expect(marksIn(container)).toEqual(['U+00AD', 'U+0085', 'U+202E', 'U+200B', 'U+E0041']);
-    expect(container.textContent).toBe('gooU+00ADgleU+0085.com U+202ExU+200ByU+E0041');
+    expect(container.textContent).toBe('gooU+00ADgleU+0085.com U+202ExU+200ByU+E0041end');
     expect(container.querySelector('.hidden-char')!.getAttribute('title')).toBe(
       "A character you can't see: U+00AD",
     );
@@ -37,6 +37,22 @@ describe('the marks for hidden characters', () => {
     expect(marksIn(container)).toEqual([]);
     expect(container.textContent).toBe(text);
     expect(plainMarked(text)).toBe(text);
+  });
+
+  it("leaves a carriage return and an emoji's own joins alone, and marks the same characters elsewhere", () => {
+    const heart = '\u2764\ufe0f';
+    const family = '\u{1F468}\u200d\u{1F469}\u200d\u{1F467}';
+    const toned = '\u{1F44B}\u{1F3FD}\u200d\u{1F525}';
+    const joinedHeart = '\u2764\ufe0f\u200d\u{1F525}';
+    const text = `line one\r\nline two ${heart} ${family} ${toned} ${joinedHeart}`;
+    const plain = render(<Marked text={text} />);
+    expect(marksIn(plain.container)).toEqual([]);
+    expect(plain.container.textContent).toBe(text);
+    expect(plainMarked(text)).toBe(text);
+    // After a letter, or between letters, or at the end of an emoji with nothing after: marked.
+    const marked = render(<Marked text={'a\ufe0f g\u200doogle \u{1F468}\u200d end\u200d\u{1F469}'} />);
+    expect(marksIn(marked.container)).toEqual(['U+FE0F', 'U+200D', 'U+200D', 'U+200D']);
+    expect(plainMarked('a\ufe0fb')).toBe('a[U+FE0F]b');
   });
 
   it('has a text form for titles, and names characters past U+FFFF whole', () => {
@@ -187,10 +203,75 @@ describe('the detail pane', () => {
   });
 });
 
+describe('the detail pane, other lines', () => {
+  const settle = async () => {
+    for (let i = 0; i < 4; i++) await act(async () => undefined);
+  };
+  const statusOf = (container: HTMLElement) =>
+    [...container.querySelectorAll('dt')].find((d) => d.textContent === 'Status')!.nextElementSibling!;
+  const send = (s: ExchangeSummary) =>
+    vi.fn((command: { command: string }) =>
+      command.command === 'getExchange' ? Promise.resolve(detail(s, 'm')) : Promise.resolve(null),
+    );
+
+  it('marks the status while the response arrives, and when it never finished', async () => {
+    const s = summary('r', { statusMessage: `O${SHY}K`, responding: true });
+    const receiving = render(
+      <DetailPane summary={s} send={send(s)} onClose={() => undefined} actions={[]} stale={false} />,
+    );
+    await settle();
+    expect(statusOf(receiving.container).textContent).toBe('200 OU+00ADK (receiving)');
+    expect(marksIn(statusOf(receiving.container))).toEqual(['U+00AD']);
+    receiving.unmount();
+    const stale = render(
+      <DetailPane summary={s} send={send(s)} onClose={() => undefined} actions={[]} stale={true} />,
+    );
+    await settle();
+    expect(marksIn(statusOf(stale.container))).toEqual(['U+00AD']);
+    expect(statusOf(stale.container).textContent).toContain('never finished');
+  });
+
+  it("marks a WebSocket's close reason", async () => {
+    const s = summary('w', { websocket: true, status: 101, closeCode: 1000, closeReason: `bye${RLO}` });
+    const view = render(
+      <DetailPane summary={s} send={send(s)} onClose={() => undefined} actions={[]} stale={false} />,
+    );
+    await settle();
+    const closed = [...view.container.querySelectorAll('dt')].find(
+      (d) => d.textContent === 'Closed',
+    )!.nextElementSibling!;
+    expect(closed.textContent).toBe('Code 1000: byeU+202E');
+    expect(marksIn(closed)).toEqual(['U+202E']);
+  });
+});
+
+describe('the Traffic list, while a response arrives', () => {
+  it('marks the status title of a row still receiving, and of one that never finished', () => {
+    const row = summary('r', { statusMessage: `O${SHY}K`, responding: true });
+    const props = {
+      rows: [row],
+      selectedId: undefined,
+      onSelect: vi.fn(),
+      onKeyDown: vi.fn(),
+      onContextMenu: vi.fn(),
+      empty: 'Nothing here',
+    };
+    const view = render(<TrafficList {...props} staleIds={new Set()} />);
+    expect(view.container.querySelector('.status')!.getAttribute('title')).toBe(
+      '200 O[U+00AD]K: still receiving the response',
+    );
+    view.unmount();
+    const stale = render(<TrafficList {...props} staleIds={new Set(['r'])} />);
+    expect(stale.container.querySelector('.status')!.getAttribute('title')).toBe(
+      '200 O[U+00AD]K: the response never finished, as the proxy restarted',
+    );
+  });
+});
+
 describe('form fields', () => {
   beforeEach(() => undefined);
   it("marks a hidden character in a field's name and value", () => {
-    const text = `a%C2%AD=1&b=x%E2%80%AEy`;
+    const text = `a%C2%AD=1&b=x%E2%80%AEy&c=line%0D%0Anext`;
     const content: BodyContent = {
       base64: Buffer.from(text).toString('base64'),
       size: text.length,
@@ -202,6 +283,8 @@ describe('form fields', () => {
     expect(rows.map((tr) => [...tr.children].map((c) => marksIn(c)))).toEqual([
       [['U+00AD'], []],
       [[], ['U+202E']],
+      // A textarea's CRLF line break isn't marked.
+      [[], []],
     ]);
   });
 });

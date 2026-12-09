@@ -545,7 +545,7 @@ export function DetailPane({
                 <dt>Closed</dt>
                 <dd>
                   Code {summary.closeCode}
-                  {shown.closeReason ? `: ${shown.closeReason}` : ''}
+                  {shown.closeReason ? <Marked text={`: ${shown.closeReason}`} /> : ''}
                 </dd>
               </>
             )}

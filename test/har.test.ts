@@ -463,7 +463,7 @@ describe('parseHar', () => {
         kind: 'dns',
         code: 'E\u202eX',
         message: 'Could not find goo\u00adgle\u202e.com\u200b',
-        detail: 'line one\n\tline two\u2028\u0085',
+        detail: 'line one\n\tline two\u2028\u0085\r\u000b\u000c',
       },
     });
     const browsers = entry({
@@ -476,13 +476,31 @@ describe('parseHar', () => {
       code: 'E\ufffdX',
       message: 'Could not find goo\ufffdgle\ufffd.com\ufffd',
       // A detail may have lines: its line breaks and tabs stay.
-      detail: 'line one\n\tline two\ufffd\ufffd',
+      // A detail may have lines: its line breaks (CR and LF) and tabs stay.
+      detail: 'line one\n\tline two\ufffd\ufffd\r\ufffd\ufffd',
     });
     expect(b!.summary.failure).toEqual({
       kind: 'other',
       code: 'IMPORTED',
       message: 'net::ERR\ufffd_X\ufffdy',
     });
+  });
+
+  it("replaces hidden characters in a file's device label, and in a bad URL quoted in a notice", async () => {
+    const fromDevice = entry({
+      _wirescrySource: { kind: 'android', id: 'emulator-5554', label: 'Pix\u202eel 9' },
+    });
+    const badUrl = entry({ request: { method: 'GET', url: 'http://[\u202e/x', headers: [] } });
+    const result = await parseHar(har([fromDevice, badUrl]), 10);
+    expect(result.exchanges[0]!.summary.source).toEqual({
+      kind: 'android',
+      id: 'emulator-5554',
+      label: 'Pix\ufffdel 9',
+    });
+    expect(result.problems).toEqual([expect.stringContaining('invalid URL http://[\ufffd/x')]);
+    // A plain label is as written.
+    const plain = entry({ _wirescrySource: { kind: 'android', id: 'e', label: 'Pixel 9 \u00e9' } });
+    expect((await parseHar(har([plain]), 10)).exchanges[0]!.summary.source?.label).toBe('Pixel 9 \u00e9');
   });
 
   it("keeps a failure's visible text as written, and a line break in a message is replaced", async () => {

@@ -197,11 +197,9 @@ export const MAX_QUOTED = 200;
 // Control characters (C0, DEL and C1) and the other characters a person doesn't see (INVISIBLE),
 // as Traffic replaces them in an Invalid row's path and headers.
 const HIDDEN = new RegExp(`[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE.source}`, 'gu');
-// The same, but for text that may have lines: tabs and line breaks are kept.
-const HIDDEN_KEEPING_LINES = new RegExp(
-  `[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]|${INVISIBLE.source}`,
-  'gu',
-);
+// The same, but for text that may have lines: tabs and line breaks (CR, LF) are kept. INVISIBLE is
+// every other control character already.
+const HIDDEN_KEEPING_LINES = new RegExp(`(?!\\r)(?:${INVISIBLE.source})`, 'gu');
 
 /**
  * `text` with each character a person doesn't see replaced with U+FFFD, for text shown in

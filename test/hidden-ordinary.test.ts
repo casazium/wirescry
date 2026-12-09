@@ -10,7 +10,8 @@ import { apiClient, latestExchange, TOKEN, UI_ORIGIN } from './helpers';
 
 // Ordinary rows keep what was sent, every character: Copy as curl, Edit and resend and HAR export
 // must send exactly that. The window shows the characters a person doesn't see as marks
-// (test/ui/hidden-marks.test.tsx). Node reads header values one byte to a character, so a soft
+// (test/ui/hidden-marks.test.tsx). These tests pin the data down, so they pass with or without the
+// marks: they fail if anything starts changing what's recorded. Node reads header values one byte to a character, so a soft
 // hyphen (0xAD) or a C1 control (0x80 to 0x9F) can be in one; HTTP/2 paths carry bytes the same way.
 
 describe('hidden characters in requests the proxy passes on', () => {

@@ -937,30 +937,60 @@ describe('requests the proxy cannot read', () => {
       url: 'http://goo\uFFFDgle.com/hidden-dropped',
     });
 
-    // A visible host outside ASCII is still a row's host, as sent.
+    // A visible host outside ASCII is still a row's host, as punycode.
     const visibleHost = await rawExchange(backend.proxyPort, [
       utf8('GET /visible-host HTTP/1.1\r\nHost: café.test\r\nBad Header: x\r\n\r\n'),
     ]);
     expect(visibleHost).toMatch(/^HTTP\/1\.1 400/);
-    expect((await invalidAt('/visible-host')).host).toBe('café.test');
+    expect((await invalidAt('/visible-host')).host).toBe('xn--caf-dma.test');
   });
 
-  it('shows a host outside ASCII as sent, never as the host URL would map it to', async () => {
-    // URL maps these to ASCII hosts: º and ª to o and a, full-width letters to ASCII ones, the
-    // ideographic full stop to a dot. Each would have read as google.com or apple.com.
+  it('shows a name outside ASCII as punycode, and no name IDNA or a % escape would turn into another', async () => {
     const utf8 = (text: string) => Buffer.from(text, 'utf8');
+    // Cyrillic o twice: as sent, it would look like google.com.
+    const cyrillic = await rawExchange(backend.proxyPort, [
+      utf8('GET /glyph-cyrillic HTTP/1.1\r\nHost: g\u043e\u043egle.com\r\nBad Header: x\r\n\r\n'),
+    ]);
+    expect(cyrillic).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/glyph-cyrillic');
+    expect(row).toMatchObject({ host: 'xn--ggle-55da.com', url: 'http://xn--ggle-55da.com/glyph-cyrillic' });
+    const detail = await client.send<{ destination?: { hostname: string } }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.destination?.hostname).toBe('xn--ggle-55da.com');
+
+    // URL maps these to ASCII hosts (o and a for \u00ba and \u00aa, full-width letters, the
+    // ideographic full stop, % escapes): each would read as google.com or apple.com. No row.
     for (const [p, host] of [
       ['/glyph-ordinal', 'g\u00ba\u00bagle.com'],
       ['/glyph-feminine', '\u00aapple.com'],
       ['/glyph-fullwidth', '\uff47\uff4f\uff4f\uff47\uff4c\uff45.com'],
       ['/glyph-stop', 'google\u3002com'],
+      ['/glyph-percent', '%67oogle.com'],
     ] as const) {
       const answer = await rawExchange(backend.proxyPort, [
         utf8(`GET ${p} HTTP/1.1\r\nHost: ${host}\r\nBad Header: x\r\n\r\n`),
       ]);
       expect(answer).toMatch(/^HTTP\/1\.1 400/);
-      expect(await invalidAt(p)).toMatchObject({ host, url: `http://${host}${p}` });
     }
+    // The same in an absolute URL, with a Host header to fall back on.
+    const absolute = await rawExchange(backend.proxyPort, [
+      utf8(
+        `GET http://g%C2%BA%C2%BAgle.com/glyph-absolute HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+      ),
+    ]);
+    expect(absolute).toMatch(/^HTTP\/1\.1 400/);
+    expect(await invalidAt('/glyph-absolute')).toMatchObject({ host: target(), path: '/glyph-absolute' });
+    for (const p of [
+      '/glyph-ordinal',
+      '/glyph-feminine',
+      '/glyph-fullwidth',
+      '/glyph-stop',
+      '/glyph-percent',
+    ])
+      expect(rowsFor(p)).toEqual([]);
+
     // An ASCII URL is still read by URL, which tidies it: the scheme and host in lower case, and
     // dot segments resolved.
     const ascii = await rawExchange(backend.proxyPort, [
@@ -979,19 +1009,20 @@ describe('requests the proxy cannot read', () => {
     ]);
     expect(noHost).toMatch(/^HTTP\/1\.1 400/);
     const row = await invalidAt('/line-e7');
-    expect(row).toMatchObject({ host: 'goo\u00e7le.com', url: 'http://goo\u00e7le.com/line-e7' });
+    // gooçle.com, as punycode: not google.com.
+    expect(row).toMatchObject({ host: 'xn--goole-0ra.com', url: 'http://xn--goole-0ra.com/line-e7' });
     const detail = await client.send<{ destination?: { hostname: string } }>({
       command: 'getExchange',
       exchangeId: row.id,
     });
-    expect(detail.destination?.hostname).toBe('goo\u00e7le.com');
+    expect(detail.destination?.hostname).toBe('xn--goole-0ra.com');
 
     // The URL's host is the row's host even with a Host header, as before.
     const withHost = await rawExchange(backend.proxyPort, [
       latin1(`GET http://goo\xe7le.com/line-e7-host HTTP/1.1\r\nHost: ${target()}\r\n\r\n`),
     ]);
     expect(withHost).toMatch(/^HTTP\/1\.1 400/);
-    expect((await invalidAt('/line-e7-host')).host).toBe('goo\u00e7le.com');
+    expect((await invalidAt('/line-e7-host')).host).toBe('xn--goole-0ra.com');
 
     // In the path: 0xF0 0xE1 read as "pa".
     const inPath = await rawExchange(backend.proxyPort, [

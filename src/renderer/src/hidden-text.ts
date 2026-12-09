@@ -6,16 +6,41 @@
  */
 import { INVISIBLE } from '../../shared/visible';
 
-export const INVISIBLE_ALL = new RegExp(INVISIBLE.source, 'gu');
+/**
+ * INVISIBLE, less what ordinary text has: a carriage return (a form's line breaks are CRLF), and
+ * an emoji's own joins: U+FE0F after an emoji ("\u2764\uFE0F") and U+200D between two (families,
+ * professions). Elsewhere those two are still marked.
+ */
+const MARKED = new RegExp(
+  '(?!\\r)' +
+    '(?!(?<=\\p{Extended_Pictographic})\\uFE0F)' +
+    '(?!(?<=\\p{Extended_Pictographic}\\uFE0F?|[\\u{1F3FB}-\\u{1F3FF}])\\u200D(?=\\p{Extended_Pictographic}))' +
+    `(?:${INVISIBLE.source})`,
+  'gu',
+);
 
 /** A character's code point as Unicode writes it: U+00AD, U+E0041. */
 export function codePointName(char: string): string {
   return `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
+/** `text` in pieces: plain text, and the name of each hidden character in it. */
+export function hiddenParts(text: string): ({ text: string } | { hidden: string; at: number })[] {
+  const parts: ({ text: string } | { hidden: string; at: number })[] = [];
+  let last = 0;
+  // matchAll copies the regex, so it never shares where it stopped with another call.
+  for (const match of text.matchAll(MARKED)) {
+    if (match.index > last) parts.push({ text: text.slice(last, match.index) });
+    parts.push({ hidden: codePointName(match[0]), at: match.index });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) parts.push({ text: text.slice(last) });
+  return parts;
+}
+
 /** `text` with each hidden character as [U+XXXX]: for titles and other places that are text only. */
 export function plainMarked(text: string): string;
 export function plainMarked(text: string | undefined): string | undefined;
 export function plainMarked(text: string | undefined): string | undefined {
-  return text?.replace(INVISIBLE_ALL, (char) => `[${codePointName(char)}]`);
+  return text?.replace(MARKED, (char) => `[${codePointName(char)}]`);
 }
