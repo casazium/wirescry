@@ -239,3 +239,33 @@ describe('WebSocketMessagesView', () => {
     expect(container.querySelector('.ws-detail')).toBeNull();
   });
 });
+
+describe('characters a person does not see, in the list', () => {
+  const marks = (el: Element) => [...el.querySelectorAll('.hidden-char')].map((m) => m.textContent);
+
+  it("marks them in a message's preview, and leaves ordinary text alone", async () => {
+    const all = [
+      message(0, true, 'pay\u00adpal \u202ereversed'),
+      message(1, false, 'caf\u00e9 \u05e9\u05dc\u05d5\u05dd \u2764\ufe0f\tok'),
+    ];
+    render(<WebSocketMessagesView exchangeId="ws1" messageCount={2} send={backend(all)} />);
+    await settle();
+    const [sent, received] = screen.getAllByTestId('ws-message');
+    expect(marks(sent!)).toEqual(['U+00AD', 'U+202E']);
+    expect(sent!.querySelector('.ws-preview')!.textContent).toBe('payU+00ADpal U+202Ereversed');
+    expect(marks(received!)).toEqual([]);
+    expect(received!.querySelector('.ws-preview')!.textContent).toBe(
+      'caf\u00e9 \u05e9\u05dc\u05d5\u05dd \u2764\ufe0f\tok',
+    );
+  });
+
+  it('cuts a long preview at 200 units, but never in the middle of a character past U+FFFF', async () => {
+    const all = [message(0, true, `${'a'.repeat(199)}\u{1F600}rest`), message(1, true, `${'b'.repeat(250)}`)];
+    render(<WebSocketMessagesView exchangeId="ws1" messageCount={2} send={backend(all)} />);
+    await settle();
+    const [split, plain] = screen.getAllByTestId('ws-message');
+    expect(marks(split!)).toEqual([]);
+    expect(split!.querySelector('.ws-preview')!.textContent).toBe('a'.repeat(199));
+    expect(plain!.querySelector('.ws-preview')!.textContent).toBe('b'.repeat(200));
+  });
+});

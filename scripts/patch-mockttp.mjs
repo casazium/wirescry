@@ -116,6 +116,8 @@ export const PROXY_REFUSAL_MARKER = 'Wirescry patch: upstream proxy refusals';
 export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors';
 /** Marks the part that reads a refused request's first line one byte to a character (UTILS_TARGET). */
 export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
+/** Marks the part that keeps a refused request's URL when its Host has no valid port (UTILS_TARGET). */
+export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -620,6 +622,24 @@ export const UTILS_EDITS = [
       '        // read as "g". One byte to a character instead, as Node reads header values.\n' +
       "        const requestLine = lines[0].subarray(0, lines[0].length).toString('latin1');\n",
   },
+  {
+    name: 'host-port-url',
+    tag: `                    // ${HOST_PORT_MARKER}`,
+    find:
+      '                if (hostHeader) {\n' +
+      '                    req.destination = (0, url_1.getDestination)(req.protocol, hostHeader);\n' +
+      '                }\n',
+    replace:
+      '                if (hostHeader) {\n' +
+      `                    // ${HOST_PORT_MARKER}: a port that isn't a number threw here, and\n` +
+      '                    // the request was left with no URL at all. With no destination, the URL\n' +
+      '                    // is the request target as sent, below.\n' +
+      '                    try {\n' +
+      '                        req.destination = (0, url_1.getDestination)(req.protocol, hostHeader);\n' +
+      '                    }\n' +
+      '                    catch (e) { }\n' +
+      '                }\n',
+  },
 ];
 
 /** Mockttp's server, where it starts listening. */
@@ -727,7 +747,7 @@ export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
-export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER];
+export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_MARKER];
 
 /** The same for LISTEN_TARGET. */
 export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
@@ -807,7 +827,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

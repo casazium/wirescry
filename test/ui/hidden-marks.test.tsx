@@ -8,8 +8,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BodyContent, ExchangeSummary } from '../../src/shared/api';
 import { BodyView } from '../../src/renderer/src/BodyView';
 import { DetailPane } from '../../src/renderer/src/DetailPane';
-import { Marked } from '../../src/renderer/src/hidden-marks';
-import { codePointName, plainMarked } from '../../src/renderer/src/hidden-text';
+import { MAX_MARKS, Marked } from '../../src/renderer/src/hidden-marks';
+import { codePointName, plainMarked, previewOf } from '../../src/renderer/src/hidden-text';
 import { TrafficList } from '../../src/renderer/src/TrafficList';
 import { detail, summary } from './fixtures';
 
@@ -295,5 +295,64 @@ describe('form fields', () => {
       // A textarea's CRLF line break isn't marked.
       [[], []],
     ]);
+  });
+});
+
+describe('previewOf', () => {
+  it('cuts at the length asked, and before a character past U+FFFF it would cut in two', () => {
+    expect(previewOf('abcdef', 3)).toBe('abc');
+    expect(previewOf('abc', 3)).toBe('abc');
+    expect(previewOf('ab', 3)).toBe('ab');
+    // A text no longer than asked is whole, even one that ends in half of a pair: nothing is cut.
+    expect(previewOf('ab\ud83d', 3)).toBe('ab\ud83d');
+    // The emoji is units 2 and 3: cut at 3, the preview ends before it.
+    expect(previewOf('ab\u{1F600}c', 3)).toBe('ab');
+    // Cut after it whole, it stays.
+    expect(previewOf('ab\u{1F600}c', 4)).toBe('ab\u{1F600}');
+    // A character just below the halves (U+D7FF) or a low half alone isn't the start of a pair.
+    expect(previewOf('ab\ud7ffc', 3)).toBe('ab\ud7ff');
+    expect(previewOf('ab\udc00c', 3)).toBe('ab\udc00');
+    expect(previewOf('ab\udbffc', 3)).toBe('ab');
+    expect(previewOf('ab\ud800c', 3)).toBe('ab');
+    expect(previewOf('ab\ue000c', 3)).toBe('ab\ue000');
+    // Not ending in what the marks leave alone only for what follows: the CR of a CRLF, the join
+    // between two emoji, a keycap's U+FE0F.
+    expect(previewOf('ab\r\ncd', 3)).toBe('ab');
+    expect(previewOf('a\u{1F468}\u200d\u{1F469}', 4)).toBe('a\u{1F468}');
+    expect(previewOf('a\u{1F468}\u{1F3FD}\u200d\u{1F469}', 6)).toBe('a\u{1F468}\u{1F3FD}');
+    expect(previewOf('1\ufe0f\u20e3x', 2)).toBe('1');
+    // Marked in the whole text as well, so kept: a CR alone, a join between letters, U+FE0F
+    // after a letter, a soft hyphen.
+    expect(previewOf('ab\rc', 3)).toBe('ab\r');
+    expect(previewOf('g\u200doogle', 2)).toBe('g\u200d');
+    expect(previewOf('a\ufe0fb', 2)).toBe('a\ufe0f');
+    expect(previewOf('ab\u00adc', 3)).toBe('ab\u00ad');
+    // An emoji's U+FE0F needs nothing after it: kept.
+    expect(previewOf('\u2764\ufe0fz', 2)).toBe('\u2764\ufe0f');
+  });
+});
+
+describe('many hidden characters in one text', () => {
+  it('draws the first hundred as marks, and names the rest in plain text', () => {
+    const text = `start${'\u200b'.repeat(MAX_MARKS + 50)}end\u00ad`;
+    const view = render(<Marked text={text} />);
+    expect(view.container.querySelectorAll('.hidden-char')).toHaveLength(MAX_MARKS);
+    expect(view.container.textContent).toBe(
+      `start${'U+200B'.repeat(MAX_MARKS)}${'[U+200B]'.repeat(50)}end[U+00AD]`,
+    );
+  });
+
+  it('draws exactly a hundred as marks with nothing in plain text', () => {
+    const view = render(<Marked text={`a${'\u200b'.repeat(MAX_MARKS)}z`} />);
+    expect(view.container.querySelectorAll('.hidden-char')).toHaveLength(MAX_MARKS);
+    expect(view.container.textContent).toBe(`a${'U+200B'.repeat(MAX_MARKS)}z`);
+  });
+
+  it('leaves what it leaves alone in plain text too (an emoji join, a CRLF)', () => {
+    const text = `${'\u200b'.repeat(MAX_MARKS)}x\u{1F468}\u200d\u{1F469}\r\n\u200b`;
+    const view = render(<Marked text={text} />);
+    expect(view.container.textContent).toBe(
+      `${'U+200B'.repeat(MAX_MARKS)}x\u{1F468}\u200d\u{1F469}\r\n[U+200B]`,
+    );
   });
 });

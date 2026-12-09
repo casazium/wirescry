@@ -124,6 +124,13 @@ describe('requests the proxy cannot read', () => {
       .toBe('invalid');
     return latestExchange(client.messages, (e) => e.path.startsWith(pathPrefix))!;
   };
+  /** The latest invalid row for a host: a URL whose own host is refused shows path /. */
+  const invalidOn = async (host: string): Promise<ExchangeSummary> => {
+    await expect
+      .poll(() => latestExchange(client.messages, (e) => e.host === host)?.failure?.kind)
+      .toBe('invalid');
+    return latestExchange(client.messages, (e) => e.host === host)!;
+  };
   /** Sends a good request and waits for it: anything sent before it has been handled by then. */
   const settle = async (name: string): Promise<void> => {
     const answer = await rawExchange(backend.proxyPort, [
@@ -197,6 +204,48 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure).toMatchObject({ kind: 'invalid', code: 'PREPROCESSING_FAILED' });
     // The reason, from Wirescry's patch ("client error reasons").
     expect(row.failure!.message).toMatch(/its destination isn't valid \(.*abc.*\)/);
+  });
+
+  it("keeps the path of a request Wirescry can't read whose Host has a port that isn't a number", async () => {
+    // Before, Mockttp's guess gave no URL here, and the row's path was /.
+    for (const [p, host] of [
+      ['/ho-bad-port-host?q=1', 'example.com:abc'],
+      ['/ho-lookalike-port', 'x:g\u043e\u043egle.com'],
+    ] as const) {
+      const answer = await rawExchange(backend.proxyPort, [
+        Buffer.from(`GET ${p} HTTP/1.1\r\nHost: ${host}\r\nBad Header: x\r\n\r\n`, 'utf8'),
+      ]);
+      expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    }
+    expect(await invalidAt('/ho-bad-port-host?q=1')).toMatchObject({
+      host: 'example.com:abc',
+      path: '/ho-bad-port-host?q=1',
+    });
+    expect(await invalidAt('/ho-lookalike-port')).toMatchObject({
+      host: 'x:g\ufffd\ufffdgle.com',
+      path: '/ho-lookalike-port',
+    });
+    // An absolute URL with that Host: its own host and path, not the Host header's host with the
+    // URL's path.
+    await rawExchange(backend.proxyPort, [
+      'GET http://real.test/ho-secret HTTP/1.1\r\nHost: other.test:abc\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-secret')).toMatchObject({ host: 'real.test', path: '/ho-secret' });
+    // An absolute URL whose own host is refused (a % escape), with that Host: the Host header's
+    // host, and path /, so the row doesn't read as other.test/secret.
+    await rawExchange(backend.proxyPort, [
+      'GET http://%67oogle.com/ho-pct-secret HTTP/1.1\r\nHost: pct-other.test:abc\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidOn('pct-other.test:abc')).toMatchObject({ path: '/' });
+    expect(rowsFor('/ho-pct-secret')).toEqual([]);
+    // A good port: the path as before, from the URL.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-good-port HTTP/1.1\r\nHost: example.com:8080\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-good-port')).toMatchObject({
+      host: 'example.com:8080',
+      path: '/ho-good-port',
+    });
   });
 
   it('keeps the path and says why, for a proxy request whose URL has a port that is not a number', async () => {
@@ -918,14 +967,13 @@ describe('requests the proxy cannot read', () => {
 
     const absolute = await rawExchange(backend.proxyPort, [
       utf8(
-        'GET http://a\u200bb.test/hidden-absolute HTTP/1.1\r\nHost: a\u200bb.test\r\nBad Header: x\r\n\r\n',
+        'GET http://a\u200bb-abs.test/hidden-absolute HTTP/1.1\r\nHost: a\u200bb-abs.test\r\nBad Header: x\r\n\r\n',
       ),
     ]);
     expect(absolute).toMatch(/^HTTP\/1\.1 400/);
-    expect(await invalidAt('/hidden-absolute')).toMatchObject({
-      host: 'a\uFFFDb.test',
-      path: '/hidden-absolute',
-    });
+    // The URL's host is refused, and Mockttp reads the request line one byte to a character, so it
+    // isn't the Host header's as read: the host is the header's, and the path /.
+    expect(await invalidOn('a\uFFFDb-abs.test')).toMatchObject({ path: '/' });
 
     // URL would drop a soft hyphen from the host, which would then read google.com.
     const dropped = await rawExchange(backend.proxyPort, [
@@ -977,11 +1025,12 @@ describe('requests the proxy cannot read', () => {
     // The same in an absolute URL, with a Host header to fall back on.
     const absolute = await rawExchange(backend.proxyPort, [
       utf8(
-        `GET http://g%C2%BA%C2%BAgle.com/glyph-absolute HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+        'GET http://g%C2%BA%C2%BAgle.com/glyph-absolute HTTP/1.1\r\nHost: glyph-abs.test\r\nBad Header: x\r\n\r\n',
       ),
     ]);
     expect(absolute).toMatch(/^HTTP\/1\.1 400/);
-    expect(await invalidAt('/glyph-absolute')).toMatchObject({ host: target(), path: '/glyph-absolute' });
+    // The Host header's host, and not the URL's path on it.
+    expect(await invalidOn('glyph-abs.test')).toMatchObject({ path: '/' });
     for (const p of [
       '/glyph-ordinal',
       '/glyph-feminine',
@@ -1034,10 +1083,11 @@ describe('requests the proxy cannot read', () => {
     // 0xAD (a soft hyphen) read as "-". Now it is a hidden character: with a Host header the row
     // takes that host; with none, there's no host to show and no row.
     const shy = await rawExchange(backend.proxyPort, [
-      latin1(`GET http://local\xadhost/line-shy HTTP/1.1\r\nHost: ${target()}\r\n\r\n`),
+      latin1('GET http://local\xadhost/line-shy HTTP/1.1\r\nHost: line-shy.test\r\n\r\n'),
     ]);
     expect(shy).toMatch(/^HTTP\/1\.1 400/);
-    expect(await invalidAt('/line-shy')).toMatchObject({ host: target(), path: '/line-shy' });
+    // That host, with path /: the URL's path isn't a path on it.
+    expect(await invalidOn('line-shy.test')).toMatchObject({ path: '/' });
     const shyAlone = await rawExchange(backend.proxyPort, [
       latin1('GET http://local\xadhost/line-shy-alone HTTP/1.1\r\nBad Header: x\r\n\r\n'),
     ]);

@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { harEntry, parseHar } from '../src/backend/har';
 import {
@@ -411,6 +413,10 @@ describe('reading a client-error event', () => {
     expect(bad('http://example.com:abc#only')).toMatchObject({ path: '/' });
     expect(bad('http://[::1]:abc/v6')).toMatchObject({ host: '[::1]:abc', path: '/v6' });
     expect(bad('http://[::1/v6')).toMatchObject({ host: '[::1', path: '/v6' });
+    // A port with no name before it is no host; a name of colons (IPv6 without brackets) is one.
+    expect(bad('http://:80/p')).toBeUndefined();
+    expect(bad('http://:abc/p', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
+    expect(bad('http://::1:abc/p')).toMatchObject({ host: '::1:abc', path: '/p' });
     // Only http and https URLs are split: others keep the Host header and no path, as before.
     for (const url of ['ws://example.com:abc/w', 'foo://example.com:abc/f']) {
       expect(bad(url, [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
@@ -438,7 +444,8 @@ describe('reading a client-error event', () => {
       path: '/p/x?q=a\\b&r=c\\d',
     });
     expect(bad('http://127.0.0.1:abc?q=a\\b')).toMatchObject({ path: '/?q=a\\b' });
-    expect(bad('http:///p:abc', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/p:abc' });
+    // No host in the URL: the Host header's, and not the URL's path on it.
+    expect(bad('http:///p:abc', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
     expect(bad('http:///p:abc')).toBeUndefined();
     expect(bad('http://exa mple.com:abc/p')).toBeUndefined();
     expect(bad('ftp://example.com:abc/p', [['Host', 'h.test']])).toMatchObject({ host: 'h.test', path: '/' });
@@ -603,7 +610,8 @@ describe('reading a client-error event', () => {
     // URL drops these from a host, so the row would read google.com.
     for (const dropped of ['\u00ad', '\u200b', '\u2060', '\ufe0f', '\u034f']) {
       const row = at(`http://goo${dropped}gle.com/p?q`, [['Host', `goo${dropped}gle.com`]]);
-      expect(row).toMatchObject({ host: 'goo\uFFFDgle.com', path: '/p?q' });
+      // The URL's host is refused, so the path is / (see the path tests below).
+      expect(row).toMatchObject({ host: 'goo\uFFFDgle.com', path: '/' });
       expect(at(`http://goo${dropped}gle.com/p`)).toBeUndefined();
     }
     expect(at('http://google.com\u3164.evil.test/p', [['Host', 'google.com\u3164.evil.test']])?.host).toBe(
@@ -906,5 +914,105 @@ describe('an invalid request elsewhere in Wirescry', () => {
 
   it("can't be asked of its server: it never reached one", () => {
     expect(upstreamTargetOf(invalid, [])).toEqual({ refused: "It didn't reach a server." });
+  });
+
+  it("takes the path from the URL Mockttp gives, as sent, and / for a target that isn't a path", () => {
+    const at = (url: unknown, host = 'a.test:abc') =>
+      parseClientError(event({ method: 'GET', url, path: '/from-path', rawHeaders: [['Host', host]] }));
+    // Mockttp now gives the target as sent when the Host's port can't be read.
+    expect(at('/p?q=1')).toMatchObject({ host: 'a.test:abc', path: '/p?q=1' });
+    expect(at('/a\u202eb')?.path).toBe('/a\uFFFDb');
+    // The URL wins over Mockttp's path.
+    expect(at('/from-url')?.path).toBe('/from-url');
+    // A target that isn't a path: /, never the text.
+    for (const target of ['evil.test:443', '*', 'ftp://x/y', 'no-slash', 42, undefined]) {
+      expect(at(target)?.path).toBe('/');
+    }
+  });
+
+  it('shows path / for a URL whose own host is refused, unless Mockttp built it from the Host header', () => {
+    // Mockttp's own guess at the refused request, as the proxy gets it (the installed, patched copy).
+    const require = createRequire(import.meta.url);
+    const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
+    const { LastHopEncrypted } = require(path.join(packageDir, 'dist/util/socket-extensions.js')) as {
+      LastHopEncrypted: symbol;
+    };
+    const { tryToParseHttpRequest } = require(path.join(packageDir, 'dist/util/request-utils.js')) as {
+      tryToParseHttpRequest(input: Buffer, socket: object): Record<string, unknown>;
+    };
+    const sent = (target: string, host: string | undefined, socket: object = {}) =>
+      parseClientError({
+        request: tryToParseHttpRequest(
+          Buffer.from(
+            `GET ${target} HTTP/1.1\r\n${host === undefined ? '' : `Host: ${host}\r\n`}Bad Header: x\r\n\r\n`,
+          ),
+          socket,
+        ),
+      } as never);
+
+    // Sent with a path, and a Host that can't be shown as sent: Mockttp builds the URL from it, its
+    // own way (no default port, no leading zeros, brackets for IPv6). The path is kept.
+    for (const host of [
+      'x\u00ad.test',
+      'x\u00ad.test:80',
+      'x\u00ad.test:0080',
+      'x\u00ad.test:08080',
+      'x\u00ad.test:8080',
+      'x\u00ad.test:',
+      'X\u00ad.TEST',
+    ]) {
+      expect(sent('/secret?q=1', host), host).toMatchObject({ path: '/secret?q=1' });
+    }
+    expect(sent('/secret', 'x\u00ad.test:8080')?.host).toBe('x\uFFFD.test:8080');
+    // Over TLS, without its default port 443.
+    const tls = { [LastHopEncrypted]: true };
+    expect(sent('/secret', 'x\u00ad.test:443', tls)).toMatchObject({ protocol: 'https', path: '/secret' });
+    expect(sent('/secret', 'x\u00ad.test:80', tls)).toMatchObject({ protocol: 'https', path: '/secret' });
+    // An IPv6 address with a zone, which Mockttp puts in brackets.
+    expect(sent('/secret', 'fe80::1%eth0')).toMatchObject({ host: 'fe80::1%eth0', path: '/secret' });
+    // A target without its slash, which Mockttp adds.
+    expect(sent('secret', 'x\u00ad.test')?.path).toBe('/secret');
+
+    // An absolute URL whose own host is refused, with a Host naming another: that host, path /.
+    for (const target of [
+      'http://%67oogle.com/secret',
+      // A Cyrillic look-alike as it arrives: its UTF-8 bytes read one byte to a character.
+      'http://g\u00d0\u00be\u00d0\u00begle.com/secret',
+      `http://${'a'.repeat(300)}.test/secret`,
+    ]) {
+      expect(sent(target, 'other.test:8080'), target).toMatchObject({ host: 'other.test:8080', path: '/' });
+      expect(sent(target, 'other.test:abc'), target).toMatchObject({ host: 'other.test:abc', path: '/' });
+      expect(sent(target, 'other.test:80'), target).toMatchObject({ host: 'other.test:80', path: '/' });
+    }
+    // Even with a Host the same as the URL's host: Mockttp didn't build that URL, the client sent it.
+    expect(sent('http://%67oogle.com/secret', '%67oogle.com')).toBeUndefined();
+    // A URL whose host is usable keeps its path, whatever the Host header says.
+    expect(sent('http://real.test/secret', 'other.test:abc')).toMatchObject({
+      host: 'real.test',
+      path: '/secret',
+    });
+
+    // Inside a tunnel: Mockttp's destination is the tunnel's, not the Host header's. A URL it built
+    // from that destination, with a Host that can be shown: the Host's host and the path, as sent.
+    const tunnel = { servername: 'tun\u00ad.test' };
+    expect(sent('/secret', 'h.test', tunnel)).toMatchObject({ host: 'h.test', path: '/secret' });
+    // An absolute URL whose host is refused, inside a tunnel to another: the path is /.
+    const shown = sent('https://%67oogle.com/secret', '%67oogle.com', { servername: 'other.test' });
+    expect(shown).toMatchObject({ host: 'other.test:80', path: '/' });
+
+    // No host in the URL, and no Host header to build one from: no host to show the path on.
+    expect(sent('http:///secret:abc', undefined)).toBeUndefined();
+    expect(sent('http:///secret:abc', '')).toBeUndefined();
+    expect(sent('http:///secret:abc', 'h.test')).toMatchObject({ host: 'h.test', path: '/' });
+    // Two Host headers: Mockttp builds the URL from neither, and the path sent is kept.
+    const twice = parseClientError({
+      request: tryToParseHttpRequest(
+        Buffer.from(
+          'GET /secret HTTP/1.1\r\nHost: x\u00ad.test\r\nHost: other.test\r\nBad Header: x\r\n\r\n',
+        ),
+        {},
+      ),
+    } as never);
+    expect(twice).toMatchObject({ path: '/secret' });
   });
 });

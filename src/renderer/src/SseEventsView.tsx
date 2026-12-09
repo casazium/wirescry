@@ -3,6 +3,8 @@ import type { SseEventsView as View, StreamLearned } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
 import type { SseItem } from '../../shared/sse';
 import type { Command } from './api-client';
+import { Marked } from './hidden-marks';
+import { previewOf } from './hidden-text';
 import type { Asked } from './remask';
 import { KnownSecrets, maskMessage, SecretsHidden } from './secrets';
 import type { EntryText, StreamCovered } from './stream-remask';
@@ -347,7 +349,7 @@ const Item = memo(function Item({
   if (item.kind === 'comment') {
     return (
       <li className="sse-comment muted" data-testid="sse-comment">
-        Comment: {item.text}
+        Comment: <Marked text={item.text} />
       </li>
     );
   }
@@ -362,10 +364,18 @@ const Item = memo(function Item({
   return (
     <li className="sse-event" data-testid="sse-event">
       <div className="sse-meta">
-        <span className="sse-type">{item.type}</span>
-        {item.id !== undefined && <span className="muted">id {item.id}</span>}
+        <span className="sse-type">
+          <Marked text={item.type} />
+        </span>
+        {item.id !== undefined && (
+          <span className="muted">
+            id <Marked text={item.id} />
+          </span>
+        )}
       </div>
-      <pre className="sse-data">{long && !all ? `${item.data.slice(0, PREVIEW_CHARS)}…` : item.data}</pre>
+      <pre className="sse-data">
+        <Marked text={long && !all ? `${previewOf(item.data, PREVIEW_CHARS)}…` : item.data} />
+      </pre>
       {long && (
         <button type="button" className="link" onClick={() => setAll((a) => !a)}>
           {all ? 'Show less' : `Show all ${item.data.length.toLocaleString()} characters`}
