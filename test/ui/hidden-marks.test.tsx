@@ -56,6 +56,9 @@ describe('the marks for hidden characters', () => {
     // A carriage return alone, a second U+FE0F, two joins in a row, a join after a skin tone with
     // no emoji before it: marked.
     expect(plainMarked('a\rb')).toBe('a[U+000D]b');
+    // A keycap's U+FE0F is its own; before the keycap mark after a letter, it isn't.
+    expect(plainMarked('1\ufe0f\u20e3 #\ufe0f\u20e3')).toBe('1\ufe0f\u20e3 #\ufe0f\u20e3');
+    expect(plainMarked('a\ufe0f\u20e3 1\ufe0f')).toBe('a[U+FE0F]\u20e3 1[U+FE0F]');
     expect(plainMarked('\u2764\ufe0f\ufe0f')).toBe('\u2764\ufe0f[U+FE0F]');
     expect(plainMarked('\u{1F468}\u200d\u200d\u{1F469}')).toBe('\u{1F468}[U+200D][U+200D]\u{1F469}');
     expect(plainMarked('a\u{1F3FD}\u200d\u2764')).toBe('a\u{1F3FD}[U+200D]\u2764');

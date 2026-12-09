@@ -668,7 +668,7 @@ describe('reading a client-error event', () => {
     // A % in the path, or in a port, is no part of the name.
     expect(at('http://a.test/p%20q')).toBe('a.test');
     expect(at('/p', [['Host', 'a.test:%41']])).toBe('a.test:%41');
-    // A port outside ASCII can't pass for a name: kept as it is.
+    // Characters outside ASCII in a port are shown as U+FFFD, so a port can't hold a name.
     expect(at('/p', [['Host', 'a.test:\u00e9']])).toBe('a.test:\uFFFD');
     expect(at('/p', [['Host', 'x:g\u043e\u043egle.com']])).toBe('x:g\uFFFD\uFFFDgle.com');
     // After an IPv6 address's brackets, only a port.
