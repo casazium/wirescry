@@ -384,7 +384,7 @@ describe('requests the proxy cannot read', () => {
     expect(seen.some((line) => line.includes('/plain-port-e1'))).toBe(false);
   });
 
-  it('still tunnels and sends on with a port of digits, a leading zero included', async () => {
+  it('still tunnels and sends on with a port of digits, a leading zero or space included', async () => {
     for (const [tunnel, p] of [
       [`localhost:${upstreamPort}`, '/tun-port-digits'],
       [`localhost:0${upstreamPort}`, '/tun-port-zero'],
@@ -400,6 +400,11 @@ describe('requests the proxy cannot read', () => {
       `GET /plain-port-digits HTTP/1.1\r\nHost: localhost:${upstreamPort}\r\n\r\n`,
     ]);
     expect(answer).toContain('ok /plain-port-digits');
+    // A space after the colon, which Mockttp always skipped: the port is still its digits.
+    const spaced = await rawExchange(backend.proxyPort, [
+      `GET /plain-port-space HTTP/1.1\r\nHost: localhost: ${upstreamPort}\r\n\r\n`,
+    ]);
+    expect(spaced).toContain('ok /plain-port-space');
   });
 
   it("doesn't mark a bad Host inside a tunnel to a host name: the request goes to the tunnel's host", async () => {

@@ -766,9 +766,10 @@ export const URL_EDITS = [
     find: '    const port = portString\n        ? parseInt(portString, 10)\n',
     replace:
       `    // ${STRICT_PORT_MARKER}: parseInt read "8e1" as 8 and "80\\evil" as 80, so a port\n` +
-      "    // that isn't one sent the request to another. Anything but ASCII digits is no port.\n" +
+      "    // that isn't one sent the request to another. Anything but ASCII digits, after the space\n" +
+      '    // parseInt skips ("x.test: 80"), is no port.\n' +
       '    const port = portString\n' +
-      '        ? (/^[0-9]+$/.test(portString) ? parseInt(portString, 10) : NaN)\n',
+      '        ? (/^\\s*[0-9]+$/.test(portString) ? parseInt(portString, 10) : NaN)\n',
   },
 ];
 
