@@ -30,13 +30,16 @@ type Client = Awaited<ReturnType<typeof apiClient>>;
 
 /**
  * Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back.
- * With `stopOnAnswer`, writes nothing more once anything has come back.
+ * With `stopOnAnswer`, writes nothing more once anything has come back. The connection is closed
+ * after `closeAfterMs` if the proxy hasn't closed it by then: long enough for an answer the proxy
+ * closes after, on a busy machine, where a test waits on that answer.
  */
 function rawExchange(
   port: number,
   chunks: (string | Buffer)[],
   gapMs = 150,
   stopOnAnswer = false,
+  closeAfterMs = 2000,
 ): Promise<string> {
   return new Promise((resolve) => {
     let answer = '';
@@ -51,7 +54,7 @@ function rawExchange(
     socket.on('data', (data: string) => (answer += data));
     socket.on('error', () => undefined);
     socket.on('close', () => resolve(answer));
-    setTimeout(() => socket.destroy(), 2000);
+    setTimeout(() => socket.destroy(), closeAfterMs);
   });
 }
 
@@ -173,9 +176,16 @@ describe('requests the proxy cannot read', () => {
 
   it('shows headers too large as 431, keeping only the first 16 KB of them', async () => {
     const big = 'a'.repeat(40_000);
-    const answer = await rawExchange(backend.proxyPort, [
-      `GET http://${target()}/too-big HTTP/1.1\r\nHost: ${target()}\r\nX-Small: 1\r\nCookie: ${big}\r\n\r\n`,
-    ]);
+    // Node answers 431 and closes the connection: waited for, however busy the machine.
+    const answer = await rawExchange(
+      backend.proxyPort,
+      [
+        `GET http://${target()}/too-big HTTP/1.1\r\nHost: ${target()}\r\nX-Small: 1\r\nCookie: ${big}\r\n\r\n`,
+      ],
+      150,
+      false,
+      10_000,
+    );
     expect(answer).toMatch(/^HTTP\/1\.1 431/);
     const row = await invalidAt('/too-big');
     expect(row.status).toBe(431);
@@ -1309,7 +1319,13 @@ describe('requests the proxy cannot read', () => {
 
     it('shows headers too large as 431 when they came in two reads', async () => {
       const head = bigHead('/split-big-two');
-      const answer = await rawExchange(backend.proxyPort, [head.slice(0, 10_000), head.slice(10_000)], 50);
+      const answer = await rawExchange(
+        backend.proxyPort,
+        [head.slice(0, 10_000), head.slice(10_000)],
+        50,
+        false,
+        10_000,
+      );
       expect(answer).toMatch(/^HTTP\/1\.1 431/);
       const row = await invalidAt('/split-big-two');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
