@@ -973,6 +973,31 @@ describe('an invalid request elsewhere in Wirescry', () => {
     // A target without its slash, which Mockttp adds.
     expect(sent('secret', 'x\u00ad.test')?.path).toBe('/secret');
 
+    // A Host with a character that ends a URL's host: Mockttp joins it into the URL as it is, which
+    // would read as another host and a path never sent (x.test, /evil/secret). No host to show.
+    for (const host of [
+      'x.test\\evil',
+      'x\u00ad.test\\evil',
+      'x.test\\evil:8080',
+      'x.test/evil',
+      'u@x.test',
+      'x.test?q',
+      'x.test#f',
+    ]) {
+      expect(sent('/secret', host), host).toBeUndefined();
+    }
+    // Nor as the Host of a URL whose own host is refused.
+    expect(sent('http://%67oogle.com/secret', 'x.test\\evil')).toBeUndefined();
+    // An ordinary Host, in any case: as before.
+    expect(sent('/secret', 'A.TEST:8080')).toMatchObject({ host: 'a.test:8080', path: '/secret' });
+    // A URL the client sent with a backslash is read as a browser reads it: the backslash ends the host.
+    expect(sent('http://a\\b.test/secret', 'h.test')).toMatchObject({ host: 'a', path: '/b.test/secret' });
+    // Inside a tunnel, the URL is built from the tunnel's host, whatever the Host says.
+    expect(sent('/secret', 'x.test\\evil', { servername: 'tun.test' })).toMatchObject({
+      host: 'tun.test',
+      path: '/secret',
+    });
+
     // An absolute URL whose own host is refused, with a Host naming another: that host, path /.
     for (const target of [
       'http://%67oogle.com/secret',

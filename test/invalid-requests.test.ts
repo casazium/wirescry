@@ -231,6 +231,17 @@ describe('requests the proxy cannot read', () => {
       'GET http://real.test/ho-secret HTTP/1.1\r\nHost: other.test:abc\r\nBad Header: x\r\n\r\n',
     ]);
     expect(await invalidAt('/ho-secret')).toMatchObject({ host: 'real.test', path: '/ho-secret' });
+    // A Host with a backslash: Mockttp joins it into its URL, which read as x.test with the path
+    // /evil/ho-backslash. No host to show, so no row.
+    await rawExchange(backend.proxyPort, [
+      'GET /ho-backslash HTTP/1.1\r\nHost: x.test\\evil\r\nBad Header: x\r\n\r\n',
+    ]);
+    await rawExchange(backend.proxyPort, [
+      `GET /ho-after-backslash HTTP/1.1\r\nHost: ${target()}\r\nBad Header: x\r\n\r\n`,
+    ]);
+    await invalidAt('/ho-after-backslash');
+    expect(rowsFor('/evil')).toEqual([]);
+    expect(rowsFor('/ho-backslash')).toEqual([]);
     // An absolute URL whose own host is refused (a % escape), with that Host: the Host header's
     // host, and path /, so the row doesn't read as other.test/secret.
     await rawExchange(backend.proxyPort, [

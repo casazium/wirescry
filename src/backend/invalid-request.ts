@@ -53,13 +53,13 @@ const header = (headers: Header[], name: string): string | undefined =>
 const IPV6_LITERAL_FORM = /^[0-9a-fA-F.]*:[0-9a-fA-F:.]*(%.+)?$/;
 
 /**
- * Whether Mockttp built `url` from the request's destination and path, as it does for a request
+ * The host, if Mockttp built `url` from the request's destination and path, as it does for a request
  * sent with a path: its host is the destination written Mockttp's way (in brackets if it could be
  * IPv6, without the scheme's default port), and the rest is the path as sent.
  */
-function builtByMockttp(url: string, request: ClientErrorEvent['request']): boolean {
+function builtByMockttp(url: string, request: ClientErrorEvent['request']): string | undefined {
   const { destination, protocol, path } = request;
-  if (!destination || typeof path !== 'string') return false;
+  if (!destination || typeof path !== 'string') return undefined;
   // (Any other port or scheme, or a name already in brackets, can't match: the path is then /.)
   // Inside a tunnel the destination is the tunnel's, and a URL sent naming that host matches too:
   // the row is then the one a request sent with a path gives there.
@@ -67,7 +67,8 @@ function builtByMockttp(url: string, request: ClientErrorEvent['request']): bool
     ? `[${destination.hostname}]`
     : destination.hostname;
   const port = destination.port === (protocol === 'https' ? 443 : 80) ? '' : `:${destination.port}`;
-  return url === `${protocol}://${name}${port}${path.startsWith('/') ? '' : '/'}${path}`;
+  const host = `${name}${port}`;
+  return url === `${protocol}://${host}${path.startsWith('/') ? '' : '/'}${path}` ? host : undefined;
 }
 
 /** The raw headers as text pairs, cleaned, keeping at most MAX_HEADER_BYTES. */
@@ -94,7 +95,7 @@ function usableHost(host: string | undefined): string | undefined {
   // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
   // so a bidi control there could make the row show another host), or a URL's other parts: not a
   // host. The Host header's own value, cleaned, is tried next.
-  if (!host || host.length > MAX_HOST || /[\s/?#@]/.test(host) || HIDDEN.test(host)) return undefined;
+  if (!host || host.length > MAX_HOST || /[\s/\\?#@]/.test(host) || HIDDEN.test(host)) return undefined;
   // The name, and the port after its last colon (after the brackets of an IPv6 address).
   const colon = host.startsWith('[') ? host.indexOf(']') + 1 : host.lastIndexOf(':');
   // No name before the port (":80", as Mockttp gives for http:///p): no host.
@@ -171,15 +172,21 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     }
   }
   const destination = request.destination;
-  const urlHost = usableHost(absolute?.host) ?? usableHost(unparsed?.host);
+  // Mockttp joins a Host header into the URL it builds as it is, so one with a character that ends
+  // a URL's host ("u@x.test", or a backslash) would read as another host and an invented path: such
+  // a URL says nothing, and is no URL Mockttp built from a host.
+  const builtHost = builtByMockttp(rawUrl, request);
+  const built = builtHost !== undefined && !/[\\/?#@]/.test(builtHost);
+  const urlHost =
+    builtHost !== undefined && !built
+      ? undefined
+      : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
   // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
   // its path would read as a path on that host: the path is /. Unless Mockttp built the URL itself
   // from the Host header, for a request sent with a path: the row's host is then that header's (the
   // destination's, the URL's, is as unusable).
   const pathFromOtherHost =
-    urlHost === undefined &&
-    (absolute !== undefined || unparsed !== undefined) &&
-    !builtByMockttp(rawUrl, request);
+    urlHost === undefined && (absolute !== undefined || unparsed !== undefined) && builtHost === undefined;
   const host =
     urlHost ??
     usableHost(header(headers, 'host')) ??
