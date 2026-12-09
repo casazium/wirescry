@@ -40,14 +40,29 @@ export function hiddenParts(text: string): ({ text: string } | { hidden: string;
   return parts;
 }
 
+/** Whether the character at `at` in `text` is marked there: some hidden ones are left alone in context. */
+function markedAt(text: string, at: number): boolean {
+  // Enough on each side for MARKED's look-arounds: an emoji, a skin tone or U+FE0F, then the
+  // character, then what follows it.
+  const from = Math.max(0, at - 6);
+  return hiddenParts(text.slice(from, at + 4)).some((part) => 'hidden' in part && part.at === at - from);
+}
+
 /**
- * The first `max` UTF-16 units of `text`, never ending in half of a character past U+FFFF: a lone
- * half is a hidden character of its own, and would show as a mark that isn't in the text.
+ * The first `max` UTF-16 units of `text`, or a little less, so the cut doesn't make a mark the
+ * whole text hasn't: never half of a character past U+FFFF (a lone half is a hidden character of
+ * its own), and never ending in a character the marks leave alone only for what follows it (the CR
+ * of a CRLF, the U+200D between two emoji, a keycap's U+FE0F).
  */
 export function previewOf(text: string, max: number): string {
   if (text.length <= max) return text;
-  const code = text.charCodeAt(max - 1);
-  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end--;
+  // Back past a character the cut would mark, though the whole text doesn't: a CR before an LF,
+  // a U+200D between two emoji, a keycap's U+FE0F.
+  while (end > 0 && markedAt(text.slice(0, end), end - 1) && !markedAt(text, end - 1)) end--;
+  return text.slice(0, end);
 }
 
 /** `text` with each hidden character as [U+XXXX]: for titles and other places that are text only. */

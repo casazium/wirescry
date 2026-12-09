@@ -30,6 +30,8 @@ export const PROXY_REFUSAL_MARKER: string;
 export const WHOLE_HEAD_MARKER: string;
 /** Marks the part that reads a refused request's first line one byte to a character (UTILS_TARGET). */
 export const REQUEST_LINE_MARKER: string;
+/** Marks the part that keeps a refused request's URL when its Host has no valid port (UTILS_TARGET). */
+export const HOST_PORT_MARKER: string;
 /** The code SERVER_EDITS inserts to keep request heads' chunks. */
 export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */

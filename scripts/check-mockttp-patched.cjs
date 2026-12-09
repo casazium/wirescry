@@ -23,6 +23,7 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/util/request-utils.js': [
     'Wirescry patch: HTTP/2 per-connection headers',
     'Wirescry patch: request line as latin1',
+    'Wirescry patch: URL despite a bad Host port',
   ],
   // LISTEN_MARKERS.
   'dist/server/mockttp-server.js': [

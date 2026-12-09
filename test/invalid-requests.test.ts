@@ -218,6 +218,12 @@ describe('requests the proxy cannot read', () => {
       host: 'x:g\ufffd\ufffdgle.com',
       path: '/ho-lookalike-port',
     });
+    // An absolute URL with that Host: its own host and path, not the Host header's host with the
+    // URL's path.
+    await rawExchange(backend.proxyPort, [
+      'GET http://real.test/ho-secret HTTP/1.1\r\nHost: other.test:abc\r\nBad Header: x\r\n\r\n',
+    ]);
+    expect(await invalidAt('/ho-secret')).toMatchObject({ host: 'real.test', path: '/ho-secret' });
     // A good port: the path as before, from the URL.
     await rawExchange(backend.proxyPort, [
       'GET /ho-good-port HTTP/1.1\r\nHost: example.com:8080\r\nBad Header: x\r\n\r\n',
