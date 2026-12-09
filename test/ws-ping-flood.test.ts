@@ -11,10 +11,10 @@
  * gone; so the cut tests first fill the way to it (how much that takes varies by OS), and the
  * cut comes at the 61st ping after that.
  *
- * The steady pings come 5 at a time every 5 ms, so no read holds more than 60 (ws cuts that at
- * once, reading or not; the last test) unless 13 turns run together. That relies on the proxy
- * running in this process, as it does: each timer turn is followed by a poll that reads what
- * came.
+ * The steady pings come 5 at a time every 5 ms. ws cuts a connection when one read holds more
+ * than 60 (reading or not; the last test), so toward a peer that reads, the pings wait for answers
+ * whenever 30 are unanswered: on a busy computer, the proxy and the server can fall behind and
+ * read many turns' pings at once.
  *
  * Not covered here, and not this advisory: Mockttp's pipe passes frames on without regard to
  * whether the other side reads, so a peer that stops reading while the other sends (messages,
@@ -99,6 +99,49 @@ function pingSteadily(ws: WebSocket, ms: number): Promise<{ cut: boolean; pings:
   });
 }
 
+/** At most this many pings unanswered while pinging a peer that reads: well under ws's 60. */
+const MAX_UNANSWERED = 30;
+
+/**
+ * Pings 5 at a time every 5 ms for `ms`, as pingSteadily does, but never with more than
+ * MAX_UNANSWERED unanswered: not yet answered by Wirescry's pong, or not yet come to the server
+ * (`arrived`, when there is one). However slow the computer, then, no read by Wirescry or the
+ * server can hold 60 pings, the most ws answers in one read before it cuts the connection.
+ */
+function pingWhileAnswered(
+  ws: WebSocket,
+  ms: number,
+  arrived: () => number = () => Infinity,
+): Promise<{ cut: boolean; pings: number }> {
+  const stopAt = Date.now() + ms;
+  const answered = new Set<number>();
+  ws.on('pong', (data: Buffer) => {
+    if (data.length === 4) answered.add(data.readUInt32BE(0));
+  });
+  return new Promise((resolve) => {
+    let sent = 0;
+    let pings = 0;
+    let done = false;
+    const finish = (cut: boolean) => {
+      if (done) return;
+      done = true;
+      resolve({ cut, pings });
+    };
+    ws.once('close', () => finish(true));
+    const turn = () => {
+      if (done) return;
+      if (Date.now() > stopAt) return finish(false);
+      for (let i = 0; i < 5 && sent - Math.min(answered.size, arrived()) < MAX_UNANSWERED; i++) {
+        const data = Buffer.alloc(4);
+        data.writeUInt32BE(sent++);
+        ws.ping(data, undefined, (err) => (err ? finish(true) : pings++));
+      }
+      setTimeout(turn, 5);
+    };
+    turn();
+  });
+}
+
 describe('a WebSocket peer that floods pings', () => {
   let dataDir: string;
   let backend: RunningBackend;
@@ -165,8 +208,10 @@ describe('a WebSocket peer that floods pings', () => {
       client.on('error', () => {});
       let pongs = 0;
       client.on('pong', () => pongs++);
-      const result = await pingSteadily(client, 2_000);
+      const result = await pingWhileAnswered(client, 2_000, () => serverPings);
       expect(result.cut).toBe(false);
+      // More than ws lets wait unanswered: so had Wirescry not answered them, it would have cut.
+      expect(result.pings).toBeGreaterThan(60);
       await expect
         .poll(() => serverPings === result.pings && pongs >= result.pings, { timeout: 10_000 })
         .toBe(true);
@@ -223,8 +268,9 @@ describe('a WebSocket peer that floods pings', () => {
     client.on('pong', () => pongs++);
     try {
       await opened(client);
-      const result = await pingSteadily(client, 2_000);
+      const result = await pingWhileAnswered(client, 2_000);
       expect(result.cut).toBe(false);
+      expect(result.pings).toBeGreaterThan(60);
       await expect.poll(() => pongs >= result.pings, { timeout: 10_000 }).toBe(true);
       expect(client.readyState).toBe(WebSocket.OPEN);
     } finally {
