@@ -430,7 +430,9 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     const { ws } = await connect('/tiny', { onMessage: () => count++ });
     ws.pause();
     const stalled = await settled(() => written);
-    expect(stalled).toBeLessThan(TINY / 2);
+    // The kernel takes a varying share of such small frames (170,000 to 770,000 of them seen on a
+    // Mac); counted by bytes alone, or not held back at all, every one is written.
+    expect(stalled).toBeLessThan(TINY * 0.9);
     ws.resume();
     await expect.poll(() => count, { timeout: 60_000 }).toBe(TINY);
     ws.close();
