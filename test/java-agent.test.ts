@@ -601,7 +601,10 @@ describe.skipIf(!buildJava)('the Java agent', () => {
 
         it('starts nothing for attach arguments without a good id', async () => {
           const agent = await agentFolder();
-          const r = probe(java, 8000);
+          // Outlives the test by far (afterEach ends it). It used to run for 8 s; on a busy machine
+          // the test's six attaches took longer, and an attach that reaches a program as it exits
+          // fails with "Premature EOF".
+          const r = probe(java, 120_000);
           await started(r);
           // A dot would make a writable file name; the others can't name a file at all.
           for (const args of ['id=bad.id', 'id=../x', 'id=', 'nonsense', 'id=a,id=b']) {
@@ -622,7 +625,13 @@ describe.skipIf(!buildJava)('the Java agent', () => {
           const id = newId();
           expectAttached(['load', String(r.child.pid), agent.stub, `id=${id}`]);
           await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ id, enabled: true });
-        });
+          // Every attach above reached a program that was still running.
+          expect({ exitCode: r.child.exitCode, signal: r.child.signalCode }, r.stdout()).toEqual({
+            exitCode: null,
+            signal: null,
+          });
+          expect(r.stdout()).toBe(`started${os.EOL}`);
+        }, 60_000);
       });
     });
   }
