@@ -84,6 +84,189 @@ describe('WebSocketStore', () => {
     expect(store.bytes).toBe(0);
     expect(store.get('a')).toEqual({ messages: [], dropped: 0, total: 0 });
   });
+
+  it('keeps numbering, reading and picking right long after the budget is passed', () => {
+    // 4 bytes each within 100: 25 kept. Thousands dropped, past where dropped ones are removed.
+    const store = new WebSocketStore({ maxTotalBytes: 100 });
+    for (let i = 0; i < 5000; i++) store.add('a', msg(String(i).padStart(4, '0')));
+    expect(store.bytes).toBe(100);
+    expect(store.count('a')).toBe(5000);
+    const all = store.get('a');
+    expect(all).toMatchObject({ dropped: 4975, total: 5000 });
+    expect(all.messages.map((m) => Buffer.from(m.base64, 'base64').toString())).toEqual(
+      Array.from({ length: 25 }, (_, i) => String(4975 + i)),
+    );
+    expect(store.get('a', 4990).messages.map((m) => m.index)).toEqual([
+      4991, 4992, 4993, 4994, 4995, 4996, 4997, 4998, 4999,
+    ]);
+    expect(store.get('a', 4980, 3).messages.map((m) => m.index)).toEqual([4981, 4982, 4983]);
+    // Asked from before the first kept: from the first kept.
+    expect(store.get('a', 10, 2).messages.map((m) => m.index)).toEqual([4975, 4976]);
+    expect(store.get('a', 4999).messages).toEqual([]);
+    expect(store.pick('a', [0, 4974, 4975, 4999, 5000]).messages.map((m) => m.index)).toEqual([4975, 4999]);
+  });
+
+  it('removes dropped messages, rather than only moving past them', () => {
+    const store = new WebSocketStore({ maxTotalBytes: 100 });
+    for (let i = 0; i < 20_000; i++) {
+      store.add('a', msg('abcd'));
+      // 25 kept; dropped ones are removed once there are 1,024 of them and they're half or more.
+      expect(store.held('a')).toBeLessThanOrEqual(25 + 1024);
+    }
+    expect(store.get('a').messages).toHaveLength(25);
+    store.delete('a');
+    expect(store.held('a')).toBe(0);
+  });
+
+  it('reads odd arguments as filtering by index did', () => {
+    const store = new WebSocketStore({ maxTotalBytes: 8 });
+    for (const t of ['m0', 'm1', 'm2', 'm3', 'm4', 'm5']) store.add('a', msg(t)); // m0 and m1 dropped.
+    const indices = (after?: number, limit?: number) =>
+      store.get('a', after, limit).messages.map((m) => m.index);
+    expect(indices(2.5)).toEqual([3, 4, 5]);
+    expect(indices(-0.5)).toEqual([2, 3, 4, 5]);
+    expect(indices(Number.NaN)).toEqual([]);
+    expect(indices(Number.NaN, -1)).toEqual([]);
+    expect(indices(Number.POSITIVE_INFINITY)).toEqual([]);
+    expect(indices(Number.NEGATIVE_INFINITY)).toEqual([2, 3, 4, 5]);
+    expect(indices(-1, 0)).toEqual([]);
+    expect(indices(-1, -1)).toEqual([2, 3, 4]);
+    expect(indices(-1, 2.5)).toEqual([2, 3]);
+    expect(indices(2.5, 1.5)).toEqual([3]);
+  });
+
+  it('drops a deleted connection from the budget, and leaves a new one of the same id alone', () => {
+    const store = new WebSocketStore({ maxTotalBytes: 12 });
+    for (let i = 0; i < 2000; i++) store.add('a', msg('aaaa'));
+    store.delete('a');
+    expect(store.bytes).toBe(0);
+    store.add('a', msg('new1'));
+    store.add('b', msg('bbbb'));
+    store.add('a', msg('new2'));
+    // The old 'a' messages still listed oldest-first mustn't count against the new 'a'.
+    expect(store.get('a')).toMatchObject({ dropped: 0, total: 2 });
+    store.add('b', msg('bbbb')); // 16 bytes: the new 'a's first goes.
+    expect(store.get('a')).toMatchObject({ dropped: 1, total: 2 });
+    expect(store.bytes).toBe(12);
+  });
+
+  it('matches a store that shifts its messages, over random adds, deletes and reads', () => {
+    // The plain way: each connection an array, the oldest shifted off.
+    class Model {
+      conns = new Map<
+        string,
+        { kept: Array<{ index: number; text: string }>; dropped: number; next: number }
+      >();
+      order: Array<{ id: string; m: { index: number; text: string } }> = [];
+      bytes = 0;
+      constructor(readonly max: number) {}
+      add(id: string, text: string) {
+        let c = this.conns.get(id);
+        if (!c) this.conns.set(id, (c = { kept: [], dropped: 0, next: 0 }));
+        const m = { index: c.next++, text };
+        c.kept.push(m);
+        this.order.push({ id, m });
+        this.bytes += text.length;
+        while (this.bytes > this.max && this.order.length > 0) {
+          const { id: oid, m: om } = this.order.shift()!;
+          const oc = this.conns.get(oid);
+          if (!oc || oc.kept[0] !== om) continue;
+          oc.kept.shift();
+          oc.dropped++;
+          this.bytes -= om.text.length;
+        }
+      }
+      delete(id: string) {
+        const c = this.conns.get(id);
+        if (!c) return;
+        for (const m of c.kept) this.bytes -= m.text.length;
+        this.conns.delete(id);
+      }
+      get(id: string, after: number, limit: number) {
+        const c = this.conns.get(id);
+        if (!c) return { messages: [] as Array<[number, string]>, dropped: 0, total: 0 };
+        const messages = c.kept
+          .filter((m) => m.index > after)
+          .slice(0, limit)
+          .map((m): [number, string] => [m.index, m.text]);
+        return { messages, dropped: c.dropped, total: c.next };
+      }
+      pick(id: string, indices: number[]) {
+        const c = this.conns.get(id);
+        if (!c) return { messages: [] as Array<[number, string]>, dropped: 0, total: 0 };
+        const messages = indices.flatMap((i): Array<[number, string]> => {
+          const m = c.kept.find((k) => k.index === i);
+          return m ? [[m.index, m.text]] : [];
+        });
+        return { messages, dropped: c.dropped, total: c.next };
+      }
+    }
+    // mulberry32: small, seeded and well mixed, so every choice below is independent of the others.
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+    };
+    const plain = (r: ReturnType<WebSocketStore['get']>) => ({
+      messages: r.messages.map((m): [number, string] => [
+        m.index,
+        Buffer.from(m.base64, 'base64').toString(),
+      ]),
+      dropped: r.dropped,
+      total: r.total,
+    });
+    const store = new WebSocketStore({ maxTotalBytes: 60 });
+    const model = new Model(60);
+    const ids = ['a', 'b', 'c'];
+    let compared = 0;
+    let mostDropped = 0;
+    for (let step = 0; step < 30_000; step++) {
+      const id = ids[rand(3)]!;
+      const op = rand(100);
+      if (op < 80) {
+        const text = 'x'.repeat(rand(9)) + step;
+        store.add(id, msg(text));
+        model.add(id, text);
+      } else if (op < 81) {
+        // Rarely, so a connection runs long enough to drop thousands.
+        if (rand(40) === 0) {
+          store.delete(id);
+          model.delete(id);
+        }
+      } else if (op < 93) {
+        const total = model.conns.get(id)?.next ?? 0;
+        const after = [-1, rand(total + 2) - 1, total - 1 - rand(5), rand(total + 1) + 0.5][rand(4)]!;
+        const limit = [500, rand(6), Number.MAX_SAFE_INTEGER][rand(3)]!;
+        expect(plain(store.get(id, after, limit))).toEqual(model.get(id, after, limit));
+        compared++;
+      } else {
+        const total = model.conns.get(id)?.next ?? 0;
+        const indices = Array.from({ length: rand(6) }, () => rand(total + 3) - 1);
+        expect(plain(store.pick(id, indices))).toEqual(model.pick(id, indices));
+        compared++;
+      }
+      expect(store.bytes).toBe(model.bytes);
+      mostDropped = Math.max(mostDropped, model.conns.get(id)?.dropped ?? 0);
+    }
+    // Enough dropped from one connection that dropped messages were removed in one go, often.
+    expect(mostDropped).toBeGreaterThan(3000);
+    expect(compared).toBeGreaterThan(5000);
+  });
+
+  it('adds messages quickly once the budget is full', () => {
+    // 210 MB in 300-byte messages: about 220,000 kept at a time, and enough dropped that they're
+    // removed in one go at least once. Dropping the oldest by shifting took tens of seconds here;
+    // it now takes a fraction of a second.
+    const store = new WebSocketStore();
+    const content = Buffer.alloc(300, 0x61);
+    const start = performance.now();
+    for (let i = 0; i < 700_000; i++) store.add('a', { fromClient: false, content, isBinary: true, time: i });
+    expect(performance.now() - start).toBeLessThan(3000);
+    expect(store.held('a')).toBeLessThan(700_000);
+    expect(store.get('a', 699_997).messages.map((m) => m.index)).toEqual([699_998, 699_999]);
+  });
 });
 
 describe('WebSocket messages through the proxy', () => {
