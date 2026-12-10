@@ -159,6 +159,44 @@ export const REQUEST_BODY_SHARE = 3_000;
 
 /** The longest value kept (see `distinctive`). */
 const MAX_KNOWN_LENGTH = 4096;
+/**
+ * How far back a cut end's last run is read with its escapes undone (`cutTail`): a value's
+ * longest with every character escaped once, `%E2%82%AC` being the longest escape of one UTF-16
+ * unit (a value escaped twice over, every character, may be longer: such a start is missed).
+ */
+export const CUT_END_LONG = 9 * MAX_KNOWN_LENGTH;
+
+/**
+ * Where a cut end's last run stops, reading back: whitespace (as `\s` reads it), a quote or an
+ * angle bracket.
+ */
+export function cutStop(c: number): boolean {
+  return (
+    (c >= 0x09 && c <= 0x0d) ||
+    c === 0x20 ||
+    c === 0x22 ||
+    c === 0x27 ||
+    c === 0x3c ||
+    c === 0x3e ||
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
+/** Where a cut end's last run starts: back to a stop (`cutStop`), at most `most` characters. */
+export function cutRunStart(text: string, most: number): number {
+  let start = text.length;
+  while (start > 0 && text.length - start < most && !cutStop(text.charCodeAt(start - 1))) start--;
+  return start;
+}
+
 /** At most this many known values, and this many sharing one longest run. */
 const MAX_KNOWN = 10_000;
 const MAX_PER_RUN = 8;
@@ -443,36 +481,34 @@ export class KnownValues implements ValueSink {
   /**
    * At the end of a body that was cut off, the tail that begins a known value (or is one): 8+
    * characters of it in the text's last run, which may be that value cut short. The run is read
-   * back to whitespace, a quote or an angle bracket, and no further than 4,096 characters, so a
-   * value with a space is caught only if the cut falls in its first word. The run is also read
-   * percent-decoded and with JSON's escapes undone (`decodedTails`), so a start written `%2F` or
-   * `\/` counts too; read so, it's taken whole (a value with `%20` for a space is caught past its
-   * first word). Each candidate is compared from the tail's end back, where values that share a
-   * start (tokens from one issuer) differ.
+   * back to whitespace, a quote or an angle bracket (`cutStop`), and as written no further than
+   * 4,096 characters, so a value with a space is caught only if the cut falls in its first word.
+   * The run is also read with its escapes undone (`decodedTails`): percent-decoded, with JSON's
+   * escapes undone, and both, in either order; in a form body (`form`), also with `+` as a space.
+   * Read so, the run goes back up to CUT_END_LONG characters (a value's longest, every character
+   * escaped once), and a start in its last 4,096 decoded characters counts, taken whole (a value
+   * with `%20` for a space is caught past its first word). Each candidate is compared from the
+   * tail's end back, where values that share a start (tokens from one issuer) differ.
    */
-  cutTail(text: string): Span[] {
+  cutTail(text: string, options: { form?: boolean } = {}): Span[] {
     if (text.length < 8) return [];
-    let runStart = text.length;
-    while (
-      runStart > 0 &&
-      text.length - runStart < MAX_KNOWN_LENGTH &&
-      !/[\s"'<>]/.test(text[runStart - 1]!)
-    ) {
-      runStart--;
-    }
+    const longStart = cutRunStart(text, CUT_END_LONG);
+    const runStart = Math.max(longStart, text.length - MAX_KNOWN_LENGTH);
     // The earliest start found in any set and any view: the longest tail hidden.
     let best: Span | undefined;
     const consider = (found: Span | undefined): void => {
       if (found && (!best || found.start < best.start)) best = found;
     };
     for (const set of this.chain()) consider(set.cutTailOwn(text, runStart));
-    // The run percent-decoded, or with JSON's escapes undone: each read as a whole, back to where
-    // the raw run starts.
-    for (const { decoded, rawAt } of decodedTails(text.slice(runStart))) {
+    // The run with its escapes undone: each view read back to where the raw run starts, and
+    // searched over its last MAX_KNOWN_LENGTH characters (no value is longer), so the search costs
+    // what it does in a run as written.
+    for (const { decoded, rawAt } of decodedTails(text.slice(longStart), options.form === true)) {
+      const from = Math.max(0, decoded.length - MAX_KNOWN_LENGTH);
       for (const set of this.chain()) {
-        const found = set.cutTailOwn(decoded, 0);
+        const found = set.cutTailOwn(decoded, from);
         if (found)
-          consider({ start: runStart + rawAt(found.start, false), end: text.length, kind: 'known value' });
+          consider({ start: longStart + rawAt(found.start, false), end: text.length, kind: 'known value' });
       }
     }
     return best ? [best] : [];
@@ -489,7 +525,13 @@ export class KnownValues implements ValueSink {
     for (let start = runStart; start <= text.length - 8; start++) {
       const tail = text.length - start;
       for (const value of this.headIndex.get(text.slice(start, start + 8)) ?? []) {
-        if (value.length < tail) continue;
+        // Each candidate costs a lookup, even one too short: a start shared by thousands of values,
+        // repeated through the run, would otherwise cost nothing it's charged for.
+        budget--;
+        if (value.length < tail) {
+          if (budget < 0) return { start, end: text.length, kind: 'known value' };
+          continue;
+        }
         // The first eight match already.
         let i = tail - 1;
         while (i >= 8 && text.charCodeAt(start + i) === value.charCodeAt(i)) i--;
@@ -686,27 +728,74 @@ export function cutUtf8(bytes: ArrayLike<number>): number {
   return 0;
 }
 
+/** A view of a cut end's last run: the text read, with a map from an index in it back to the run. */
+interface TailView {
+  decoded: string;
+  rawAt: (i: number, up: boolean) => number;
+}
+
+/**
+ * A cut end read percent-decoded (and `+` as a space, if asked), the escape the cut fell in left
+ * out: `%`, `%2`, the first bytes of a character written as escapes (`%C3`). The trailing escapes
+ * are found walking back from the end, so a long run of them before a last plain character costs
+ * no more than its length.
+ */
+function percentTail(run: string, plusIsSpace: boolean): TailView {
+  let kept = run.replace(/%[0-9A-Fa-f]?$/, '');
+  // The last escapes' bytes, up to 3 (all `cutUtf8` reads).
+  const bytes: number[] = [];
+  for (let k = kept.length; k >= 3 && bytes.length < 3 && kept[k - 3] === '%'; k -= 3) {
+    const hex = kept.slice(k - 2, k);
+    if (!/^[0-9A-Fa-f]{2}$/.test(hex)) break;
+    bytes.unshift(parseInt(hex, 16));
+  }
+  kept = kept.slice(0, kept.length - 3 * cutUtf8(bytes));
+  return decodeWithMap(kept, plusIsSpace);
+}
+
+/** A view read again: from the second view's text, back through the first view to the run. */
+function composed(first: TailView, second: TailView): TailView {
+  return {
+    decoded: second.decoded,
+    rawAt: (i, up) => first.rawAt(second.rawAt(i, up), up),
+  };
+}
+
 /**
  * The last run of a cut body, read with its escapes undone, for `cutTail`: percent-decoded if it
- * has a `%`, and with JSON's escapes undone if it has a backslash (each on its own, not one after
- * the other). An escape the cut fell in is left out: `%`, `%2`, the first bytes of a character
- * written as escapes (`%C3`), `\`, `\u00`. Each with a map back to the run.
+ * has a `%`, with JSON's escapes undone if it has a backslash, and with both undone, in each order,
+ * when the first leaves the other kind (`%5C%2F` is `\/`; `\u0025` is `%`). In a form body
+ * (`form`), a `+` is a space: in a view of its own (the plain percent view still reads it as
+ * written, as a client sending base64 raw writes it) and in both views with both undone. An escape
+ * the cut fell in is left out: `%`, `%2`, the first bytes of a character written as escapes
+ * (`%C3`), `\`, `\u00`. Each with a map back to the run; no view is given twice, nor one that is
+ * the run as written.
  */
-function decodedTails(run: string): Array<{ decoded: string; rawAt: (i: number, up: boolean) => number }> {
-  const views: Array<{ decoded: string; rawAt: (i: number, up: boolean) => number }> = [];
-  if (run.includes('%')) {
-    let kept = run.replace(/%[0-9A-Fa-f]?$/, '');
-    const escapes = /(?:%[0-9A-Fa-f]{2})+$/.exec(kept);
-    if (escapes) {
-      const bytes = escapes[0].match(/[0-9A-Fa-f]{2}/g)!.map((hex) => parseInt(hex, 16));
-      kept = kept.slice(0, kept.length - 3 * cutUtf8(bytes));
-    }
-    const view = decodeWithMap(kept);
-    if (view.decoded !== run) views.push(view);
-  }
+function decodedTails(run: string, form = false): TailView[] {
+  const views: TailView[] = [];
+  const seen = new Set<string>([run]);
+  const keep = (view: TailView): void => {
+    if (seen.has(view.decoded)) return;
+    seen.add(view.decoded);
+    views.push(view);
+  };
+  const plus = form && run.includes('+');
+  const hasPercent = run.includes('%');
+  const asWritten = hasPercent ? percentTail(run, false) : undefined;
+  const spaced = plus ? percentTail(run, true) : undefined;
+  if (asWritten) keep(asWritten);
+  if (spaced) keep(spaced);
   if (run.includes('\\')) {
-    const view = undoEscapes(run, true);
-    if (view.decoded !== run) views.push(view);
+    const json = undoEscapes(run, true);
+    keep(json);
+    // JSON's escapes, then percent: `\/` and `%2B` in one value, or a `%` written `\u0025`.
+    if (json.decoded.includes('%') || (plus && json.decoded.includes('+')))
+      keep(composed(json, percentTail(json.decoded, plus)));
+  }
+  if (hasPercent) {
+    // Percent, then JSON's escapes: JSON in a form field (`%5C%2F` for `\/`).
+    const percent = (plus ? spaced : asWritten)!;
+    if (percent.decoded.includes('\\')) keep(composed(percent, undoEscapes(percent.decoded, true)));
   }
   return views;
 }
@@ -2450,12 +2539,21 @@ export function secretInBytes(
     if (found.some((s) => !covered(from[s.start]!, from[s.end - 1]! + 1))) return true;
   }
   if (known.empty) return false;
-  if (options.cut && startsAtCutEnd(bytes, known).some(([start, end]) => !covered(start, end))) return true;
+  const form = bodyKind(options.type) === 'form';
+  if (options.cut && startsAtCutEnd(bytes, known, { form }).some(([start, end]) => !covered(start, end)))
+    return true;
   return known.scan(latin1.decode(bytes)).some((s) => s.end > s.start && !covered(s.start, s.end));
 }
 
-/** Characters of a view `cutTail` reads back at most: a known value's longest. */
+/** Characters of a view `cutTail` reads back at most as written: a known value's longest. */
 const CUT_END_CHARS = MAX_KNOWN_LENGTH;
+
+/** Character codes as a string, a slice at a time (a call takes only so many arguments). */
+function fromCodes(codes: number[]): string {
+  let out = '';
+  for (let k = 0; k < codes.length; k += 8192) out += String.fromCharCode(...codes.slice(k, k + 8192));
+  return out;
+}
 
 /**
  * Where `cutTail` stops reading back, in the printable view: whitespace (a line break stands for
@@ -2479,11 +2577,18 @@ const latin1Stop = (b: number): boolean =>
  * only the start was kept, as byte ranges: in the printable view (NULs dropped, every other byte
  * that isn't printable ASCII a line break), passing over up to 3 trailing bytes of 0x80 or above (a
  * character cut in half), and in the bytes as Latin-1. Each view is read back only over its last
- * run, as far as `cutTail` reads, so it's quick on bytes of any length. A string is bytes one
+ * run, as far as `cutTail` reads (the printable view up to CUT_END_LONG characters, for a value
+ * written with escapes, which are ASCII), so it's quick on bytes of any length. `form`: the bytes
+ * are a form body's, so `cutTail` reads a `+` as a space too. A string is bytes one
  * character each (codes 0 to 255), as `atob` gives them, read as bytes are. When both views find
  * a value, both ranges are given. Nothing if nothing is known.
  */
-export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): Array<[number, number]> {
+export function startsAtCutEnd(
+  bytes: Uint8Array | string,
+  known: KnownValues,
+  options: { form?: boolean } = {},
+): Array<[number, number]> {
+  const form = { form: options.form === true };
   if (known.empty || bytes.length < 8) return [];
   const at: (i: number) => number = typeof bytes === 'string' ? (i) => bytes.charCodeAt(i) : (i) => bytes[i]!;
   const out: Array<[number, number]> = [];
@@ -2499,7 +2604,7 @@ export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): 
   // Its last run, back to where `cutTail` would stop.
   const codes: number[] = [];
   const from: number[] = [];
-  for (; i >= 0 && codes.length < CUT_END_CHARS; i--) {
+  for (; i >= 0 && codes.length < CUT_END_LONG; i--) {
     const byte = at(i);
     if (byte === 0) continue;
     const code = (byte >= 0x20 && byte < 0x7f) || byte === 0x09 ? byte : 0x0a;
@@ -2510,7 +2615,7 @@ export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): 
   if (codes.length >= 8) {
     codes.reverse();
     from.reverse();
-    for (const span of known.cutTail(String.fromCharCode(...codes)))
+    for (const span of known.cutTail(fromCodes(codes), form))
       if (span.end > span.start) out.push([from[span.start]!, end]);
   }
   // As Latin-1: each byte a character, nothing passed over; its last run.
@@ -2521,7 +2626,7 @@ export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): 
       typeof bytes === 'string'
         ? Uint8Array.from({ length: bytes.length - start }, (_, k) => at(start + k))
         : bytes.subarray(start);
-    for (const span of known.cutTail(latin1.decode(run))) {
+    for (const span of known.cutTail(latin1.decode(run), form)) {
       if (span.end > span.start) out.push([start + span.start, start + span.end]);
     }
   }
@@ -2529,7 +2634,7 @@ export function startsAtCutEnd(bytes: Uint8Array | string, known: KnownValues): 
   const utf8 = utf8Tail(bytes.length, at);
   if (utf8) {
     // A cut end's span is never empty: at least 8 characters, to the end.
-    for (const span of known.cutTail(utf8.text)) out.push([utf8.from[span.start]!, bytes.length]);
+    for (const span of known.cutTail(utf8.text, form)) out.push([utf8.from[span.start]!, bytes.length]);
   }
   return out;
 }
@@ -2639,7 +2744,8 @@ export function redactBody(
   // Known values are looked for by each kind's rules: in JSON, inside its strings; in text, anywhere.
   const spans = kindSpans(text, mediaType, known, notScanned, 0, cut);
   // A body cut off inside a known value: what's left of it is hidden.
-  if (known && cut) for (const span of known.cutTail(text)) spans.push(span);
+  if (known && cut)
+    for (const span of known.cutTail(text, { form: bodyKind(mediaType) === 'form' })) spans.push(span);
   const merged = mergeSpans(spans);
   return {
     spans: merged,

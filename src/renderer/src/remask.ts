@@ -6,7 +6,7 @@
  */
 import type { BodyContent, BodyInfo } from '../../shared/api';
 import { REDACTED } from '../../shared/redact';
-import { KnownValues, startsAtCutEnd } from '../../shared/redact-body';
+import { bodyKind, KnownValues, startsAtCutEnd } from '../../shared/redact-body';
 import { base64ToBytes } from './bytes';
 import type { Masking } from './secrets';
 
@@ -80,6 +80,9 @@ export function newValueShows(content: BodyContent, asked: Asked, masking: Maski
   const added = new KnownValues();
   for (const value of values) added.add(value);
   if (added.full) return true;
+  // A form body's cut end is read with `+` as a space too, as the backend reads it; in bytes too,
+  // for a form body it read as Latin-1 (more than it checks there, never less).
+  const form = { form: bodyKind(content.contentType) === 'form' };
   let found: boolean;
   if (masked.text !== undefined) {
     const { text } = masked;
@@ -92,12 +95,12 @@ export function newValueShows(content: BodyContent, asked: Asked, masking: Maski
         const run = asciiRun(value);
         if (run === undefined || text.includes(run)) return true;
       }
-      found = cut && added.cutTail(text).length > 0;
+      found = cut && added.cutTail(text, form).length > 0;
     } else {
       found =
         added.scan(text, true).length > 0 ||
         added.anywhere(text).length > 0 ||
-        (cut && added.cutTail(text).length > 0);
+        (cut && added.cutTail(text, form).length > 0);
     }
   } else {
     const bytes = bytesOf(content);
@@ -111,7 +114,7 @@ export function newValueShows(content: BodyContent, asked: Asked, masking: Maski
     found =
       added.inBytes(bytes) ||
       (bytesHaveNul(content, bytes) && added.inBytes(withoutNuls(content, bytes))) ||
-      (cut && startsAtCutEnd(bytes, added).length > 0);
+      (cut && startsAtCutEnd(bytes, added, form).length > 0);
   }
   // A search that gave up (too many values alike) marks the set full.
   return found || added.full;

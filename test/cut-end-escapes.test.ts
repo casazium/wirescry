@@ -131,23 +131,19 @@ describe('a cut text body', () => {
     expect(hidden(`%41Zq9x%2FTk7L`, knowing(SLASHED))).toBe('Zq9x%2FTk7L');
   });
 
-  it('still misses a `+` for a space in a form body (a known limit)', () => {
+  it('reads a `+` as a space at a form body’s cut end, and only there', () => {
     const spaced = 'Zq9xTk7L ' + 'm2Pw4Rt8Vn6';
-    expect(
-      hidden(
-        `a=${spaced.slice(0, 13).replace(' ', '+')}`,
-        knowing(spaced),
-        'application/x-www-form-urlencoded',
-      ),
-    ).toBeUndefined();
+    const tail = spaced.slice(0, 13).replace(' ', '+');
+    expect(hidden(`a=${tail}`, knowing(spaced), 'application/x-www-form-urlencoded')).toBe(tail);
+    expect(hidden(`a=${tail}`, knowing(spaced), 'text/plain')).toBeUndefined();
   });
 
-  it('reads each encoding on its own: not percent and JSON in one start', () => {
+  it('reads percent and JSON’s escapes in one start, and each on its own', () => {
     // Both views find their own.
     expect(hidden(`see Zq9x%2FTk7L`, knowing(SLASHED))).toBeDefined();
     expect(hidden(`see Zq9x\\/Tk7L`, knowing(SLASHED))).toBeDefined();
-    // The two mixed is a known limit.
-    expect(hidden(`see Zq9x\\/Tk7%4Cm2P`, knowing(SLASHED))).toBeUndefined();
+    // The two mixed: read with both undone.
+    expect(hidden(`see Zq9x\\/Tk7%4Cm2P`, knowing(SLASHED))).toBe('Zq9x\\/Tk7%4Cm2P');
   });
 
   it('reads a decoded run whole: a value with `%20` for a space, past its first word', () => {
