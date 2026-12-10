@@ -315,8 +315,36 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     return last;
   }
 
+  /**
+   * Sends `count` messages in batches, each once the last is written, as a sender that minds its
+   * own buffer does. On Windows a send queued among many is called written once the kernel has it,
+   * whether or not the other side reads (probe: 256 MiB queued at once to a client that never
+   * read, with no proxy between); a sender that waits for each batch is held back.
+   */
+  async function sendInBatches(
+    ws: WebSocket,
+    count: number,
+    batch: number,
+    make: (i: number) => Buffer,
+    onWritten: () => void,
+  ): Promise<void> {
+    for (let sent = 0; sent < count && ws.readyState === WebSocket.OPEN;) {
+      const size = Math.min(batch, count - sent);
+      await new Promise<void>((resolve) => {
+        let left = size;
+        for (let i = 0; i < size; i++)
+          ws.send(make(sent + i), { binary: true }, (err) => {
+            if (!err) onWritten();
+            if (--left === 0) resolve();
+          });
+      });
+      sent += size;
+    }
+  }
+
   const MESSAGE = 64 * 1024;
   const COUNT = 1024; // 64 MiB in all.
+  const BATCH = 16; // 1 MiB.
   /** A message holding its number, so order and content can be checked. */
   const numbered = (i: number) => {
     const b = Buffer.alloc(MESSAGE, i & 0xff);
@@ -329,7 +357,7 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     let serverSide: WebSocket | undefined;
     onConnection.set('/down', (ws) => {
       serverSide = ws;
-      for (let i = 0; i < COUNT; i++) ws.send(numbered(i), { binary: true }, (err) => !err && written++);
+      void sendInBatches(ws, COUNT, BATCH, numbered, () => written++);
     });
     const got: number[] = [];
     let bad = 0;
@@ -364,7 +392,7 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     });
     const { ws } = await connect('/up');
     let written = 0;
-    for (let i = 0; i < COUNT; i++) ws.send(numbered(i), { binary: true }, (err) => !err && written++);
+    void sendInBatches(ws, COUNT, BATCH, numbered, () => written++);
     const stalled = await settled(() => written);
     expect(stalled * MESSAGE).toBeLessThan((COUNT * MESSAGE) / 2);
     serverSocket!.resume();
@@ -381,8 +409,13 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     deflating.on('connection', (ws) => {
       extensions = ws.extensions;
       // Random bytes don't compress: what waits is as large as what was sent.
-      for (let i = 0; i < COUNT; i++)
-        ws.send(randomBytes(MESSAGE), { binary: true }, (err) => !err && written++);
+      void sendInBatches(
+        ws,
+        COUNT,
+        BATCH,
+        () => randomBytes(MESSAGE),
+        () => written++,
+      );
     });
     try {
       let count = 0;
@@ -405,36 +438,36 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     }
   }, 60_000);
 
-  it('holds back a flood of one-byte messages to a client that doesn’t read', async () => {
-    // Each counts WS_OVERHEAD besides its byte: counted by bytes alone, a million would wait.
-    // Enough that their frames (3 bytes each) overflow what the kernel holds.
-    const TINY = 1_500_000;
+  it('holds back a flood of small messages to a client that doesn’t read', async () => {
+    // 200,000 of 512 bytes, about 100 MiB: far more than the kernel's buffers on the way hold (a
+    // few MiB each), so a sender that isn't held back writes them all. Each counts its bytes and
+    // WS_OVERHEAD; that the overhead alone pauses a flood is checked on the counter above.
+    const SMALL = 512;
+    const MANY = 200_000;
     let written = 0;
-    onConnection.set('/tiny', async (ws) => {
-      // In batches, each once the last is written, as a sender that minds its own buffer does:
-      // a million writes queued at once in the test's own server would be slow to drain.
-      const one = Buffer.from([0x61]);
-      const BATCH = 10_000;
-      for (let sent = 0; sent < TINY && ws.readyState === WebSocket.OPEN; sent += BATCH) {
-        await new Promise<void>((resolve) => {
-          let left = BATCH;
-          for (let i = 0; i < BATCH; i++)
-            ws.send(one, { binary: true }, (err) => {
-              if (!err) written++;
-              if (--left === 0) resolve();
-            });
-        });
-      }
+    onConnection.set('/small', (ws) => {
+      void sendInBatches(
+        ws,
+        MANY,
+        1_000,
+        (i) => Buffer.alloc(SMALL, i & 0xff),
+        () => written++,
+      );
     });
     let count = 0;
-    const { ws } = await connect('/tiny', { onMessage: () => count++ });
+    let bad = 0;
+    const { ws } = await connect('/small', {
+      onMessage: (data) => {
+        if (data.length !== SMALL || data[0] !== (count & 0xff)) bad++;
+        count++;
+      },
+    });
     ws.pause();
     const stalled = await settled(() => written);
-    // The kernel takes a varying share of such small frames (170,000 to 770,000 of them seen on a
-    // Mac); counted by bytes alone, or not held back at all, every one is written.
-    expect(stalled).toBeLessThan(TINY * 0.9);
+    expect(stalled).toBeLessThan(MANY / 2);
     ws.resume();
-    await expect.poll(() => count, { timeout: 60_000 }).toBe(TINY);
+    await expect.poll(() => count, { timeout: 60_000 }).toBe(MANY);
+    expect(bad).toBe(0);
     ws.close();
   }, 120_000);
 
