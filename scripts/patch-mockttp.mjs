@@ -110,6 +110,14 @@ export const TUNNEL_CERT_MARKER = 'Wirescry patch: certificates for unnamed tunn
 export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
 /** Marks the parts that check a WebSocket for a loop (WS_TARGET). */
 export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
+/** Marks the parts that stop reading a WebSocket while what it sent on waits to be written (WS_TARGET). */
+export const WS_BACKPRESSURE_MARKER = 'Wirescry patch: WebSocket backpressure';
+/** Bytes waiting to be written to one side, past which the other side isn't read (WS_TARGET). */
+export const WS_HIGH = 1024 * 1024;
+/** Bytes waiting, at or under which the other side is read again. */
+export const WS_LOW = 256 * 1024;
+/** What each message, ping or pong waiting to be written counts for besides its bytes: ws's record of it. */
+export const WS_OVERHEAD = 256;
 /** Marks the part that passes on an upstream proxy's refusal. */
 export const PROXY_REFUSAL_MARKER = 'Wirescry patch: upstream proxy refusals';
 /** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
@@ -528,7 +536,101 @@ export const WS_EDITS = [
       "            socket.once('close', () => wirescryWebSocketOutgoingSockets.delete(socket));\n" +
       '        });\n',
   },
+  {
+    name: 'ws-backpressure-messages',
+    tag: `// ${WS_BACKPRESSURE_MARKER} (`,
+    find:
+      'function pipeWebSocket(inSocket, outSocket) {\n' +
+      '    const onPipeFailed = (op) => (err) => {\n' +
+      '        if (!err)\n' +
+      '            return;\n' +
+      '        inSocket.close();\n' +
+      '        console.error(`Websocket ${op} failed`, err);\n' +
+      '    };\n' +
+      "    inSocket.on('message', (msg, isBinary) => {\n" +
+      '        if (isOpen(outSocket)) {\n' +
+      "            outSocket.send(msg, { binary: isBinary }, onPipeFailed('message'));\n",
+    get replace() {
+      return (
+        WS_BACKPRESSURE_HELPER +
+        'function pipeWebSocket(inSocket, outSocket) {\n' +
+        '    const onPipeFailed = (op) => (err) => {\n' +
+        '        if (!err)\n' +
+        '            return;\n' +
+        '        inSocket.close();\n' +
+        '        console.error(`Websocket ${op} failed`, err);\n' +
+        '    };\n' +
+        `    // ${WS_BACKPRESSURE_MARKER}: what's sent on is counted until it's written.\n` +
+        '    const wirescryCounted = wirescryWebSocketBackpressure(inSocket, outSocket);\n' +
+        "    inSocket.on('message', (msg, isBinary) => {\n" +
+        '        if (isOpen(outSocket)) {\n' +
+        "            outSocket.send(msg, { binary: isBinary }, wirescryCounted(msg, onPipeFailed('message')));\n"
+      );
+    },
+  },
+  {
+    name: 'ws-backpressure-ping',
+    tag: `wirescryCounted(data, onPipeFailed('ping'))`,
+    find: "            outSocket.ping(data, undefined, onPipeFailed('ping'));\n",
+    replace: "            outSocket.ping(data, undefined, wirescryCounted(data, onPipeFailed('ping')));\n",
+  },
+  {
+    name: 'ws-backpressure-pong',
+    tag: `wirescryCounted(data, onPipeFailed('pong'))`,
+    find: "            outSocket.pong(data, undefined, onPipeFailed('pong'));\n",
+    replace: "            outSocket.pong(data, undefined, wirescryCounted(data, onPipeFailed('pong')));\n",
+  },
 ];
+
+/** The part that makes pipeWebSocket stop reading while what it sent on waits (WS_TARGET). */
+export const WS_BACKPRESSURE_HELPER =
+  `// ${WS_BACKPRESSURE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).\n` +
+  '// Bytes of a message, ping or pong: a Buffer, an ArrayBuffer, a string or a list of them.\n' +
+  'function wirescryWebSocketSize(data) {\n' +
+  '    if (data === undefined || data === null)\n' +
+  '        return 0;\n' +
+  '    if (Array.isArray(data))\n' +
+  '        return data.reduce((total, part) => total + wirescryWebSocketSize(part), 0);\n' +
+  "    if (typeof data === 'string')\n" +
+  '        return buffer_1.Buffer.byteLength(data);\n' +
+  '    return data.byteLength ?? 0;\n' +
+  '}\n' +
+  '// Stops reading inSocket while what it sent on to outSocket and is still waiting to be written\n' +
+  `// counts ${WS_HIGH} or more (each message, ping or pong its bytes and ${WS_OVERHEAD} for ws's record of\n` +
+  `// it), and reads it again once that is down to ${WS_LOW}, or outSocket has closed. Returns what wraps\n` +
+  "// each send's callback. Its own flag, not inSocket.isPaused: something else may pause or resume it.\n" +
+  'function wirescryWebSocketBackpressure(inSocket, outSocket) {\n' +
+  '    let waiting = 0;\n' +
+  '    let paused = false;\n' +
+  '    const readAgain = () => {\n' +
+  '        if (!paused)\n' +
+  '            return;\n' +
+  '        paused = false;\n' +
+  '        inSocket.resume();\n' +
+  '    };\n' +
+  "    outSocket.once('close', () => {\n" +
+  '        waiting = 0;\n' +
+  '        readAgain();\n' +
+  '    });\n' +
+  '    return (data, callback) => {\n' +
+  `        const size = wirescryWebSocketSize(data) + ${WS_OVERHEAD};\n` +
+  '        waiting += size;\n' +
+  `        if (!paused && waiting >= ${WS_HIGH}) {\n` +
+  '            paused = true;\n' +
+  '            inSocket.pause();\n' +
+  '        }\n' +
+  '        let done = false;\n' +
+  '        return (err) => {\n' +
+  '            if (!done) {\n' +
+  '                done = true;\n' +
+  '                waiting = Math.max(0, waiting - size);\n' +
+  `                if (waiting <= ${WS_LOW})\n` +
+  '                    readAgain();\n' +
+  '            }\n' +
+  '            callback(err);\n' +
+  '        };\n' +
+  '    };\n' +
+  '}\n';
 
 /** Mockttp's passthrough helpers, where the upstream TLS options are made. */
 export const PASSTHROUGH_TARGET = 'dist/rules/passthrough-handling.js';
@@ -798,7 +900,7 @@ export const PASSTHROUGH_MARKERS = [IPV6_TLS_MARKER];
 export const SOCKET_MARKERS = [SOCKET_LOOP_MARKER];
 
 /** The same for WS_TARGET. */
-export const WS_MARKERS = [WS_LOOP_MARKER];
+export const WS_MARKERS = [WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER];
 
 /** The same for EXCHANGE_TARGET. */
 export const EXCHANGE_MARKERS = [PROXY_REFUSAL_MARKER];
@@ -860,7 +962,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

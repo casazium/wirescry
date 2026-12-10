@@ -24,6 +24,11 @@ export const TUNNEL_CERT_MARKER: string;
 export const SOCKET_LOOP_MARKER: string;
 /** Marks the parts that check a WebSocket for a loop (WS_TARGET). */
 export const WS_LOOP_MARKER: string;
+export const WS_BACKPRESSURE_MARKER: string;
+export const WS_BACKPRESSURE_HELPER: string;
+export const WS_HIGH: number;
+export const WS_LOW: number;
+export const WS_OVERHEAD: number;
 /** Marks the part that passes on an upstream proxy's refusal (EXCHANGE_TARGET). */
 export const PROXY_REFUSAL_MARKER: string;
 /** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
