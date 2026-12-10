@@ -8,6 +8,7 @@
  * that doesn't read is held back, everything still arrives in order, and an ordinary conversation
  * is as before.
  */
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -16,7 +17,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   patchText,
   WS_BACKPRESSURE_HELPER,
@@ -119,7 +120,9 @@ function helper(): {
 }
 
 describe('The part’s counter', () => {
-  const { size, counter } = helper();
+  // Made in each test, so a Mockttp without the part fails these tests, not the whole file.
+  const size = (data: unknown) => helper().size(data);
+  const counter = (inSocket: FakeSocket, outSocket: FakeSocket) => helper().counter(inSocket, outSocket);
   const noop = () => {};
 
   it('measures a Buffer, an ArrayBuffer, a string and a list of them, and nothing as 0', () => {
@@ -262,6 +265,13 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     backend = await startBackend({ dataDir, token: TOKEN, allowedOrigins: [UI_ORIGIN] });
   });
 
+  /** Every client this suite opened: ended after each test, so one that fails leaves nothing held. */
+  const opened: WebSocket[] = [];
+  afterEach(() => {
+    for (const ws of opened.splice(0)) ws.terminate();
+    for (const ws of server.clients) ws.terminate();
+  });
+
   afterAll(async () => {
     await backend?.stop();
     for (const ws of server?.clients ?? []) ws.terminate();
@@ -270,12 +280,19 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
   });
 
   /** A client through a tunnel to the server at `wanted`, its TCP socket given too. */
-  async function connect(wanted: string, deflate = false): Promise<{ ws: WebSocket; socket: net.Socket }> {
-    const socket = await tunnelThroughProxy(backend.proxyPort, `127.0.0.1:${serverPort}`);
-    const ws = new WebSocket(`ws://127.0.0.1:${serverPort}${wanted}`, {
+  async function connect(
+    wanted: string,
+    options: { deflate?: boolean; port?: number; onMessage?: (data: Buffer, binary: boolean) => void } = {},
+  ): Promise<{ ws: WebSocket; socket: net.Socket }> {
+    const port = options.port ?? serverPort;
+    const socket = await tunnelThroughProxy(backend.proxyPort, `127.0.0.1:${port}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${wanted}`, {
       createConnection: () => socket,
-      perMessageDeflate: deflate,
+      perMessageDeflate: options.deflate ?? false,
     });
+    opened.push(ws);
+    // Before it opens: messages that come in the same read as the upgrade's reply are given at once.
+    if (options.onMessage) ws.on('message', options.onMessage);
     await new Promise((resolve, reject) => {
       ws.once('open', resolve);
       ws.once('error', reject);
@@ -314,20 +331,21 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
       serverSide = ws;
       for (let i = 0; i < COUNT; i++) ws.send(numbered(i), { binary: true }, (err) => !err && written++);
     });
-    const { ws, socket } = await connect('/down');
     const got: number[] = [];
     let bad = 0;
-    ws.on('message', (data: Buffer) => {
-      const n = data.readUInt32BE(0);
-      if (data.length !== MESSAGE || data[MESSAGE - 1] !== (n & 0xff)) bad++;
-      got.push(n);
+    const { ws } = await connect('/down', {
+      onMessage: (data) => {
+        const n = data.readUInt32BE(0);
+        if (data.length !== MESSAGE || data[MESSAGE - 1] !== (n & 0xff)) bad++;
+        got.push(n);
+      },
     });
-    socket.pause();
+    ws.pause();
     // Not reading, the client takes only what the kernel holds; Wirescry holds about WS_HIGH more.
     const stalled = await settled(() => written);
     expect(stalled * MESSAGE).toBeLessThan((COUNT * MESSAGE) / 2);
-    expect(got.length).toBe(0);
-    socket.resume();
+    expect(got.length).toBeLessThan(COUNT / 2);
+    ws.resume();
     await expect.poll(() => got.length, { timeout: 30_000 }).toBe(COUNT);
     expect(got).toEqual(Array.from({ length: COUNT }, (_, i) => i));
     expect(bad).toBe(0);
@@ -355,25 +373,70 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
     ws.close();
   }, 60_000);
 
-  it('holds back compressed messages too (permessage-deflate on the client’s side)', async () => {
+  it('holds back compressed messages too (permessage-deflate on both sides)', async () => {
+    const deflating = new WebSocketServer({ host: '127.0.0.1', port: 0, perMessageDeflate: true });
+    await new Promise((resolve) => deflating.once('listening', resolve));
     let written = 0;
-    onConnection.set('/deflate', (ws) => {
+    let extensions = '';
+    deflating.on('connection', (ws) => {
+      extensions = ws.extensions;
       // Random bytes don't compress: what waits is as large as what was sent.
       for (let i = 0; i < COUNT; i++)
-        ws.send(numbered(i).fill(i * 7, 4), { binary: true }, (err) => !err && written++);
+        ws.send(randomBytes(MESSAGE), { binary: true }, (err) => !err && written++);
     });
-    const { ws, socket } = await connect('/deflate', true);
-    let count = 0;
-    ws.on('message', () => count++);
-    socket.pause();
-    const stalled = await settled(() => written);
-    expect(stalled * MESSAGE).toBeLessThan((COUNT * MESSAGE) / 2);
-    socket.resume();
-    await expect.poll(() => count, { timeout: 30_000 }).toBe(COUNT);
-    ws.close();
+    try {
+      let count = 0;
+      const { ws } = await connect('/deflate', {
+        deflate: true,
+        port: (deflating.address() as net.AddressInfo).port,
+        onMessage: () => count++,
+      });
+      expect(ws.extensions).toContain('permessage-deflate');
+      ws.pause();
+      const stalled = await settled(() => written);
+      expect(extensions).toContain('permessage-deflate');
+      expect(stalled * MESSAGE).toBeLessThan((COUNT * MESSAGE) / 2);
+      ws.resume();
+      await expect.poll(() => count, { timeout: 30_000 }).toBe(COUNT);
+      ws.close();
+    } finally {
+      for (const c of deflating.clients) c.terminate();
+      await new Promise((resolve) => deflating.close(resolve));
+    }
   }, 60_000);
 
-  it('passes a client’s close on at once when the server it waits on is gone', async () => {
+  it('holds back a flood of one-byte messages to a client that doesn’t read', async () => {
+    // Each counts WS_OVERHEAD besides its byte: counted by bytes alone, a million would wait.
+    // Enough that their frames (3 bytes each) overflow what the kernel holds.
+    const TINY = 1_500_000;
+    let written = 0;
+    onConnection.set('/tiny', async (ws) => {
+      // In batches, each once the last is written, as a sender that minds its own buffer does:
+      // a million writes queued at once in the test's own server would be slow to drain.
+      const one = Buffer.from([0x61]);
+      const BATCH = 10_000;
+      for (let sent = 0; sent < TINY && ws.readyState === WebSocket.OPEN; sent += BATCH) {
+        await new Promise<void>((resolve) => {
+          let left = BATCH;
+          for (let i = 0; i < BATCH; i++)
+            ws.send(one, { binary: true }, (err) => {
+              if (!err) written++;
+              if (--left === 0) resolve();
+            });
+        });
+      }
+    });
+    let count = 0;
+    const { ws } = await connect('/tiny', { onMessage: () => count++ });
+    ws.pause();
+    const stalled = await settled(() => written);
+    expect(stalled).toBeLessThan(TINY / 2);
+    ws.resume();
+    await expect.poll(() => count, { timeout: 60_000 }).toBe(TINY);
+    ws.close();
+  }, 120_000);
+
+  it('tells the server at once when the client it was held back for is gone', async () => {
     let serverClosed = 0;
     let serverSide: WebSocket | undefined;
     onConnection.set('/gone', (ws) => {
@@ -398,10 +461,11 @@ describe('WebSockets through Wirescry, a side that doesn’t read', () => {
       ws.on('message', (data, binary) => ws.send(data, { binary }));
       ws.on('ping', (data) => pings.push(String(data)));
     });
-    const { ws } = await connect('/chat');
     const replies: string[] = [];
     let pongs = 0;
-    ws.on('message', (data, binary) => replies.push(`${binary ? 'b' : 't'}:${String(data)}`));
+    const { ws } = await connect('/chat', {
+      onMessage: (data, binary) => replies.push(`${binary ? 'b' : 't'}:${String(data)}`),
+    });
     ws.on('pong', () => pongs++);
     for (let i = 0; i < 50; i++) {
       ws.send(`text ${i}`);
