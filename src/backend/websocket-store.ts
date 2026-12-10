@@ -12,12 +12,18 @@ interface StoredMessage extends WebSocketMessage {
 }
 
 interface Connection {
+  /** Kept messages from `start` on; those before it were dropped and wait to be compacted away. */
   messages: StoredMessage[];
+  /** Where the kept messages start in `messages`. */
+  start: number;
   /** Messages dropped from the start of this connection to stay under the budget. */
   dropped: number;
   /** Index the next message gets. */
   next: number;
 }
+
+/** Dropped messages a connection holds on to before they're removed in one go. */
+const COMPACT_AFTER = 1024;
 
 /**
  * WebSocket messages per connection, kept in memory within a byte budget. Each
@@ -44,7 +50,7 @@ export class WebSocketStore {
   ): WebSocketMessage {
     let connection = this.connections.get(exchangeId);
     if (!connection) {
-      connection = { messages: [], dropped: 0, next: 0 };
+      connection = { messages: [], start: 0, dropped: 0, next: 0 };
       this.connections.set(exchangeId, connection);
     }
     const kept = Buffer.from(message.content.subarray(0, this.maxMessageBytes));
@@ -73,10 +79,17 @@ export class WebSocketStore {
   ): { messages: Array<WebSocketMessage & { base64: string }>; dropped: number; total: number } {
     const connection = this.connections.get(exchangeId);
     if (!connection) return { messages: [], dropped: 0, total: 0 };
-    const messages = connection.messages
-      .filter((m) => m.index > afterIndex)
-      .slice(0, limit)
-      .map(({ content, ...m }) => ({ ...m, base64: content.toString('base64') }));
+    // Kept messages are numbered on from `dropped`, one after another, so the first one wanted
+    // is found by its number rather than by looking through them all.
+    const first = Math.max(connection.dropped, Math.floor(afterIndex) + 1);
+    const from = Number.isNaN(first)
+      ? connection.messages.length
+      : connection.start + (first - connection.dropped);
+    const wanted =
+      limit >= 0
+        ? connection.messages.slice(from, from + limit)
+        : connection.messages.slice(from).slice(0, limit);
+    const messages = wanted.map(({ content, ...m }) => ({ ...m, base64: content.toString('base64') }));
     return { messages, dropped: connection.dropped, total: connection.next };
   }
 
@@ -93,7 +106,8 @@ export class WebSocketStore {
     const messages: Array<WebSocketMessage & { base64: string }> = [];
     for (const index of indices) {
       // Kept messages are numbered on from `dropped`, one after another.
-      const stored = connection.messages[index - connection.dropped];
+      const at = index - connection.dropped;
+      const stored = at >= 0 ? connection.messages[connection.start + at] : undefined;
       if (stored?.index !== index) continue;
       const { content, ...m } = stored;
       messages.push({ ...m, base64: content.toString('base64') });
@@ -108,7 +122,9 @@ export class WebSocketStore {
   delete(exchangeId: string): void {
     const connection = this.connections.get(exchangeId);
     if (!connection) return;
-    for (const m of connection.messages) this.totalBytes -= m.content.length;
+    for (let i = connection.start; i < connection.messages.length; i++) {
+      this.totalBytes -= connection.messages[i]!.content.length;
+    }
     this.connections.delete(exchangeId);
     // Entries in `order` for this connection are skipped when evicting.
   }
@@ -124,14 +140,25 @@ export class WebSocketStore {
     return this.totalBytes;
   }
 
+  /** Messages a connection still holds, dropped ones not yet removed included. For tests. */
+  held(exchangeId: string): number {
+    return this.connections.get(exchangeId)?.messages.length ?? 0;
+  }
+
   private evict(): void {
     while (this.totalBytes > this.maxTotalBytes && this.orderStart < this.order.length) {
       const { id, message } = this.order[this.orderStart++]!;
       const connection = this.connections.get(id);
-      if (!connection || connection.messages[0] !== message) continue; // Already deleted.
-      connection.messages.shift();
+      if (!connection || connection.messages[connection.start] !== message) continue; // Already deleted.
+      // Moved past rather than shifted off: shifting moves every message kept after it, and with
+      // hundreds of thousands kept, each message added took milliseconds.
+      connection.start++;
       connection.dropped++;
       this.totalBytes -= message.content.length;
+      if (connection.start >= COMPACT_AFTER && connection.start * 2 >= connection.messages.length) {
+        connection.messages.splice(0, connection.start);
+        connection.start = 0;
+      }
     }
     // Compact the order list now and then, so it doesn't grow forever.
     if (this.orderStart > 10_000 && this.orderStart > this.order.length / 2) {
