@@ -32,6 +32,9 @@ type Client = Awaited<ReturnType<typeof apiClient>>;
 // the connection can be reset before the client reads the 431 (seen on Windows, and about 1 in 20
 // times on macOS). The row has the status that was sent, and the tests check it there.
 const refusedPartWay = /^(HTTP\/1\.1 431|$)/;
+// A head too large has the same note however its reads ended (which the kernel decides, and which
+// decided between two notes before).
+const headersCutNote = /Headers after its first 16 KB aren't shown\.$/;
 
 /**
  * Writes each chunk to a new connection to the proxy, a moment apart, and returns what came back.
@@ -196,7 +199,8 @@ describe('requests the proxy cannot read', () => {
     expect(row.status).toBe(431);
     expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
     expect(row.failure!.message).toContain('larger than 16 KB');
-    expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+    // A busy machine can split even one write into reads: the same note either way.
+    expect(row.failure!.message).toMatch(headersCutNote);
     // Node's own text stays the detail, apart.
     expect(row.failure!.detail).not.toContain('16 KB');
     const detail = await client.send<{ requestHeaders: [string, string][] }>({
@@ -1513,7 +1517,7 @@ describe('requests the proxy cannot read', () => {
       const row = await invalidAt('/split-big-two');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
       expect(row.failure).toMatchObject({ kind: 'invalid', code: 'HPE_HEADER_OVERFLOW' });
-      expect(row.failure!.message).toContain('Only the first 16 KB of its headers are shown.');
+      expect(row.failure!.message).toMatch(headersCutNote);
       // The cookie was cut part way: it isn't shown cut, as if it were whole.
       await expectCutBeforeCookie(row);
     });
@@ -1544,9 +1548,7 @@ describe('requests the proxy cannot read', () => {
       expect(answer).toMatch(refusedPartWay);
       const row = await invalidAt('/split-many');
       expect(row).toMatchObject({ method: 'GET', host: target(), status: 431 });
-      expect(row.failure!.message).toMatch(
-        /(Only the first 16 KB of its headers are shown|Headers after its first 16 KB aren't shown)\.$/,
-      );
+      expect(row.failure!.message).toMatch(headersCutNote);
       const headers = (await headersOf(row)).filter(([n]) => n.startsWith('X-H'));
       expect(headers.length).toBeGreaterThan(500);
       expect(headers.length).toBeLessThan(1200);

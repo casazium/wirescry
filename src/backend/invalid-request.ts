@@ -321,11 +321,15 @@ export function invalidAnswer(event: ClientErrorEvent, headersCut = false, partw
   // A head too large that Wirescry's cap didn't cut may still be missing headers: Node stops at
   // 16 KB of request line and headers together, and a head that came in more than one read ends
   // part way through (at a whole line, by Wirescry's patch). A long URL can leave them all there.
-  const note = headersCut
-    ? ' Only the first 16 KB of its headers are shown.'
-    : code === 'HPE_HEADER_OVERFLOW'
+  // For a head too large, the same note whether or not Wirescry's cap cut what was kept: where
+  // Node's reads ended decides that, and a header too large to keep is left out whole, so "only
+  // the first 16 KB" could be said with a few bytes shown.
+  const note =
+    code === 'HPE_HEADER_OVERFLOW'
       ? " Headers after its first 16 KB aren't shown."
-      : '';
+      : headersCut
+        ? ' Only the first 16 KB of its headers are shown.'
+        : '';
   const failure: ExchangeFailure = note ? { ...described, message: described.message + note } : described;
   const response = event.response;
   if (response && response !== 'aborted' && typeof response.statusCode === 'number') {
