@@ -510,11 +510,13 @@ describe('a request body cut short, learned before its response is masked', () =
     body: string | Buffer,
     contentType: string,
     reply = `you sent ${P}`,
+    resetsAllowed = 1,
   ): Promise<string | undefined> {
     await upstream.forPost(urlPath).thenReply(200, reply, { 'content-type': 'text/plain' });
     let id: string | undefined;
     // A connection on to the upstream server can be reset as it's reused (a timing race in this
-    // setup, seen on a loaded CI runner): sent again once, then any failure is reported as itself.
+    // setup, seen on a loaded CI runner): sent again after a reset, up to `resetsAllowed` times, then
+    // any failure is reported as itself.
     for (let attempt = 1; id === undefined; attempt++) {
       const before = new Set(exchangesIn(api.messages).map((x) => x.id));
       await new Promise<void>((resolve, reject) => {
@@ -555,7 +557,7 @@ describe('a request body cut short, learned before its response is masked', () =
       );
       const failure = done!.failure;
       if (!failure) id = done!.id;
-      else if (attempt > 1 || failure.kind !== 'reset') {
+      else if (attempt > resetsAllowed || failure.kind !== 'reset') {
         throw new Error(`${urlPath} failed: ${failure.code}, ${failure.message}`);
       }
     }
@@ -653,7 +655,10 @@ describe('a request body cut short, learned before its response is masked', () =
     // First, a reset (Mockttp takes rules in order; this one only once), then echoed's own reply.
     await upstream.forPost('/reset-once').once().thenResetConnection();
     const whole = `{"password":"${P}"}`;
-    expect(await echoed('/reset-once', whole, 'application/x-custom')).toBe('you sent [redacted]');
+    // This reset and, on a loaded runner, the race's own (both seen once on macOS CI).
+    expect(await echoed('/reset-once', whole, 'application/x-custom', undefined, 2)).toBe(
+      'you sent [redacted]',
+    );
   });
 
   it('reports a second reset as the failure it is, rather than wait for a response', async () => {
