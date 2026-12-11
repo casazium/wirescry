@@ -196,7 +196,7 @@ describe('Starting the ADB server', () => {
     expect((state as { error: string }).error).toContain('spawn EACCES');
   });
 
-  it("shows adb's own output on one line, without hidden characters, cut to 500", async () => {
+  it("shows adb's own output on one line, without hidden characters, keeping the start and end of a long one", async () => {
     const run = (message: string) => async () => {
       throw new Error(message);
     };
@@ -215,8 +215,20 @@ describe('Starting the ADB server', () => {
     ).toBe(
       'Couldn’t start the ADB server with /sdk/adb: Command failed: /sdk/adb start-server * daemon not running error: cannot bind',
     );
-    const long = await failed('x'.repeat(2000));
-    expect([...long]).toHaveLength(500);
+    // adb's reason comes last, after its startup log: a long message keeps its start and its end.
+    const log = Array.from({ length: 200 }, (_, i) => `--- adb starting line ${i}`).join('\n');
+    const long = await failed(
+      `Command failed: /sdk/adb start-server\n${log}\nerror: cannot bind to 127.0.0.1:5037\n* failed to start daemon`,
+    );
+    expect(
+      long.startsWith(
+        'Couldn’t start the ADB server with /sdk/adb: Command failed: /sdk/adb start-server --- adb',
+      ),
+    ).toBe(true);
+    expect(long.endsWith('error: cannot bind to 127.0.0.1:5037 * failed to start daemon')).toBe(true);
+    expect(long).toContain(' … ');
+    expect([...long].length).toBeLessThanOrEqual(2003);
+    expect(await failed('x'.repeat(1946))).not.toContain('…');
     // Plain text is kept as it is.
     expect(await failed('spawn EACCES')).toBe('Couldn’t start the ADB server with /sdk/adb: spawn EACCES');
   });

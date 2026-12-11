@@ -3,6 +3,7 @@ import { accessSync, constants, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { adbServerVersion, DEFAULT_ADB_PORT, type AdbEndpoint } from './adb-client';
+import { cutWhole, cutWholeEnd } from '../../shared/cut';
 import { cleanText } from './text';
 
 /**
@@ -132,9 +133,20 @@ export interface EnsureOptions {
   timeoutMs?: number;
 }
 
-/** An error as the Android section shows it: one line, nothing hidden, at most 500 characters. */
+const ERROR_HEAD = 600;
+const ERROR_TAIL = 1_400;
+
+/**
+ * An error as the Android section shows it: one line, nothing hidden. A long one keeps its start
+ * (what failed) and its end, where adb puts its reason after its startup log.
+ */
 function shownError(message: string): string {
-  return cleanText(message, 500) ?? 'No reason given.';
+  const cleaned = cleanText(message, Number.MAX_SAFE_INTEGER);
+  if (!cleaned) return 'No reason given.';
+  if ([...cleaned].length <= ERROR_HEAD + ERROR_TAIL) return cleaned;
+  const head = cutWhole(cleaned, ERROR_HEAD).trimEnd();
+  const tail = cutWholeEnd(cleaned, ERROR_TAIL).trimStart();
+  return `${head} … ${tail}`;
 }
 
 /**

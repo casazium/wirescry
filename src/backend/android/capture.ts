@@ -410,8 +410,9 @@ export class DeviceCapture {
     const record: CaptureRecord = {
       version: 1,
       id: target.id,
-      // Already cleaned and cut (cleanText): kept as it is, so a flag at its end stays whole.
-      label: target.label,
+      // Cleaned again here rather than trusting every caller: a record whose name is too long is
+      // dropped on read (isRecord), and with it the proxy setting it puts back.
+      label: cleanText(target.label) ?? 'Android device',
       previousProxy,
       ...(target.emulator ? { emulator: true } : {}),
       devicePort: 0,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cutWhole } from '../src/shared/cut';
+import { cutWhole, cutWholeEnd } from '../src/shared/cut';
 
 const codePoints = (text: string) => [...text].length;
 
@@ -51,6 +51,32 @@ describe('Cutting text between whole characters', () => {
         const [next] = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(rest);
         if (cut !== '') expect(codePoints(cut) + codePoints(next!.segment)).toBeGreaterThan(max);
       }
+    }
+  });
+
+  it('keeps the end of text the same way', () => {
+    expect(cutWholeEnd('abcdefgh', 3)).toBe('fgh');
+    expect(cutWholeEnd('🇬🇧abc', 4)).toBe('abc');
+    expect(cutWholeEnd('ab🇬🇧🇫🇷', 4)).toBe('🇬🇧🇫🇷');
+    expect(cutWholeEnd('ab👋🏽', 2)).toBe('👋🏽');
+    expect(cutWholeEnd('ab👋🏽', 3)).toBe('b👋🏽');
+    expect(cutWholeEnd('abc', 0)).toBe('');
+    expect(cutWholeEnd('abc', 5)).toBe('abc');
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    const pieces = ['a', ' ', 'e\u0301', '🇬🇧', '👋🏽', '\u1100\u1161'];
+    for (let i = 0; i < 2000; i++) {
+      const text = Array.from({ length: rand(40) }, () => pieces[rand(pieces.length)]).join('');
+      const max = rand(30);
+      const cut = cutWholeEnd(text, max);
+      expect(codePoints(cut)).toBeLessThanOrEqual(max);
+      expect(text.endsWith(cut)).toBe(true);
+      expect((cut.match(/\p{Regional_Indicator}/gu) ?? []).length % 2).toBe(0);
+      // Never starts with what belongs to the character before it.
+      expect(['\u0301', '\u{1F3FD}', '\u1161'].some((c) => cut.startsWith(c))).toBe(false);
     }
   });
 });
