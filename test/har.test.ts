@@ -383,6 +383,14 @@ describe('parseHar', () => {
       const [e] = (await parseHar(har([entry({ _wirescrySource: bad })]), 10)).exchanges;
       expect(e!.summary.source, JSON.stringify(bad)).toBeUndefined();
     }
+    // A name of 100 characters, emoji among them, as Wirescry writes it, is kept.
+    const emoji = { kind: 'android', id: 'x', label: `${'📱'.repeat(60)}${'y'.repeat(40)}` };
+    const [wide] = (await parseHar(har([entry({ _wirescrySource: emoji })]), 10)).exchanges;
+    expect(wide!.summary.source).toEqual(emoji);
+    const [tooWide] = (
+      await parseHar(har([entry({ _wirescrySource: { ...emoji, label: `${emoji.label}y` } })]), 10)
+    ).exchanges;
+    expect(tooWide!.summary.source).toBeUndefined();
     // Only the known fields are kept.
     const [extra] = (await parseHar(har([entry({ _wirescrySource: { ...pixel, secret: 'x' } })]), 10))
       .exchanges;

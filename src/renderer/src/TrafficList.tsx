@@ -81,7 +81,9 @@ interface Props {
 
 /** A device's name as a badge: short enough to leave the path in view. */
 function deviceBadge(label: string): string {
-  return label.length > 16 ? `${label.slice(0, 15).trimEnd()}…` : label;
+  // By characters, so an emoji isn't cut in half.
+  const chars = [...label];
+  return chars.length > 16 ? `${chars.slice(0, 15).join('').trimEnd()}…` : label;
 }
 
 /** A field's text, or "Checking…" said as what it is. */

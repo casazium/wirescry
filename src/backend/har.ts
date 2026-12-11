@@ -811,7 +811,9 @@ function sourceOf(value: unknown): { source: ExchangeSource } | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const { kind, id, label } = value as Record<string, unknown>;
   if (kind !== 'android' || typeof id !== 'string' || typeof label !== 'string') return undefined;
-  if (!id || id.length > 200 || !label || label.length > 100) return undefined;
+  // At most 100 characters, as Wirescry keeps a device's name: not UTF-16 units, or a name with
+  // emoji that Wirescry wrote would be refused when read back.
+  if (!id || id.length > 200 || !label || [...label].length > 100) return undefined;
   // The label is shown as the device's name: a file can't hide or reorder part of it.
   return { source: { kind, id, label: withoutHidden(label) } };
 }

@@ -123,9 +123,16 @@ describe('TrafficList', () => {
         summary('a', { source: { kind: 'android', id: 'p', label: 'Pixel 8' } }),
         summary('b'),
         summary('c', { source: { kind: 'android', id: 'g', label: 'Samsung Galaxy Tab S9 FE+' } }),
+        summary('d', { source: { kind: 'android', id: 'e', label: '📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱' } }),
+        summary('e', { source: { kind: 'android', id: 'f', label: '📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱' } }),
       ],
     });
-    const [phone, mac, tablet] = screen.getAllByTestId('exchange-row');
+    const [phone, mac, tablet, emoji, sixteen] = screen.getAllByTestId('exchange-row');
+    // Shortened by characters: 15 whole emoji, none cut in half; 16 is short enough.
+    expect(emoji!.querySelector('.device-badge [aria-hidden="true"]')?.textContent).toBe(
+      `${'📱'.repeat(15)}…`,
+    );
+    expect(sixteen!.querySelector('.device-badge [aria-hidden="true"]')?.textContent).toBe('📱'.repeat(16));
     const badge = phone!.querySelector('.device-badge')!;
     expect(badge.getAttribute('title')).toBe('From Pixel 8');
     // Screen readers get the full name; the visible, possibly shortened one is hidden from them.

@@ -175,6 +175,14 @@ describe('Cleaning device text', () => {
     expect(cleanText('é'.repeat(150))).toBe('é'.repeat(100));
   });
 
+  it('removes hidden characters before the cap, so they never use it up', () => {
+    expect(cleanText(`${'\u00ad'.repeat(150)}Pixel 8`)).toBe('Pixel 8');
+  });
+
+  it('never ends on a space where the cap cuts', () => {
+    expect(cleanText(`${'a'.repeat(99)} b`)).toBe('a'.repeat(99));
+  });
+
   it.each([
     ['a soft hyphen', 'Pi\u00adxel 8'],
     ['an Arabic letter mark, which reorders text', 'Pixel\u061c 8'],
@@ -239,11 +247,10 @@ describe('The device list', () => {
     ]);
   });
 
-  it("cleans hidden characters out of the server's model and the serial", () => {
-    const l = line('R\u00ad58', 'device', { model: 'Pixel\u061c_8\u{E0041}', transport_id: '3' });
-    expect(devicesFrom([l], new Map())[0]).toMatchObject({ label: 'Pixel 8' });
-    const bare = line('R\u206658\u2060', 'device');
-    expect(devicesFrom([bare], new Map())[0]).toMatchObject({ label: 'R58' });
+  it("cleans hidden characters out of the server's model", () => {
+    // A serial is printable ASCII (parseDeviceList refuses others), and is used as it is.
+    const l = line('R58', 'device', { model: 'Pixel\u061c_8\u{E0041}', transport_id: '3' });
+    expect(devicesFrom([l], new Map())[0]).toMatchObject({ serial: 'R58', label: 'Pixel 8' });
   });
 
   it("uses the server's model until the device has been read, then what was read", () => {

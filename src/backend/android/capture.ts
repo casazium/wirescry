@@ -155,7 +155,9 @@ export class CaptureRecords {
       if (!ID.test(id)) continue;
       try {
         const value: unknown = JSON.parse(await readFile(path.join(this.dir, name), 'utf8'));
-        if (isRecord(value) && value.id === id) records.push(value);
+        // Cleaned again: one saved by an earlier Wirescry could hold characters cleaned out since.
+        if (isRecord(value) && value.id === id)
+          records.push({ ...value, label: cleanText(value.label) ?? 'Android device' });
       } catch {
         // Unreadable: leave it for the user.
       }

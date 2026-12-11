@@ -209,6 +209,28 @@ describe("Judging a device's proxy", () => {
 });
 
 describe('Capture', () => {
+  it('cleans a saved name again when reading records an earlier Wirescry wrote', async () => {
+    const saved = {
+      version: 1,
+      id: ID,
+      label: 'Pi\u00adxel\u061c 8\u{E0041}',
+      previousProxy: null,
+      devicePort: 40000,
+      hostPort: 9001,
+      startedAt: '2026-12-01T00:00:00.000Z',
+    };
+    await writeFile(path.join(dir, `${ID}.json`), JSON.stringify(saved));
+    const hidden = { ...saved, id: 'b'.repeat(32), label: '\u00ad\u{E0041}' };
+    await writeFile(path.join(dir, `${hidden.id}.json`), JSON.stringify(hidden));
+    const list = await new CaptureRecords(dir).list();
+    expect(list.map((r) => [r.id, r.label]).sort()).toEqual([
+      [ID, 'Pixel 8'],
+      ['b'.repeat(32), 'Android device'],
+    ]);
+    // Everything else as saved.
+    expect(list.find((r) => r.id === ID)).toEqual({ ...saved, label: 'Pixel 8' });
+  });
+
   it('records first, then adds the reverse rule and the proxy, and reads it back', async () => {
     const { device, listeners, records, capture } = setup({ random: () => 0.5 });
     expect(await capture.capture(PIXEL)).toEqual({});
