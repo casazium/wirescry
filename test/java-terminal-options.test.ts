@@ -244,19 +244,25 @@ describe('the setup lines, in real shells', () => {
   const pwsh = ['pwsh', 'powershell'].find(
     (p) => spawnSync(p, ['-NoProfile', '-Command', 'exit 0']).status === 0,
   );
-  it.runIf(pwsh)('PowerShell keeps the user’s own, or replaces Wirescry’s', () => {
-    for (const [, before, after] of cases.filter(([n]) => n !== 'empty')) {
-      expect(
-        inShell(
-          pwsh!,
-          ['-NoProfile', '-Command'],
-          shellSnippet(ours, 'powershell'),
-          '[Console]::Out.Write($env:JAVA_TOOL_OPTIONS)',
-          before,
-        ),
-      ).toBe(after);
-    }
-  });
+  // One test a case, each with time for a cold start: on a Windows runner a PowerShell can take
+  // several seconds to start, and three in one test once passed the 20 seconds.
+  for (const [name, before, after] of cases.filter(([n]) => n !== 'empty')) {
+    it.runIf(pwsh)(
+      `PowerShell keeps the user’s own, or replaces Wirescry’s: ${name}`,
+      () => {
+        expect(
+          inShell(
+            pwsh!,
+            ['-NoProfile', '-Command'],
+            shellSnippet(ours, 'powershell'),
+            '[Console]::Out.Write($env:JAVA_TOOL_OPTIONS)',
+            before,
+          ),
+        ).toBe(after);
+      },
+      60_000,
+    );
+  }
 
   it('Command Prompt sets it outright', () => {
     expect(shellSnippet(ours, 'cmd')).toContain(`set "JAVA_TOOL_OPTIONS=${OURS}"`);

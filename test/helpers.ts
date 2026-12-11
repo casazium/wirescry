@@ -339,3 +339,22 @@ export async function localhostCertificate(ca: {
   };
   return (await getCA(ca)).generateCertificate('localhost');
 }
+
+/**
+ * Runs `task`, and again after each wait in `waitsMs` while it fails; the last failure is thrown.
+ * For what a short outage elsewhere can fail, such as pulling an image from Docker Hub.
+ */
+export async function retried<T>(
+  task: () => Promise<T>,
+  waitsMs: readonly number[],
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<T> {
+  for (const wait of waitsMs) {
+    try {
+      return await task();
+    } catch {
+      await sleep(wait);
+    }
+  }
+  return task();
+}
