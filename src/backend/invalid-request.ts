@@ -112,9 +112,15 @@ function usableHost(host: string | undefined): string | undefined {
   // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
   // so a bidi control there could make the row show another host), or a URL's other parts: not a
   // host. The Host header's own value, cleaned, is tried next.
-  if (!host || host.length > MAX_HOST || /[\s/\\?#@]/.test(host) || HIDDEN.test(host)) return undefined;
+  if (!host || host.length > MAX_HOST) return undefined;
   // The name, and the port after its last colon (after the brackets of an IPv6 address).
   const colon = host.startsWith('[') ? host.indexOf(']') + 1 : host.lastIndexOf(':');
+  // Characters outside ASCII in the port are shown as U+FFFD (below), so only its ASCII is checked
+  // here: a header's bytes come as latin1, and a UTF-8 digit's can read as a no-break space
+  // (\u0660, D9 A0) or a control, which left a refused request with no row.
+  const checked =
+    colon > 0 ? host.slice(0, colon) + host.slice(colon).replace(/[\u0080-\u{10ffff}]/gu, '') : host;
+  if (/[\s/\\?#@]/.test(checked) || HIDDEN.test(checked)) return undefined;
   // No name before the port (":80", as Mockttp gives for http:///p): no host.
   if (colon === 0 && host.startsWith(':')) return undefined;
   const name = colon > 0 ? host.slice(0, colon) : host;

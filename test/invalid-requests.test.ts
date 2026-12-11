@@ -384,6 +384,23 @@ describe('requests the proxy cannot read', () => {
     expect(seen.some((line) => line.includes('/plain-port-e1'))).toBe(false);
   });
 
+  it('shows a request whose Host port has digits outside ASCII, which left no row', async () => {
+    // Arabic-Indic ٨٠ is D9 A8 D9 A0: read as latin1, A0 is a no-break space, which made the whole
+    // Host no host to show.
+    const answer = await rawExchange(backend.proxyPort, [
+      Buffer.from('GET /arabic-port HTTP/1.1\r\nHost: localhost:\u0668\u0660\r\n\r\n', 'utf8'),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/arabic-port');
+    expect(row).toMatchObject({
+      host: 'localhost:\uFFFD\uFFFD\uFFFD\uFFFD',
+      path: '/arabic-port',
+      status: 400,
+    });
+    expect(row.failure!.message).toContain('Invalid port');
+    expect(seen.some((line) => line.includes('/arabic-port'))).toBe(false);
+  });
+
   it('refuses port 0, which Node took as none and sent on to port 80, and ports over 65535', async () => {
     for (const port of ['0', '65536']) {
       const tag = `/range-${port}`;

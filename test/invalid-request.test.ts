@@ -802,6 +802,22 @@ describe('reading a client-error event', () => {
     // Characters outside ASCII in a port are shown as U+FFFD, so a port can't hold a name.
     expect(at('/p', [['Host', 'a.test:\u00e9']])).toBe('a.test:\uFFFD');
     expect(at('/p', [['Host', 'x:g\u043e\u043egle.com']])).toBe('x:g\uFFFD\uFFFDgle.com');
+    // A header comes as latin1: a UTF-8 digit's bytes in a port can read as a no-break space (٨٠,
+    // D9 A8 D9 A0) or a control (full-width ８, EF BC 98). Shown as U+FFFD, it's a row's host.
+    const latin1 = (text: string) => Buffer.from(text, 'utf8').toString('latin1');
+    expect(at('/p', [['Host', `x.test:${latin1('\u0668\u0660')}`]])).toBe('x.test:\uFFFD\uFFFD\uFFFD\uFFFD');
+    expect(at('/p', [['Host', `x.test:8${latin1('\u0660')}`]])).toBe('x.test:8\uFFFD\uFFFD');
+    expect(at('/p', [['Host', `x.test:${latin1('\uff18')}`]])).toBe('x.test:\uFFFD\uFFFD\uFFFD');
+    expect(at('http://x.test:abc\u00a0/p')).toBe('x.test:abc\uFFFD');
+    // In a name, a space or a hidden character still means no host; in a port, an ASCII space too.
+    expect(at('/p', [['Host', `x${latin1('\u0660')}.test:80`]])).toBeUndefined();
+    expect(at('/p', [['Host', 'x\u00a0.test']])).toBeUndefined();
+    expect(at('/p', [['Host', 'x.test:8 0']])).toBeUndefined();
+    expect(at('http://x\u00ad.test:abc/p')).toBeUndefined();
+    // An ASCII control in a URL's port (not cleaned, as a header is) still means no host.
+    for (const url of ['http://x.test:a\u001bb/p', 'x.test:8\u001b[2J/p', 'http://x.test:8\u007f/p']) {
+      expect(at(url), JSON.stringify(url)).toBeUndefined();
+    }
     // After an IPv6 address's brackets, only a port.
     expect(at('/p', [['Host', '[::1]:8080']])).toBe('[::1]:8080');
     expect(at('/p', [['Host', '[a]g\u043e\u043egle.com']])).toBeUndefined();
