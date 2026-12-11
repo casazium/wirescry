@@ -23,7 +23,10 @@ export function cutWhole(text: string, max: number): string {
   return out || [...text].slice(0, max).join('');
 }
 
-/** As cutWhole, but keeping the end of `text`: its last `max` code points, whole characters only. */
+/**
+ * As cutWhole, but keeping the end of `text`: its last `max` code points, whole characters only.
+ * Its fallback, when the last character alone is over `max`, can split that character too.
+ */
 export function cutWholeEnd(text: string, max: number): string {
   if ([...text].length <= max) return text;
   const pieces = [...graphemes.segment(text)].map(({ segment }) => segment);

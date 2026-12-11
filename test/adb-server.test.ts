@@ -228,7 +228,9 @@ describe('Starting the ADB server', () => {
     expect(long.endsWith('error: cannot bind to 127.0.0.1:5037 * failed to start daemon')).toBe(true);
     expect(long).toContain(' … ');
     expect([...long].length).toBeLessThanOrEqual(2003);
-    expect(await failed('x'.repeat(1946))).not.toContain('…');
+    // 45 characters before adb's message: 2,000 in all are shown whole, 2,001 are cut.
+    expect(await failed('x'.repeat(1955))).not.toContain('…');
+    expect(await failed('x'.repeat(1956))).toContain(' … ');
     // Plain text is kept as it is.
     expect(await failed('spawn EACCES')).toBe('Couldn’t start the ADB server with /sdk/adb: spawn EACCES');
   });
