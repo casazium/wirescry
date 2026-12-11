@@ -6,6 +6,7 @@ import type {
   ExchangeSummary,
   FormattedBody,
   Header,
+  UrlUserInfo,
 } from '../../shared/api';
 import { binaryHeaderHex, describeGrpcTimeout, grpcStatusName, isGrpcClientCancel } from '../../shared/grpc';
 import type { Command } from './api-client';
@@ -156,6 +157,13 @@ function Body({
     </>
   );
 }
+
+/** What the client put before a URL's host, as the note names it. */
+const USER_INFO_NAMES: Record<UrlUserInfo, string> = {
+  user: 'a user name',
+  password: 'a password',
+  both: 'a user name and password',
+};
 
 function ms(from: number | undefined, to: number | undefined): string {
   return from !== undefined && to !== undefined ? `${Math.max(0, Math.round(to - from))} ms` : '–';
@@ -474,6 +482,14 @@ export function DetailPane({
           <p className="note">
             This request is from before Wirescry’s proxy restarted. Its headers and bodies were lost; only the
             summary is left.
+          </p>
+        )}
+        {detail?.urlUserInfo && (
+          <p className="note">
+            The client put {USER_INFO_NAMES[detail.urlUserInfo]} in the URL. Wirescry didn’t send{' '}
+            {detail.urlUserInfo === 'both' ? 'them' : 'it'} on, so the URL is shown without{' '}
+            {detail.urlUserInfo === 'both' ? 'them' : 'it'}. To log in, a client sends a user name and
+            password in an Authorization header.
           </p>
         )}
         <section>
