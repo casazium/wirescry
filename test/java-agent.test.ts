@@ -132,6 +132,21 @@ function expectStillRunning(r: Run) {
  */
 const untilStatus = (agent: { dir: string }) => [`watch=${path.join(agent.dir, 'status')}`, 'until-status'];
 
+/**
+ * How long a program takes here, now, to show its first status with this agent folder's settings:
+ * from its start to its end at that status. A test that checks no status comes runs its programs
+ * at least twice this long, so a busy machine can't end them before a status would have come; and
+ * a status coming at all shows that what the test breaks works when it isn't broken.
+ */
+async function statusTime(java: string, agent: { dir: string; stub: string }): Promise<number> {
+  const begin = performance.now();
+  const r = probe(java, 30_000, [`-javaagent:${agent.stub}`], untilStatus(agent));
+  expect(await r.exit).toBe(0);
+  await r.closed; // all its output read
+  expect(r.stdout(), 'no status within 30 s').toContain(`status seen${os.EOL}`);
+  return Math.ceil(performance.now() - begin);
+}
+
 describe.skipIf(!buildJava)('the Java agent', () => {
   it('builds the same jars from the same sources, on one machine', async () => {
     const again = await buildJavaAgent(path.join(shared.work, 'build-again'));
@@ -258,11 +273,16 @@ describe.skipIf(!buildJava)('the Java agent', () => {
       it('waits as long as its settings ask before the first status', async () => {
         // The most the settings allow: no status can come before a minute, however slow the machine.
         // An agent that wrote at once shows one a second in; one that kept its 5 s default, about
-        // 5 s in, on a machine quick enough. Either shows during this 10 s program.
+        // 5 s in. Either shows during this program: at least twice as long as one with the default
+        // takes here to show its status.
+        const long = Math.max(
+          10_000,
+          2 * (await statusTime(java, await agentFolder({ statusDelayMs: undefined }))),
+        );
         const agent = await agentFolder({ statusDelayMs: 60_000 });
         const r = probe(
           java,
-          10_000,
+          long,
           [`-javaagent:${agent.stub}`],
           [`watch=${path.join(agent.dir, 'status')}`],
         );
@@ -271,7 +291,7 @@ describe.skipIf(!buildJava)('the Java agent', () => {
         expect(r.stdout()).toBe(`started${os.EOL}done${os.EOL}`);
         expect(r.stderr()).toBe('');
         expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
-      }, 60_000);
+      }, 150_000);
 
       it('adds little to a program’s start', async () => {
         const agent = await agentFolder({ statusDelayMs: undefined });
@@ -381,8 +401,10 @@ describe.skipIf(!buildJava)('the Java agent', () => {
 
       it(
         'never stops a program: a missing agent jar, or names Wirescry would never write',
-        { timeout: 90_000 },
+        { timeout: 240_000 },
         async () => {
+          // Each program runs long enough for a loaded agent's first status file, had it loaded.
+          const long = Math.max(5000, 2 * (await statusTime(java, await agentFolder())));
           const agent = await agentFolder();
           const file = path.join(agent.dir, 'control.properties');
           const good = await readFile(file, 'utf8');
@@ -396,9 +418,7 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             `jars/wirescry-agent-impl-0/../${path.basename(agent.impl)}`,
           ]) {
             await writeWhole(file, good.replace(/impl=.*/, `impl=${impl}`));
-            // Long enough for a loaded agent's first status file (a second in), had it loaded, even
-            // on a loaded Windows runner where that write can come seconds late.
-            const r = probe(java, 5000, [`-javaagent:${agent.stub}`]);
+            const r = probe(java, long, [`-javaagent:${agent.stub}`]);
             expect(await r.exit).toBe(0);
             expect(r.stdout()).toBe(`started${os.EOL}done${os.EOL}`);
             expect(r.stderr()).toBe('');
@@ -407,16 +427,20 @@ describe.skipIf(!buildJava)('the Java agent', () => {
         },
       );
 
-      it('never loads the agent from a control file naming it twice', { timeout: 45_000 }, async () => {
+      it('never loads the agent from a control file naming it twice', { timeout: 120_000 }, async () => {
         const agent = await agentFolder();
         const file = path.join(agent.dir, 'control.properties');
         const good = await readFile(file, 'utf8');
+        // An agent that loads and finds its settings bad writes a status after its default 5 s:
+        // timed here, with a protocol it doesn't know.
+        const bad = await agentFolder();
+        await writeWhole(path.join(bad.dir, 'control.properties'), good.replace('protocol=1', 'protocol=2'));
+        const long = Math.max(9000, 2 * (await statusTime(java, bad)));
         // Had the stub taken the second name, the agent would load, find the key twice, and write
         // a status file after its default 5 s.
         const names = `jars/wirescry-agent-impl-0.0.0-missing.jar\nimpl=${agent.impl}`;
         await writeWhole(file, good.replace(/impl=.*/, `impl=${names}`));
-        // 4 s past the default delay, so a late write would still be seen.
-        const r = probe(java, 9000, [`-javaagent:${agent.stub}`]);
+        const r = probe(java, long, [`-javaagent:${agent.stub}`]);
         expect(await r.exit).toBe(0);
         expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
       });
@@ -460,27 +484,32 @@ describe.skipIf(!buildJava)('the Java agent', () => {
         },
       );
 
-      it.skipIf(!posix)('refuses files other users can change, and the program still runs', async () => {
-        const agent = await agentFolder();
-        await chmod(agent.dir, 0o770);
-        // Each runs long enough for a loaded agent's first status file (a second in).
-        const r = probe(java, 2000, [`-javaagent:${agent.stub}`]);
-        expect(await r.exit).toBe(0);
-        expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
-        await chmod(agent.dir, 0o700);
-        await chmod(path.join(agent.dir, agent.impl), 0o666);
-        const r2 = probe(java, 2000, [`-javaagent:${agent.stub}`]);
-        expect(await r2.exit).toBe(0);
-        expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
-        // A link in place of the jar, even to a private copy: a link could be pointed elsewhere.
-        const copy = path.join(path.dirname(agent.dir), 'copy.jar');
-        await rename(path.join(agent.dir, agent.impl), copy);
-        await chmod(copy, 0o600);
-        await symlink(copy, path.join(agent.dir, agent.impl));
-        const r3 = probe(java, 2000, [`-javaagent:${agent.stub}`]);
-        expect(await r3.exit).toBe(0);
-        expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
-      });
+      it.skipIf(!posix)(
+        'refuses files other users can change, and the program still runs',
+        async () => {
+          // Each runs long enough for a loaded agent's first status file.
+          const long = Math.max(2000, 2 * (await statusTime(java, await agentFolder())));
+          const agent = await agentFolder();
+          await chmod(agent.dir, 0o770);
+          const r = probe(java, long, [`-javaagent:${agent.stub}`]);
+          expect(await r.exit).toBe(0);
+          expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
+          await chmod(agent.dir, 0o700);
+          await chmod(path.join(agent.dir, agent.impl), 0o666);
+          const r2 = probe(java, long, [`-javaagent:${agent.stub}`]);
+          expect(await r2.exit).toBe(0);
+          expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
+          // A link in place of the jar, even to a private copy: a link could be pointed elsewhere.
+          const copy = path.join(path.dirname(agent.dir), 'copy.jar');
+          await rename(path.join(agent.dir, agent.impl), copy);
+          await chmod(copy, 0o600);
+          await symlink(copy, path.join(agent.dir, agent.impl));
+          const r3 = probe(java, long, [`-javaagent:${agent.stub}`]);
+          expect(await r3.exit).toBe(0);
+          expect(await readdir(path.join(agent.dir, 'status'))).toEqual([]);
+        },
+        150_000,
+      );
 
       it.skipIf(!posix)('turns off when the control file becomes writable by others', async () => {
         const agent = await agentFolder();
