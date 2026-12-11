@@ -814,6 +814,18 @@ describe('reading a client-error event', () => {
     expect(at('/p', [['Host', 'x\u00a0.test']])).toBeUndefined();
     expect(at('/p', [['Host', 'x.test:8 0']])).toBeUndefined();
     expect(at('http://x\u00ad.test:abc/p')).toBeUndefined();
+    // A hidden character in a URL's port is shown as U+FFFD too: that URL's own host, and its path,
+    // rather than the Host header's (as when the whole host was refused).
+    expect(
+      parseClientError(
+        event({ method: 'GET', url: 'http://x.test:\u202e80/p', rawHeaders: [['Host', 'b.test']] }),
+      ),
+    ).toMatchObject({ host: 'x.test:\uFFFD80', path: '/p' });
+    // After an IPv6 address's brackets: a hidden character in the port is U+FFFD; anything but a
+    // port there is no host.
+    expect(at('/p', [['Host', '[::1]:\u202e']])).toBe('[::1]:\uFFFD');
+    expect(at('/p', [['Host', '[::1]\u00a0']])).toBeUndefined();
+    expect(at('/p', [['Host', '[::1]\u202e:80']])).toBeUndefined();
     // An ASCII control in a URL's port (not cleaned, as a header is) still means no host.
     for (const url of ['http://x.test:a\u001bb/p', 'x.test:8\u001b[2J/p', 'http://x.test:8\u007f/p']) {
       expect(at(url), JSON.stringify(url)).toBeUndefined();
