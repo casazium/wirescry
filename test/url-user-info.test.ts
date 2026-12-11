@@ -33,6 +33,14 @@ describe('urlUserInfo', () => {
     expect(urlUserInfo(given)).toEqual({ url: shown, userInfo });
   });
 
+  it('ends them at a backslash, as a URL parser does: an @ after one is in the path', () => {
+    expect(urlUserInfo('http://h.test\\a@b.test/c')).toEqual({ url: 'http://h.test\\a@b.test/c' });
+    expect(urlUserInfo('http://u:p@h.test\\a@b.test/c')).toEqual({
+      url: 'http://h.test\\a@b.test/c',
+      userInfo: 'both',
+    });
+  });
+
   it('says nothing of an @ with nothing before it, but takes the @ out', () => {
     expect(urlUserInfo('http://@a.test/p')).toEqual({ url: 'http://a.test/p' });
   });
@@ -198,6 +206,8 @@ describe('a URL with a user name and password through the proxy', () => {
     const { summary, detail } = await row('/python');
     expect(summary.url).toBe(`http://${up}/python`);
     expect(detail.urlUserInfo).toBe('both');
+    // The detail keeps the Host header as it came, which the note then names.
+    expect(detail.requestHeaders).toContainEqual(['Host', `alice:Zq7mWv2Rk9Tx@${up}`]);
     // Forwarded as the client sent it: only the URL is changed.
     expect(seen.find((s) => s.path === '/python')?.host).toBe(`alice:Zq7mWv2Rk9Tx@${up}`);
 

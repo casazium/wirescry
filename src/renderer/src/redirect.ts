@@ -26,11 +26,16 @@ export function redirectTarget(
   }
 }
 
-/** A URL as it's requested: the part after "#" never reaches the server. */
+/**
+ * A URL as it's requested: the part after "#" never reaches the server, and a row's URL has no
+ * user name or password (see urlUserInfo), so a Location with them still finds its follow-up.
+ */
 function requested(url: string): string | undefined {
   try {
     const parsed = new URL(url);
     parsed.hash = '';
+    parsed.username = '';
+    parsed.password = '';
     return parsed.href;
   } catch {
     return undefined;

@@ -240,14 +240,18 @@ export function targetWithoutUserInfo(target: string): string {
 
 /**
  * A captured URL with its user name and password (`user:password@`) taken out, and which of them it
- * had. Wirescry sends a server only the path, so they never reach it (nor do they without a proxy);
- * a row shows the URL as sent, and says the client put them there. Some clients do (Java's,
- * Python's urllib); curl and Go send them as an Authorization header instead.
+ * had. Wirescry sends a server only the URL's path (as a client does without a proxy), so a row
+ * shows the URL without them, and says the client put them there. Some clients do (Java's,
+ * Python's urllib); curl and Go send them as an Authorization header instead. (Python's also puts
+ * them in Host, which is sent as it came, and masked.)
+ *
+ * The authority ends at `/`, `?`, `#` or `\`, as a URL parser reads http, https, ws and wss URLs:
+ * after a `\` an @ is the path's, so the host shown is the one the request went to.
  */
 export function urlUserInfo(url: string): { url: string; userInfo?: UrlUserInfo } {
   const from = SCHEME.exec(url)?.[0].length ?? 0;
   const rest = url.slice(from);
-  const end = rest.search(/[/?#]/);
+  const end = rest.search(/[/?#\\]/);
   const authority = end < 0 ? rest : rest.slice(0, end);
   const at = authority.lastIndexOf('@');
   if (at < 0) return { url };
@@ -257,7 +261,7 @@ export function urlUserInfo(url: string): { url: string; userInfo?: UrlUserInfo 
   const password = colon < 0 ? '' : info.slice(colon + 1);
   const userInfo: UrlUserInfo | undefined =
     user && password ? 'both' : user ? 'user' : password ? 'password' : undefined;
-  return { url: targetWithoutUserInfo(url), ...(userInfo ? { userInfo } : {}) };
+  return { url: url.slice(0, from) + rest.slice(at + 1), ...(userInfo ? { userInfo } : {}) };
 }
 
 /** Mockttp's message, with the user name and password taken out of the target it quotes. */

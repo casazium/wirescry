@@ -165,6 +165,31 @@ const USER_INFO_NAMES: Record<UrlUserInfo, string> = {
   both: 'a user name and password',
 };
 
+/**
+ * Says the client put a user name or password in the URL, which is shown without them: Wirescry
+ * sends a server only the path. A Host header holding them too (Python's urllib) was sent as it came.
+ */
+function UserInfoNote({
+  detail,
+  userInfo,
+}: {
+  detail: ExchangeDetail;
+  userInfo: UrlUserInfo;
+}): React.JSX.Element {
+  const them = userInfo === 'both' ? 'them' : 'it';
+  const inHost = detail.requestHeaders.some(
+    ([name, value]) => name.toLowerCase() === 'host' && value.includes('@'),
+  );
+  return (
+    <p className="note">
+      The client put {USER_INFO_NAMES[userInfo]} in the URL. Wirescry sends a server only a URL’s path, so the
+      URL is shown without {them}.
+      {inHost && ` The client’s Host header has ${them} too, and was sent on as it came.`} To log in, a client
+      sends a user name and password in an Authorization header.
+    </p>
+  );
+}
+
 function ms(from: number | undefined, to: number | undefined): string {
   return from !== undefined && to !== undefined ? `${Math.max(0, Math.round(to - from))} ms` : '–';
 }
@@ -484,14 +509,7 @@ export function DetailPane({
             summary is left.
           </p>
         )}
-        {detail?.urlUserInfo && (
-          <p className="note">
-            The client put {USER_INFO_NAMES[detail.urlUserInfo]} in the URL. Wirescry didn’t send{' '}
-            {detail.urlUserInfo === 'both' ? 'them' : 'it'} on, so the URL is shown without{' '}
-            {detail.urlUserInfo === 'both' ? 'them' : 'it'}. To log in, a client sends a user name and
-            password in an Authorization header.
-          </p>
-        )}
+        {detail?.urlUserInfo && <UserInfoNote detail={detail} userInfo={detail.urlUserInfo} />}
         <section>
           <h2 ref={overviewHeading} tabIndex={-1}>
             Overview

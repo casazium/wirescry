@@ -181,7 +181,8 @@ export interface ExchangeDetail {
   fromThisComputer?: true;
   /**
    * The client put a user name, a password or both in the URL (`user:password@`). They're taken out
-   * of the URL shown: Wirescry doesn't send them on, and they aren't kept.
+   * of the URL shown: Wirescry sends the server only the URL's path. (A Host header holding them,
+   * as Python's urllib sends, is kept and sent as it came.)
    */
   urlUserInfo?: UrlUserInfo;
 }

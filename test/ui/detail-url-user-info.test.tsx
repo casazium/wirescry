@@ -10,8 +10,12 @@ import { detail, summary } from './fixtures';
 
 const s = summary('a', { url: 'http://api.test/items', path: '/items' });
 
-async function show(userInfo?: UrlUserInfo) {
-  const d: ExchangeDetail = { ...detail(s, 'm'), ...(userInfo ? { urlUserInfo: userInfo } : {}) };
+async function show(userInfo?: UrlUserInfo, host = 'api.test') {
+  const d: ExchangeDetail = {
+    ...detail(s, 'm'),
+    requestHeaders: [['Host', host]],
+    ...(userInfo ? { urlUserInfo: userInfo } : {}),
+  };
   const send = vi.fn(async (command: { command: string }) => (command.command === 'getExchange' ? d : null));
   render(
     <DetailPane summary={s} send={send as never} onClose={() => undefined} actions={[]} stale={false} />,
@@ -20,30 +24,37 @@ async function show(userInfo?: UrlUserInfo) {
   await act(async () => undefined);
 }
 
+const LOG_IN = 'To log in, a client sends a user name and password in an Authorization header.';
+
 describe('a URL the client put a user name or password in', () => {
   it.each([
     [
       'both',
-      'The client put a user name and password in the URL. Wirescry didn’t send them on, so the URL is shown without them.',
+      'The client put a user name and password in the URL. Wirescry sends a server only a URL’s path, so the URL is shown without them.',
     ],
     [
       'user',
-      'The client put a user name in the URL. Wirescry didn’t send it on, so the URL is shown without it.',
+      'The client put a user name in the URL. Wirescry sends a server only a URL’s path, so the URL is shown without it.',
     ],
     [
       'password',
-      'The client put a password in the URL. Wirescry didn’t send it on, so the URL is shown without it.',
+      'The client put a password in the URL. Wirescry sends a server only a URL’s path, so the URL is shown without it.',
     ],
   ] as const)('says so for %s, and how a client logs in', async (userInfo, said) => {
     await show(userInfo);
-    const note = screen.getByText(/The client put/);
-    expect(note.textContent).toBe(
-      `${said} To log in, a client sends a user name and password in an Authorization header.`,
+    expect(screen.getByText(/The client put/).textContent).toBe(`${said} ${LOG_IN}`);
+  });
+
+  it('says a Host header holding them was sent on as it came', async () => {
+    await show('both', 'alice:pw@api.test');
+    expect(screen.getByText(/The client put/).textContent).toBe(
+      'The client put a user name and password in the URL. Wirescry sends a server only a URL’s path, so the URL is shown without them. The client’s Host header has them too, and was sent on as it came. ' +
+        LOG_IN,
     );
   });
 
-  it('says nothing when the URL had none', async () => {
-    await show();
+  it('says nothing when the URL had none, even with an @ in Host', async () => {
+    await show(undefined, 'alice:pw@api.test');
     expect(screen.queryByText(/The client put/)).toBeNull();
     expect(screen.getByText('Overview')).toBeTruthy();
   });
