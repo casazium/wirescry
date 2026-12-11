@@ -140,7 +140,7 @@ const ERROR_TAIL = 1_400;
  * An error as the Android section shows it: one line, nothing hidden. A long one keeps its start
  * (what failed) and its end, where adb puts its reason after its startup log.
  */
-function shownError(message: string): string {
+export function shownError(message: string): string {
   const cleaned = cleanText(message, Number.MAX_SAFE_INTEGER);
   if (!cleaned) return 'No reason given.';
   if ([...cleaned].length <= ERROR_HEAD + ERROR_TAIL) return cleaned;

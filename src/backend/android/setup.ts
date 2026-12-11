@@ -11,7 +11,7 @@ import {
   type AdbEndpoint,
   type DeviceTracker,
 } from './adb-client';
-import { ensureAdbServer, findAdb, noAdb, type RunFile } from './adb-server';
+import { ensureAdbServer, findAdb, noAdb, shownError, type RunFile } from './adb-server';
 import { CaptureRecords, DeviceCapture, MANUAL_FIX, type CaptureTarget } from './capture';
 import { DeviceCertificates } from './certificates';
 import { Refusals } from '../refusals';
@@ -346,7 +346,8 @@ export class AndroidSetup {
     try {
       endpoint = (this.options.endpoint ?? (() => adbEndpoint()))();
     } catch (error) {
-      this.set({ state: 'failed', error: (error as Error).message, devices: [] });
+      // It quotes the user's ADB_SERVER_SOCKET or ANDROID_ADB_SERVER_PORT as set, line breaks and all.
+      this.set({ state: 'failed', error: shownError((error as Error).message), devices: [] });
       return;
     }
     this.endpoint = endpoint;

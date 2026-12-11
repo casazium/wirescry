@@ -4,7 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AdbEndpoint } from '../src/backend/android/adb-client';
+import { adbEndpoint, type AdbEndpoint } from '../src/backend/android/adb-client';
 import type { DeviceInfo } from '../src/backend/android/devices';
 import { CaptureRecords } from '../src/backend/android/capture';
 import { AndroidSetup, type AndroidSetupOptions } from '../src/backend/android/setup';
@@ -431,6 +431,18 @@ describe('Android setup', () => {
     expect(setup.status()).toEqual({
       state: 'failed',
       error: 'ADB_SERVER_SOCKET points at 10.0.0.5.',
+      devices: [],
+    });
+  });
+
+  it('shows an ADB address setting it quotes on one line, without hidden characters', async () => {
+    const { setup } = setupWith({
+      endpoint: () => adbEndpoint({ ADB_SERVER_SOCKET: 'tcp:a\nb\u202e' }),
+    });
+    await setup.start();
+    expect(setup.status()).toEqual({
+      state: 'failed',
+      error: 'ADB_SERVER_SOCKET is "tcp:a b", which Wirescry can\'t use: only tcp:host:port is supported.',
       devices: [],
     });
   });
