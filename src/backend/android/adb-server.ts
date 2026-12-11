@@ -3,6 +3,8 @@ import { accessSync, constants, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { adbServerVersion, DEFAULT_ADB_PORT, type AdbEndpoint } from './adb-client';
+import { cutWhole, cutWholeEnd } from '../../shared/cut';
+import { cleanText } from './text';
 
 /**
  * Finding the user's adb and starting its server when none runs. Wirescry doesn't bundle adb
@@ -131,6 +133,22 @@ export interface EnsureOptions {
   timeoutMs?: number;
 }
 
+const ERROR_HEAD = 600;
+const ERROR_TAIL = 1_400;
+
+/**
+ * An error as the Android section shows it: one line, nothing hidden. A long one keeps its start
+ * (what failed) and its end, where adb puts its reason after its startup log.
+ */
+export function shownError(message: string): string {
+  const cleaned = cleanText(message, Number.MAX_SAFE_INTEGER);
+  if (!cleaned) return 'No reason given.';
+  if ([...cleaned].length <= ERROR_HEAD + ERROR_TAIL) return cleaned;
+  const head = cutWhole(cleaned, ERROR_HEAD).trimEnd();
+  const tail = cutWholeEnd(cleaned, ERROR_TAIL).trimStart();
+  return `${head} … ${tail}`;
+}
+
 /**
  * Checks for a running server, starting one with the user's adb only if nothing is listening.
  * A server that answers is never restarted, even an old one.
@@ -141,7 +159,7 @@ export async function ensureAdbServer(options: EnsureOptions): Promise<AdbServer
     return { state: 'running', version: await version(), started: false };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ECONNREFUSED') return { state: 'failed', error: (error as Error).message };
+    if (code !== 'ECONNREFUSED') return { state: 'failed', error: shownError((error as Error).message) };
   }
   if (!options.start) return { state: 'not-running' };
   const adbPath = options.findAdb();
@@ -152,7 +170,8 @@ export async function ensureAdbServer(options: EnsureOptions): Promise<AdbServer
   } catch (error) {
     return {
       state: 'failed',
-      error: `Couldn’t start the ADB server with ${adbPath}: ${(error as Error).message}`,
+      // execFile's message carries adb's own output, several lines of it.
+      error: shownError(`Couldn’t start the ADB server with ${adbPath}: ${(error as Error).message}`),
       adbPath,
     };
   }

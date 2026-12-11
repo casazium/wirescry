@@ -196,6 +196,69 @@ describe('Starting the ADB server', () => {
     expect((state as { error: string }).error).toContain('spawn EACCES');
   });
 
+  it("shows adb's own output on one line, without hidden characters, keeping the start and end of a long one", async () => {
+    const run = (message: string) => async () => {
+      throw new Error(message);
+    };
+    const failed = async (message: string) =>
+      (
+        (await ensureAdbServer({
+          endpoint: { host: '127.0.0.1', port: NOTHING_LISTENS },
+          start: true,
+          findAdb: () => '/sdk/adb',
+          run: run(message),
+        })) as { error: string }
+      ).error;
+    // execFile's message: the command, then the program's own output.
+    expect(
+      await failed('Command failed: /sdk/adb start-server\n* daemon not running\r\nerror: \u202ecannot bind'),
+    ).toBe(
+      'Couldn’t start the ADB server with /sdk/adb: Command failed: /sdk/adb start-server * daemon not running error: cannot bind',
+    );
+    // adb's reason comes last, after its startup log: a long message keeps its start and its end.
+    const log = Array.from({ length: 200 }, (_, i) => `--- adb starting line ${i}`).join('\n');
+    const long = await failed(
+      `Command failed: /sdk/adb start-server\n${log}\nerror: cannot bind to 127.0.0.1:5037\n* failed to start daemon`,
+    );
+    expect(
+      long.startsWith(
+        'Couldn’t start the ADB server with /sdk/adb: Command failed: /sdk/adb start-server --- adb',
+      ),
+    ).toBe(true);
+    expect(long.endsWith('error: cannot bind to 127.0.0.1:5037 * failed to start daemon')).toBe(true);
+    expect(long).toContain(' … ');
+    expect([...long].length).toBeLessThanOrEqual(2003);
+    // 45 characters before adb's message: 2,000 in all are shown whole, 2,001 are cut.
+    expect(await failed('x'.repeat(1955))).not.toContain('…');
+    expect(await failed('x'.repeat(1956))).toContain(' … ');
+    // Plain text is kept as it is.
+    expect(await failed('spawn EACCES')).toBe('Couldn’t start the ADB server with /sdk/adb: spawn EACCES');
+  });
+
+  it('shows what something else on the port sent as escapes, on one line', async () => {
+    // The error quotes the four bytes that came instead of OKAY, or instead of a length: the ADB
+    // client writes any byte outside printable ASCII as \xNN.
+    for (const [reply, shown] of [
+      ['A\nB\u202e', 'The ADB server sent "A\\x0aB\\xe2" instead of OKAY or FAIL.'],
+      ['OKAY\u202e1', 'The ADB server sent a bad length, "\\xe2\\x80\\xae1".'],
+    ] as const) {
+      const other = net.createServer((s) => s.end(reply));
+      await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
+      try {
+        const state = await ensureAdbServer({
+          endpoint: { host: '127.0.0.1', port: (other.address() as net.AddressInfo).port },
+          start: false,
+          findAdb: () => undefined,
+        });
+        const error = (state as { error: string }).error;
+        expect(error).toContain(shown);
+        expect(error).toMatch(/^[\x20-\x7e]+$/);
+      } finally {
+        other.close();
+      }
+    }
+  });
+
   it("doesn't start a server over something else listening on the port", async () => {
     const other = net.createServer((s) => s.end('HTTP/1.1 400 Bad Request\r\n\r\n'));
     await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));

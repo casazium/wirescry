@@ -666,6 +666,8 @@ pre.code.hex {
 .note {
   margin: 4px 0;
   color: var(--muted);
+  /* A note can quote a long path or a program's output with no space to break at. */
+  overflow-wrap: anywhere;
 }
 
 .note.error {

@@ -231,6 +231,14 @@ describe('Capture', () => {
     expect(list.find((r) => r.id === ID)).toEqual({ ...saved, label: 'Pixel 8' });
   });
 
+  it('saves a record it can read back however long the name it was given', async () => {
+    const { records, capture } = setup({ random: () => 0.5 });
+    // 150 flags: 300 code points, 600 UTF-16 units, over what a record may hold.
+    expect(await capture.capture({ ...PIXEL, label: '🇬🇧'.repeat(150) })).toEqual({});
+    const [saved] = await records.list();
+    expect(saved?.label).toBe('🇬🇧'.repeat(50));
+  });
+
   it('records first, then adds the reverse rule and the proxy, and reads it back', async () => {
     const { device, listeners, records, capture } = setup({ random: () => 0.5 });
     expect(await capture.capture(PIXEL)).toEqual({});

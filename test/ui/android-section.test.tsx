@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AndroidDevice, AndroidStatus, ProxyStatus } from '../../src/shared/api';
@@ -144,6 +146,23 @@ describe('Android section', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
     expect(send).toHaveBeenCalledWith({ command: 'androidRefresh' });
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('Android setup is off.'));
+  });
+
+  it('wraps a long error with nowhere to break, such as a path', () => {
+    const error = `Couldn’t start the ADB server with C:\\${'Sdk\\'.repeat(60)}adb.exe`;
+    render(<AndroidSection status={withAndroid({ state: 'failed', error, devices: [] })} send={vi.fn()} />);
+    const shown = screen.getByText(error);
+    const style = document.createElement('style');
+    style.textContent = readFileSync(
+      path.join(import.meta.dirname, '../../src/renderer/src/styles.css'),
+      'utf8',
+    );
+    document.head.append(style);
+    try {
+      expect(getComputedStyle(shown).overflowWrap).toBe('anywhere');
+    } finally {
+      style.remove();
+    }
   });
 
   it("can't check again while disconnected or still looking", () => {

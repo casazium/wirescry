@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ExchangeSummary } from '../../shared/api';
+import { cutWhole } from '../../shared/cut';
 import { exchangeType } from '../../shared/exchange-type';
 import { FAILURE_LABELS } from '../../shared/failure';
 import {
@@ -81,9 +82,8 @@ interface Props {
 
 /** A device's name as a badge: short enough to leave the path in view. */
 function deviceBadge(label: string): string {
-  // By characters, so an emoji isn't cut in half.
-  const chars = [...label];
-  return chars.length > 16 ? `${chars.slice(0, 15).join('').trimEnd()}…` : label;
+  // Between whole characters, so an emoji or a flag isn't cut in half.
+  return [...label].length > 16 ? `${cutWhole(label, 15).trimEnd()}…` : label;
 }
 
 /** A field's text, or "Checking…" said as what it is. */
