@@ -414,7 +414,12 @@ describe('a stream’s binary entries', () => {
 
   it('works through cut entries that end in a long run in slices, each short', () => {
     let m = masking();
-    const r = remaskOf(m);
+    // The slice looks at the clock once to start and once after each entry it looks up.
+    let looks = 0;
+    const r = remaskOf(m, () => {
+      looks++;
+      return performance.now();
+    });
     const asked = askedNow(m);
     const run = bytes(randomBytes(60 * 1024), ' ', 'w'.repeat(4_200));
     for (let i = 0; i < 2_000; i++) r.put(i, entry(run, true), asked, S);
@@ -425,16 +430,22 @@ describe('a stream’s binary entries', () => {
     expect(performance.now() - startedAt).toBeLessThan(100);
     expect(r.working).toBe(true);
     const slices: number[] = [];
+    const lookedUp: number[] = [];
     while (r.working) {
+      looks = 0;
       startedAt = performance.now();
       r.work();
       slices.push(performance.now() - startedAt);
+      lookedUp.push(looks - 1);
     }
-    // A slice runs about 8 ms. Nine in ten must be short: a busy machine can stall one now and
-    // then (CI saw 120 ms), but not most of them.
+    // A slice runs about 8 ms, and stops just after: the middle one must be short. A busy machine
+    // stalls a few (CI saw 120 ms; two suites at once here put one in ten over 25 ms), not half.
     expect(slices.length).toBeGreaterThan(10);
-    slices.sort((a, b) => a - b);
-    expect(slices[Math.floor(slices.length * 0.9)]).toBeLessThan(30);
+    const middle = (all: number[]) => all.sort((a, b) => a - b)[Math.floor(all.length / 2)]!;
+    expect(middle(slices)).toBeLessThan(20);
+    // And it fits several look-ups (about 18 here), so each is well under the slice: a stall
+    // shortens only the slice it hits, and a slow machine slows every look-up alike.
+    expect(middle(lookedUp)).toBeGreaterThanOrEqual(3);
     expect(r.heldAs(0)).toBeUndefined();
   });
 
