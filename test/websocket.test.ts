@@ -150,109 +150,351 @@ describe('WebSocketStore', () => {
     expect(store.bytes).toBe(12);
   });
 
-  it('matches a store that shifts its messages, over random adds, deletes and reads', () => {
-    // The plain way: each connection an array, the oldest shifted off.
-    class Model {
-      conns = new Map<
-        string,
-        { kept: Array<{ index: number; text: string }>; dropped: number; next: number }
-      >();
-      order: Array<{ id: string; m: { index: number; text: string } }> = [];
-      bytes = 0;
-      constructor(readonly max: number) {}
-      add(id: string, text: string) {
-        let c = this.conns.get(id);
-        if (!c) this.conns.set(id, (c = { kept: [], dropped: 0, next: 0 }));
-        const m = { index: c.next++, text };
-        c.kept.push(m);
-        this.order.push({ id, m });
-        this.bytes += text.length;
-        while (this.bytes > this.max && this.order.length > 0) {
-          const { id: oid, m: om } = this.order.shift()!;
-          const oc = this.conns.get(oid);
-          if (!oc || oc.kept[0] !== om) continue;
-          oc.kept.shift();
-          oc.dropped++;
-          this.bytes -= om.text.length;
+  it.each([
+    // 1 in 100 steps tries a delete, and 1 in 40 of those goes ahead.
+    { name: 'far past a small budget, deleting rarely', seed: 7, max: 60, deleteOps: 1, deleteOdds: 40 },
+    // 8 in 100 steps delete.
+    { name: 'mostly under the budget, deleting often', seed: 11, max: 3000, deleteOps: 8, deleteOdds: 1 },
+    // Far under the byte budget but past the number of messages, a third of them empty.
+    {
+      name: 'limited by number, with empty messages',
+      seed: 13,
+      max: 1_000_000,
+      maxMessages: 40,
+      empties: true,
+      deleteOps: 1,
+      deleteOdds: 40,
+    },
+  ])(
+    'matches a store that shifts its messages, over random adds, deletes and reads: $name',
+    ({ seed: firstSeed, max, maxMessages = 250_000, empties = false, deleteOps, deleteOdds }) => {
+      // The plain way: each connection an array, the oldest shifted off.
+      class Model {
+        conns = new Map<
+          string,
+          { kept: Array<{ index: number; text: string }>; dropped: number; next: number }
+        >();
+        order: Array<{ id: string; m: { index: number; text: string } }> = [];
+        bytes = 0;
+        count = 0;
+        constructor(
+          readonly max: number,
+          readonly maxMessages: number,
+        ) {}
+        add(id: string, text: string) {
+          let c = this.conns.get(id);
+          if (!c) this.conns.set(id, (c = { kept: [], dropped: 0, next: 0 }));
+          const m = { index: c.next++, text };
+          c.kept.push(m);
+          this.order.push({ id, m });
+          this.bytes += text.length;
+          this.count++;
+          while ((this.bytes > this.max || this.count > this.maxMessages) && this.order.length > 0) {
+            const { id: oid, m: om } = this.order.shift()!;
+            const oc = this.conns.get(oid);
+            if (!oc || oc.kept[0] !== om) continue;
+            oc.kept.shift();
+            oc.dropped++;
+            this.bytes -= om.text.length;
+            this.count--;
+          }
+        }
+        delete(id: string) {
+          const c = this.conns.get(id);
+          if (!c) return;
+          for (const m of c.kept) this.bytes -= m.text.length;
+          this.count -= c.kept.length;
+          this.conns.delete(id);
+        }
+        get(id: string, after: number, limit: number) {
+          const c = this.conns.get(id);
+          if (!c) return { messages: [] as Array<[number, string]>, dropped: 0, total: 0 };
+          const messages = c.kept
+            .filter((m) => m.index > after)
+            .slice(0, limit)
+            .map((m): [number, string] => [m.index, m.text]);
+          return { messages, dropped: c.dropped, total: c.next };
+        }
+        pick(id: string, indices: number[]) {
+          const c = this.conns.get(id);
+          if (!c) return { messages: [] as Array<[number, string]>, dropped: 0, total: 0 };
+          const messages = indices.flatMap((i): Array<[number, string]> => {
+            const m = c.kept.find((k) => k.index === i);
+            return m ? [[m.index, m.text]] : [];
+          });
+          return { messages, dropped: c.dropped, total: c.next };
         }
       }
-      delete(id: string) {
-        const c = this.conns.get(id);
-        if (!c) return;
-        for (const m of c.kept) this.bytes -= m.text.length;
-        this.conns.delete(id);
-      }
-      get(id: string, after: number, limit: number) {
-        const c = this.conns.get(id);
-        if (!c) return { messages: [] as Array<[number, string]>, dropped: 0, total: 0 };
-        const messages = c.kept
-          .filter((m) => m.index > after)
-          .slice(0, limit)
-          .map((m): [number, string] => [m.index, m.text]);
-        return { messages, dropped: c.dropped, total: c.next };
-      }
-      pick(id: string, indices: number[]) {
-        const c = this.conns.get(id);
-        if (!c) return { messages: [] as Array<[number, string]>, dropped: 0, total: 0 };
-        const messages = indices.flatMap((i): Array<[number, string]> => {
-          const m = c.kept.find((k) => k.index === i);
-          return m ? [[m.index, m.text]] : [];
-        });
-        return { messages, dropped: c.dropped, total: c.next };
-      }
-    }
-    // mulberry32: small, seeded and well mixed, so every choice below is independent of the others.
-    let seed = 7;
-    const rand = (n: number) => {
-      seed = (seed + 0x6d2b79f5) | 0;
-      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
-    };
-    const plain = (r: ReturnType<WebSocketStore['get']>) => ({
-      messages: r.messages.map((m): [number, string] => [
-        m.index,
-        Buffer.from(m.base64, 'base64').toString(),
-      ]),
-      dropped: r.dropped,
-      total: r.total,
-    });
-    const store = new WebSocketStore({ maxTotalBytes: 60 });
-    const model = new Model(60);
-    const ids = ['a', 'b', 'c'];
-    let compared = 0;
-    let mostDropped = 0;
-    for (let step = 0; step < 30_000; step++) {
-      const id = ids[rand(3)]!;
-      const op = rand(100);
-      if (op < 80) {
-        const text = 'x'.repeat(rand(9)) + step;
-        store.add(id, msg(text));
-        model.add(id, text);
-      } else if (op < 81) {
-        // Rarely, so a connection runs long enough to drop thousands.
-        if (rand(40) === 0) {
-          store.delete(id);
-          model.delete(id);
+      // mulberry32: small, seeded and well mixed, so every choice below is independent of the others.
+      let seed = firstSeed;
+      const rand = (n: number) => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+      };
+      const plain = (r: ReturnType<WebSocketStore['get']>) => ({
+        messages: r.messages.map((m): [number, string] => [
+          m.index,
+          Buffer.from(m.base64, 'base64').toString(),
+        ]),
+        dropped: r.dropped,
+        total: r.total,
+      });
+      const store = new WebSocketStore({ maxTotalBytes: max, maxMessages });
+      const model = new Model(max, maxMessages);
+      const ids = ['a', 'b', 'c'];
+      let compared = 0;
+      let mostDropped = 0;
+      let deleted = 0;
+      let deletedUnder = 0;
+      let compacted = 0;
+      let entries = 0;
+      for (let step = 0; step < 30_000; step++) {
+        const id = ids[rand(3)]!;
+        const op = rand(100);
+        if (op < 80) {
+          const text = empties && rand(3) === 0 ? '' : 'x'.repeat(rand(9)) + step;
+          store.add(id, msg(text));
+          model.add(id, text);
+        } else if (op < 80 + deleteOps) {
+          // Rarely in the first setting, so a connection runs long enough to drop thousands.
+          if (rand(deleteOdds) === 0) {
+            if (model.conns.has(id)) {
+              deleted++;
+              if (model.bytes <= max) deletedUnder++;
+            }
+            store.delete(id);
+            model.delete(id);
+          }
+        } else if (op < 93) {
+          const total = model.conns.get(id)?.next ?? 0;
+          const after = [-1, rand(total + 2) - 1, total - 1 - rand(5), rand(total + 1) + 0.5][rand(4)]!;
+          const limit = [500, rand(6), Number.MAX_SAFE_INTEGER][rand(3)]!;
+          expect(plain(store.get(id, after, limit))).toEqual(model.get(id, after, limit));
+          compared++;
+        } else {
+          const total = model.conns.get(id)?.next ?? 0;
+          const indices = Array.from({ length: rand(6) }, () => rand(total + 3) - 1);
+          expect(plain(store.pick(id, indices))).toEqual(model.pick(id, indices));
+          compared++;
         }
-      } else if (op < 93) {
-        const total = model.conns.get(id)?.next ?? 0;
-        const after = [-1, rand(total + 2) - 1, total - 1 - rand(5), rand(total + 1) + 0.5][rand(4)]!;
-        const limit = [500, rand(6), Number.MAX_SAFE_INTEGER][rand(3)]!;
-        expect(plain(store.get(id, after, limit))).toEqual(model.get(id, after, limit));
-        compared++;
+        expect(store.bytes).toBe(model.bytes);
+        mostDropped = Math.max(mostDropped, model.conns.get(id)?.dropped ?? 0);
+        if (step % 50 === 0) {
+          const held = store.holding();
+          // Content is held for kept messages only: dropped and deleted ones' is let go.
+          expect(held.contentBytes).toBe(model.bytes);
+          expect(held.deadCounted).toBe(held.deadFound);
+          expect(held.inSharedBuffers).toBe(0);
+          // The order list holds at most 10,000 dead entries, or no more dead than live ones.
+          const live = [...model.conns.values()].reduce((n, c) => n + c.kept.length, 0);
+          expect(held.entries).toBeLessThanOrEqual(Math.max(live + 10_001, 2 * live));
+          if (held.entries < entries) compacted++;
+          entries = held.entries;
+        }
+      }
+      expect(compared).toBeGreaterThan(3000);
+      expect(compacted).toBeGreaterThan(1);
+      if (max === 60 || empties) {
+        // Enough dropped from one connection that dropped messages were removed in one go, often.
+        expect(mostDropped).toBeGreaterThan(3000);
+        expect(deleted).toBeGreaterThan(5);
+        if (empties) expect(model.count).toBe(40);
       } else {
-        const total = model.conns.get(id)?.next ?? 0;
-        const indices = Array.from({ length: rand(6) }, () => rand(total + 3) - 1);
-        expect(plain(store.pick(id, indices))).toEqual(model.pick(id, indices));
-        compared++;
+        // Connections deleted while under the budget, many times.
+        expect(deletedUnder).toBeGreaterThan(1000);
       }
-      expect(store.bytes).toBe(model.bytes);
-      mostDropped = Math.max(mostDropped, model.conns.get(id)?.dropped ?? 0);
+    },
+  );
+
+  it('lets go of the content of messages it drops', () => {
+    const store = new WebSocketStore({ maxTotalBytes: 64 * 1024 });
+    const big = (fill: number) => ({
+      fromClient: true,
+      content: Buffer.alloc(1024, fill),
+      isBinary: true,
+      time: 0,
+    });
+    for (let i = 0; i < 5000; i++) store.add(i % 2 ? 'a' : 'b', big(i % 251));
+    expect(store.bytes).toBe(64 * 1024);
+    // 64 kept of 5,000, with up to 1,024 per connection dropped and not yet removed, and thousands
+    // in the order list: only the kept ones' content is held.
+    expect(store.held('a') + store.held('b')).toBeGreaterThan(64);
+    expect(store.holding().contentBytes).toBe(64 * 1024);
+    // The kept ones read back whole: 'b' had the even adds, 'a' the odd ones.
+    for (const [id, odd] of [
+      ['a', 1],
+      ['b', 0],
+    ] as const) {
+      const kept = store.get(id).messages;
+      expect(kept).toHaveLength(32);
+      for (const m of kept)
+        expect(Buffer.from(m.base64, 'base64')).toEqual(big((m.index * 2 + odd) % 251).content);
     }
-    // Enough dropped from one connection that dropped messages were removed in one go, often.
-    expect(mostDropped).toBeGreaterThan(3000);
-    expect(compared).toBeGreaterThan(5000);
+  });
+
+  it('lets go of a connection deleted while under the budget, content and entries both', () => {
+    const store = new WebSocketStore();
+    store.add('keep', msg('first kept'));
+    for (let round = 0; round < 40; round++) {
+      for (let i = 0; i < 1000; i++) store.add(`gone${round}`, msg(`round ${round} message ${i}`));
+      store.delete(`gone${round}`);
+      store.add('keep', msg(`kept after ${round}`));
+      const held = store.holding();
+      expect(store.bytes).toBe(held.contentBytes);
+      // 40,000 added and deleted: the order list keeps at most 10,000 dead entries and the live ones.
+      expect(held.entries).toBeLessThanOrEqual(10_001 + store.count('keep'));
+      expect(held.deadCounted).toBe(held.deadFound);
+    }
+    expect(store.holding().entries).toBeLessThan(40_000);
+    // The connection still in use lost nothing, in content or in order.
+    expect(store.get('keep').messages.map((m) => Buffer.from(m.base64, 'base64').toString())).toEqual([
+      'first kept',
+      ...Array.from({ length: 40 }, (_, r) => `kept after ${r}`),
+    ]);
+    expect(store.get('keep')).toMatchObject({ dropped: 0, total: 41 });
+  });
+
+  it('still drops the oldest live messages first once dead entries are removed', () => {
+    // Deletes under the budget leave dead entries after the live ones, then compaction removes
+    // them; what's left must stay oldest first.
+    const store = new WebSocketStore({ maxTotalBytes: 200 });
+    for (let i = 0; i < 9; i++) store.add('a', msg(`a${String(i).padStart(9, '0')}`)); // 90 bytes.
+    for (let round = 0; round < 120; round++) {
+      for (let i = 0; i < 100; i++) store.add('x', msg('x')); // 190 bytes at most.
+      store.delete('x');
+    }
+    // 12,000 dead entries, compacted at least once.
+    expect(store.holding().entries).toBeLessThan(12_000);
+    expect(store.get('a').messages).toHaveLength(9);
+    store.add('b', msg('b'.repeat(110))); // 200 bytes.
+    store.add('b', msg('b'.repeat(10))); // 210: a0 goes, being the oldest still kept.
+    expect(store.get('a')).toMatchObject({ dropped: 1, total: 9 });
+    expect(store.get('a').messages[0]!.index).toBe(1);
+    expect(store.get('b')).toMatchObject({ dropped: 0, total: 2 });
+    expect(store.bytes).toBe(200);
+  });
+
+  it('removes dead entries when deleting, with nothing added after', () => {
+    const store = new WebSocketStore();
+    store.add('keep', msg('kept'));
+    for (let c = 0; c < 20; c++) for (let i = 0; i < 1000; i++) store.add(`c${c}`, msg('m'));
+    expect(store.holding().entries).toBe(20_001);
+    for (let c = 0; c < 20; c++) store.delete(`c${c}`);
+    // Past 10,000 dead and over half, the deletes themselves removed them: 9,000 dead are left
+    // from the deletes after that, too few to remove yet.
+    expect(store.holding()).toEqual({
+      entries: 9001,
+      contentBytes: 4,
+      inSharedBuffers: 0,
+      deadCounted: 9000,
+      deadFound: 9000,
+    });
+    expect(store.get('keep').messages.map((m) => Buffer.from(m.base64, 'base64').toString())).toEqual([
+      'kept',
+    ]);
+  });
+
+  it('starts counting dead entries and messages afresh after clearing', () => {
+    // Up to 11,000 kept by number, none dropped before clearing: what was live then must not count
+    // afterwards either.
+    const store = new WebSocketStore({ maxMessages: 11_000 });
+    for (let i = 0; i < 5000; i++) store.add('live', msg('l'));
+    for (let i = 0; i < 6000; i++) store.add('a', msg('m'));
+    store.delete('a'); // 6,000 dead, too few to remove yet.
+    expect(store.holding()).toMatchObject({ entries: 11_000, deadCounted: 6000, deadFound: 6000 });
+    store.clear();
+    expect(store.holding()).toEqual({
+      entries: 0,
+      contentBytes: 0,
+      inSharedBuffers: 0,
+      deadCounted: 0,
+      deadFound: 0,
+    });
+    // Counted wrongly, 6,000 phantom dead entries would make these live ones look removable, and
+    // 5,000 phantom messages would drop some of them.
+    for (let i = 0; i < 7000; i++) store.add('b', msg('n'));
+    expect(store.holding()).toMatchObject({ entries: 7000, deadCounted: 0, deadFound: 0 });
+    expect(store.get('b', -1, Number.MAX_SAFE_INTEGER).messages).toHaveLength(7000);
+    expect(store.get('b').dropped).toBe(0);
+  });
+
+  it('keeps at most maxMessages, however small, empty ones included', () => {
+    const store = new WebSocketStore({ maxMessages: 1000 });
+    for (let i = 0; i < 50_000; i++) store.add(i % 2 ? 'a' : 'b', msg(i % 3 ? '' : 'z'));
+    expect(
+      store.get('a', -1, Number.MAX_SAFE_INTEGER).messages.length +
+        store.get('b', -1, Number.MAX_SAFE_INTEGER).messages.length,
+    ).toBe(1000);
+    expect(store.get('a')).toMatchObject({ dropped: 24_500, total: 25_000 });
+    expect(store.held('a') + store.held('b')).toBeLessThanOrEqual(1000 + 2 * 1024);
+    expect(store.holding().entries).toBeLessThanOrEqual(1000 + 10_001);
+    // The newest 1,000 kept, in order, with what they said.
+    expect(
+      store
+        .get('b', 49_000 / 2 - 1, 2)
+        .messages.map((m) => [m.index, Buffer.from(m.base64, 'base64').toString()]),
+    ).toEqual([
+      [24_500, ''], // Add 49,000: 49,000 % 3 is 1.
+      [24_501, 'z'], // Add 49,002.
+    ]);
+    // Deleting gives its share of the number back: 1,000 more fit before any goes.
+    store.delete('a');
+    for (let i = 0; i < 500; i++) store.add('c', msg(''));
+    expect(store.get('b')).toMatchObject({ dropped: 24_500 });
+    store.add('c', msg(''));
+    expect(store.get('b')).toMatchObject({ dropped: 24_501 });
+  });
+
+  it('keeps the default number of messages for messages of 300 bytes', () => {
+    // 64 MB of 300-byte messages is about 224,000: the number limit doesn't drop any of these.
+    const store = new WebSocketStore();
+    const content = Buffer.alloc(300, 0x61);
+    for (let i = 0; i < 223_000; i++) store.add('a', { fromClient: false, content, isBinary: true, time: i });
+    expect(store.get('a').dropped).toBe(0);
+    const small = new WebSocketStore();
+    for (let i = 0; i < 260_000; i++) small.add('a', msg('x'));
+    expect(small.get('a').dropped).toBe(10_000);
+  });
+
+  it('keeps small messages in buffers of their own, so one still kept holds no others', () => {
+    const store = new WebSocketStore();
+    for (let round = 0; round < 50; round++) {
+      for (let i = 0; i < 80; i++) store.add(`g${round}`, msg('y'.repeat(100)));
+      store.add('keep', msg(`k${round}`));
+      store.delete(`g${round}`);
+    }
+    const held = store.holding();
+    expect(held.contentBytes).toBe(store.bytes);
+    expect(held.inSharedBuffers).toBe(0);
+    expect(store.get('keep').messages.map((m) => Buffer.from(m.base64, 'base64').toString())).toEqual(
+      Array.from({ length: 50 }, (_, r) => `k${r}`),
+    );
+    // A copy, not the caller's buffer: changing that afterwards changes nothing here.
+    const mine = Buffer.from('mine');
+    store.add('copy', { fromClient: true, content: mine, isBinary: false, time: 0 });
+    mine.write('XXXX');
+    expect(Buffer.from(store.get('copy').messages[0]!.base64, 'base64').toString()).toBe('mine');
+  });
+
+  it('gives nothing for dropped messages, and a new connection with a deleted id its own content', () => {
+    const store = new WebSocketStore({ maxTotalBytes: 12 });
+    for (const t of ['m0', 'm1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7']) store.add('a', msg(t)); // m0, m1 dropped.
+    expect(store.pick('a', [0, 1]).messages).toEqual([]);
+    expect(store.get('a', -1, 2).messages.map((m) => m.index)).toEqual([2, 3]);
+    store.add('b', msg('bb'));
+    store.delete('a');
+    expect(store.pick('a', [2, 3])).toEqual({ messages: [], dropped: 0, total: 0 });
+    // A new 'a' starts from nothing, and its content isn't the old one's or let go.
+    store.add('a', msg('n0'));
+    store.add('a', msg('n1'));
+    expect(store.pick('a', [0, 1]).messages.map((m) => Buffer.from(m.base64, 'base64').toString())).toEqual([
+      'n0',
+      'n1',
+    ]);
+    expect(store.get('b').messages.map((m) => Buffer.from(m.base64, 'base64').toString())).toEqual(['bb']);
+    expect(store.holding().contentBytes).toBe(6);
   });
 
   it('adds messages quickly once the budget is full', () => {
