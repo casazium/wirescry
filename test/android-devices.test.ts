@@ -164,6 +164,7 @@ describe('Cleaning device text', () => {
   it.each([
     ['  Pixel   8 ', 'Pixel 8'],
     ['a\nb\tc', 'a b c'],
+    ['a\rb\fc\vd', 'a b c d'],
     ['\u200b\u202a', undefined],
     [undefined, undefined],
   ])('turns %j into %j', (input, output) => {
@@ -172,6 +173,39 @@ describe('Cleaning device text', () => {
 
   it('caps by characters, not bytes', () => {
     expect(cleanText('é'.repeat(150))).toBe('é'.repeat(100));
+  });
+
+  it.each([
+    ['a soft hyphen', 'Pi\u00adxel 8'],
+    ['an Arabic letter mark, which reorders text', 'Pixel\u061c 8'],
+    ['a word joiner and invisible operators', 'Pi\u2060x\u2062el 8'],
+    ['a byte order mark', '\ufeffPixel 8'],
+    ['a variation selector', 'Pixel\ufe0f 8'],
+    ['tag characters, which can spell out hidden text', 'Pixel\u{E0049}\u{E0047} 8'],
+    ['a Hangul filler, which shows as nothing', 'Pixel\u3164 8'],
+    ['a C1 control', 'Pixel\u0085 8'],
+    ['a line separator', 'Pixel\u2028 8'],
+  ])('removes %s', (_, input) => {
+    expect(cleanText(input)).toBe('Pixel 8');
+  });
+
+  it('gives nothing for a name of only hidden characters', () => {
+    expect(cleanText('\u00ad\u061c\u{E0041}\ufeff')).toBeUndefined();
+  });
+
+  it('keeps what a name can rightly hold: other scripts, accents, symbols and emoji', () => {
+    for (const name of [
+      'Galaxy S24 Ultra',
+      'Pixel 8 — Büro',
+      'ギャラクシー',
+      '갤럭시 노트',
+      'هاتف',
+      '📱 Phone',
+      'Moto G (5G)',
+    ])
+      expect(cleanText(name)).toBe(name);
+    // A no-break space is still a space.
+    expect(cleanText('Pixel\u00a08')).toBe('Pixel 8');
   });
 });
 
@@ -203,6 +237,13 @@ describe('The device list', () => {
       ['e', 'no-permissions', undefined],
       ['f', 'other', 'bootloader'],
     ]);
+  });
+
+  it("cleans hidden characters out of the server's model and the serial", () => {
+    const l = line('R\u00ad58', 'device', { model: 'Pixel\u061c_8\u{E0041}', transport_id: '3' });
+    expect(devicesFrom([l], new Map())[0]).toMatchObject({ label: 'Pixel 8' });
+    const bare = line('R\u206658\u2060', 'device');
+    expect(devicesFrom([bare], new Map())[0]).toMatchObject({ label: 'R58' });
   });
 
   it("uses the server's model until the device has been read, then what was read", () => {
