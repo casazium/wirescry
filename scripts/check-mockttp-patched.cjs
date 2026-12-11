@@ -37,6 +37,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: IPv6 authority with a port',
     'Wirescry patch: ports are digits',
     'Wirescry patch: ports in range',
+    'Wirescry patch: URL ports in range',
   ],
   // CERT_MARKERS.
   'dist/util/certificates.js': ['Wirescry patch: certificates for unnamed tunnels'],

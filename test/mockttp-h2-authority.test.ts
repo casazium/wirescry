@@ -11,6 +11,7 @@ import {
   IPV6_AUTHORITY_MARKER,
   STRICT_PORT_MARKER,
   PORT_RANGE_MARKER,
+  EFFECTIVE_PORT_MARKER,
   LISTEN_EDITS,
   LISTEN_TARGET,
   patchText,
@@ -82,7 +83,12 @@ async function listenOnFourDigitPort(server: http.Server): Promise<number> {
 
 describe('the Mockttp patch script, for IPv6 authorities and requests Mockttp cannot read', () => {
   it('applies each part once, and leaves it alone after', () => {
-    expect(URL_EDITS.map((edit) => edit.name)).toEqual(['ipv6-authority-port', 'strict-port', 'port-range']);
+    expect(URL_EDITS.map((edit) => edit.name)).toEqual([
+      'ipv6-authority-port',
+      'strict-port',
+      'port-range',
+      'effective-port-range',
+    ]);
     for (const [target, edits] of [
       [URL_TARGET, URL_EDITS],
       [LISTEN_TARGET, LISTEN_EDITS],
@@ -99,6 +105,7 @@ describe('the Mockttp patch script, for IPv6 authorities and requests Mockttp ca
     expect(URL_EDITS[0]!.tag).toContain(IPV6_AUTHORITY_MARKER);
     expect(URL_EDITS[1]!.tag).toContain(STRICT_PORT_MARKER);
     expect(URL_EDITS[2]!.tag).toContain(PORT_RANGE_MARKER);
+    expect(URL_EDITS[3]!.tag).toContain(EFFECTIVE_PORT_MARKER);
     expect(LISTEN_EDITS[1]!.tag).toContain(H2_RESET_MARKER);
   });
 

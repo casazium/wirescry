@@ -49,6 +49,9 @@ describe('validateComposerRequest', () => {
     [{ url: 'example.com/path' }, 'Enter a full URL'],
     [{ url: 'ftp://example.com/' }, 'Enter a full URL'],
     [{ url: 'https://user:pass@example.com/' }, 'Authorization header'],
+    // Node reads port 0 as none, so it went to 443.
+    [{ url: 'https://example.com:0/' }, 'Port 0'],
+    [{ url: 'http://127.0.0.1:000/' }, 'Port 0'],
     [{ headers: [['Bad Name', 'x']] }, "isn't a valid header name"],
     [{ headers: [['X-Emoji', 'hi 👋']] }, 'plain text'],
     [{ headers: [['X-Split', 'a\r\nInjected: yes']] }, 'plain text'],
