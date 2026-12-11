@@ -931,11 +931,12 @@ describe('reading a client-error event', () => {
     )!;
     expect(e.summary.path).toHaveLength(MAX_PATH);
     expect(e.requestHeaders).toEqual([['Host', 'a.test']]);
-    // Wirescry's own cut is said once, not with the note for a head Node refused.
+    // A head too large has one note, whether Wirescry's cap cut it or Node's reads did: here only
+    // Host is shown, so "only the first 16 KB" would say more than is there.
     expect(e.summary.failure!.message).toMatch(
-      /the most Wirescry accepts\. Only the first 16 KB of its headers are shown\.$/,
+      /the most Wirescry accepts\. Headers after its first 16 KB aren't shown\.$/,
     );
-    expect(e.summary.failure!.message).not.toContain('Headers after');
+    expect(e.summary.failure!.message).not.toContain('Only the first');
     expect(e.summary.failure!.detail).toBeUndefined();
     // Exactly at the limit is kept whole.
     const exact = invalidExchange(
