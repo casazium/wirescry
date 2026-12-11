@@ -4,10 +4,17 @@
  * went to port 80. The patch ("URL ports in range") refuses it, as a client's port 0 is refused.
  */
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import { getLocal, type Mockttp } from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
+import { startUpstreamOnPickedPort } from './helpers';
+
+const require = createRequire(import.meta.url);
+const { getEffectivePort } = require('mockttp/dist/util/url') as {
+  getEffectivePort(url: { protocol?: string; port?: string | number | null }): number;
+};
 
 let proxy: Mockttp;
 let upstream: http.Server;
@@ -28,16 +35,25 @@ beforeAll(async () => {
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   upstreamPort = (upstream.address() as net.AddressInfo).port;
   proxy = getLocal();
-  await proxy.start();
+  await startUpstreamOnPickedPort(proxy);
   await proxy
     .forGet('/to-zero')
     .thenPassThrough({ beforeRequest: () => ({ url: 'http://127.0.0.1:0/to-zero' }) });
   await proxy
     .forGet('/to-upstream')
     .thenPassThrough({ beforeRequest: () => ({ url: `http://127.0.0.1:${upstreamPort}/to-upstream` }) });
-  await proxy.forAnyWebSocket().thenPassThrough({
-    transformRequest: { replaceHost: { targetHost: '127.0.0.1:0' } },
-  });
+  await proxy
+    .forAnyWebSocket()
+    .withUrlMatching(/ws-zero/)
+    .thenPassThrough({
+      transformRequest: { replaceHost: { targetHost: '127.0.0.1:0' } },
+    });
+  await proxy
+    .forAnyWebSocket()
+    .withUrlMatching(/ws-upstream/)
+    .thenPassThrough({
+      transformRequest: { replaceHost: { targetHost: `127.0.0.1:${upstreamPort}` } },
+    });
 });
 
 afterAll(async () => {
@@ -86,5 +102,29 @@ describe("A port in a rule's URL", () => {
     // listening there the socket hung up.
     expect(outcome).toBe('refused 500');
     expect(seen.some((line) => line.includes('ws-zero'))).toBe(false);
+  });
+
+  it("still opens a WebSocket to the port a rule's transformRequest names", async () => {
+    const first = await new Promise<string>((resolve) => {
+      const socket = new WebSocket('ws://x.test/ws-upstream', {
+        createConnection: () => net.connect(proxy.port, '127.0.0.1'),
+      });
+      socket.on('message', (data) => {
+        resolve(String(data));
+        socket.close();
+      });
+      socket.on('unexpected-response', (_req, res) => resolve(`refused ${res.statusCode}`));
+      socket.on('error', (error) => resolve(`error ${error.message}`));
+    });
+    expect(first).toBe('hello');
+    expect(seen).toContain('ws /ws-upstream');
+  });
+
+  it('takes a port given as the number 0 as port 0, not none, and no port as the default', () => {
+    expect(() => getEffectivePort({ protocol: 'http', port: 0 })).toThrow('Invalid port: 0');
+    expect(() => getEffectivePort({ protocol: 'http', port: '0' })).toThrow('Invalid port: 0');
+    expect(getEffectivePort({ protocol: 'http', port: '' })).toBe(80);
+    expect(getEffectivePort({ protocol: 'https' })).toBe(443);
+    expect(getEffectivePort({ protocol: 'http', port: 8080 })).toBe(8080);
   });
 });

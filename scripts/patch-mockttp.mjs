@@ -896,16 +896,18 @@ export const URL_EDITS = [
     // a WebSocket's transformRequest) goes through getEffectivePort instead, and its "0" became
     // the number 0, which Node reads as no port: the request went to port 80 or 443.
     name: 'effective-port-range',
-    tag: `        // ${EFFECTIVE_PORT_MARKER}:`,
-    find: '    if (url.port) {\n        return parseInt(url.port, 10);\n',
+    tag: `    // ${EFFECTIVE_PORT_MARKER}:`,
+    find: '    if (url.port) {\n        return parseInt(url.port, 10);\n    }\n',
     replace:
-      '    if (url.port) {\n' +
-      `        // ${EFFECTIVE_PORT_MARKER}: Node reads a port of 0 as none, so a rule's URL naming\n` +
-      '        // port 0 went to port 80. Only 1 to 65535 is a port a connection can be made to.\n' +
+      `    // ${EFFECTIVE_PORT_MARKER}: Node reads a port of 0 as none, so a rule's URL naming\n` +
+      '    // port 0 went to port 80. Only 1 to 65535 is a port a connection can be made to; a port\n' +
+      '    // given as the number 0 is one too, not none.\n' +
+      "    if (url.port !== undefined && url.port !== null && url.port !== '') {\n" +
       '        const port = /^[0-9]+$/.test(String(url.port)) ? parseInt(url.port, 10) : NaN;\n' +
       '        if (isNaN(port) || port < 1 || port > 65535)\n' +
       '            throw new Error(`Invalid port: ${url.port}`);\n' +
-      '        return port;\n',
+      '        return port;\n' +
+      '    }\n',
   },
 ];
 
