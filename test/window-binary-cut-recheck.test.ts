@@ -430,11 +430,11 @@ describe('a stream’s binary entries', () => {
       r.work();
       slices.push(performance.now() - startedAt);
     }
-    // A slice runs about 8 ms. Nine in ten must be short: a busy machine can stall one now and
-    // then (CI saw 120 ms), but not most of them.
+    // A slice runs about 8 ms, and stops just after: the middle one must be short. A busy machine
+    // stalls some (CI saw 120 ms; two suites at once here put one in ten over 25 ms), never half.
     expect(slices.length).toBeGreaterThan(10);
     slices.sort((a, b) => a - b);
-    expect(slices[Math.floor(slices.length * 0.9)]).toBeLessThan(30);
+    expect(slices[Math.floor(slices.length / 2)]).toBeLessThan(20);
     expect(r.heldAs(0)).toBeUndefined();
   });
 
