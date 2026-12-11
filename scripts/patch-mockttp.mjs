@@ -130,6 +130,8 @@ export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
 export const TARGET_PATH_MARKER = 'Wirescry patch: target as sent';
 /** Marks the part of the patch that takes a port only when it is digits. */
 export const STRICT_PORT_MARKER = 'Wirescry patch: ports are digits';
+/** Marks the part of the patch that takes a port only from 1 to 65535. */
+export const PORT_RANGE_MARKER = 'Wirescry patch: ports in range';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -873,6 +875,20 @@ export const URL_EDITS = [
       '    const port = portString\n' +
       '        ? (/^\\s*[0-9]+$/.test(portString) ? parseInt(portString, 10) : NaN)\n',
   },
+  {
+    // Port 0 isn't one a connection can be made to, and Node reads a port of 0 as none: Mockttp
+    // passed it on as 0, so a request to "x.test:0" went to port 80 (443 over TLS), as if the
+    // client had named it. A port over 65535 failed later, saying only "Invalid URL". Both are
+    // refused here, as "abc" is, naming the port as sent.
+    name: 'port-range',
+    tag: `    // ${PORT_RANGE_MARKER}:`,
+    find: '    if (isNaN(port)) {\n        throw new Error(`Invalid port: ${portString}`);\n',
+    replace:
+      `    // ${PORT_RANGE_MARKER}: Node reads a port of 0 as none, so "x.test:0" went to port\n` +
+      '    // 80. No port a connection can be made to is outside 1 to 65535.\n' +
+      '    if (isNaN(port) || port < 1 || port > 65535) {\n' +
+      '        throw new Error(`Invalid port: ${portString}`);\n',
+  },
 ];
 
 /** The text the packaging check looks for in TARGET: every part of the patch is in place. */
@@ -888,7 +904,7 @@ export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_
 export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
 
 /** The same for URL_TARGET. */
-export const URL_MARKERS = [IPV6_AUTHORITY_MARKER, STRICT_PORT_MARKER];
+export const URL_MARKERS = [IPV6_AUTHORITY_MARKER, STRICT_PORT_MARKER, PORT_RANGE_MARKER];
 
 /** The same for CERT_TARGET. */
 export const CERT_MARKERS = [TUNNEL_CERT_MARKER];
@@ -962,7 +978,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

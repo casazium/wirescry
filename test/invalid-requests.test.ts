@@ -384,6 +384,68 @@ describe('requests the proxy cannot read', () => {
     expect(seen.some((line) => line.includes('/plain-port-e1'))).toBe(false);
   });
 
+  it('refuses port 0, which Node took as none and sent on to port 80, and ports over 65535', async () => {
+    for (const port of ['0', '65536']) {
+      const tag = `/range-${port}`;
+      const tunnel = `localhost:${port}`;
+      const sent = [
+        [`${tag}-host`, [`GET ${tag}-host HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`]],
+        [`${tag}-abs`, [`GET http://${tunnel}${tag}-abs HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`]],
+        [
+          `${tag}-tun`,
+          [
+            `CONNECT ${tunnel} HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`,
+            `GET ${tag}-tun HTTP/1.1\r\nHost: ${tunnel}\r\n\r\n`,
+          ],
+        ],
+        [
+          `${tag}-ws`,
+          [
+            `GET ${tag}-ws HTTP/1.1\r\nHost: ${tunnel}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+              'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+          ],
+        ],
+      ] as const;
+      for (const [p, chunks] of sent) {
+        const answer = await rawExchange(backend.proxyPort, [...chunks]);
+        expect(answer, p).toMatch(/HTTP\/1\.1 400/);
+        const row = await invalidAt(p);
+        expect(row.failure, p).toMatchObject({ kind: 'invalid' });
+        // An absolute URL over 65535 fails first as a URL; port 0 is named on every path.
+        if (port === '0' || !p.endsWith('-abs'))
+          expect(row.failure!.message, p).toContain(`Invalid port: ${port}`);
+      }
+    }
+    const session = http2.connect('http://example.com', {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = session.request({ ':path': '/range-0-h2', ':authority': 'localhost:0' });
+        req.on('response', (h) => resolve(Number(h[':status'])));
+        req.on('error', reject);
+        req.resume();
+        req.end();
+      });
+      expect(status).toBe(400);
+    } finally {
+      session.close();
+    }
+    expect((await invalidAt('/range-0-h2')).failure!.message).toContain('Invalid port: 0');
+    expect(seen.some((line) => line.includes('/range-'))).toBe(false);
+  });
+
+  it('still sends on to port 65535', async () => {
+    const answer = await rawExchange(backend.proxyPort, [
+      `GET /range-top HTTP/1.1\r\nHost: localhost:65535\r\n\r\n`,
+    ]);
+    // Nothing listens there here: the row says so, rather than refusing the port.
+    expect(answer).toMatch(/^HTTP\/1\.1 502/);
+    await expect.poll(() => rowsFor('/range-top')[0]?.failure?.kind).toBe('refused');
+    expect(rowsFor('/range-top')[0]).toMatchObject({ host: 'localhost:65535', status: 502 });
+  });
+
   it('still tunnels and sends on with a port of digits, a leading zero or space included', async () => {
     for (const [tunnel, p] of [
       [`localhost:${upstreamPort}`, '/tun-port-digits'],
