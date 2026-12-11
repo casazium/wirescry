@@ -435,4 +435,15 @@ describe("Mockttp's host and port split, as patched", () => {
     expect(getDestination('http', '127.0.0.1:9')).toEqual({ hostname: '127.0.0.1', port: 9 });
     expect(() => getDestination('https', 'example.com:x')).toThrow(/Invalid port/);
   });
+
+  it('takes a port only from 1 to 65535: Node reads 0 as none, and sent it to the default port', () => {
+    for (const port of ['0', '00', '65536', '99999', '99999999999999999999999']) {
+      expect(() => getDestination('http', `x.test:${port}`), port).toThrow(`Invalid port: ${port}`);
+      expect(() => getDestination('https', `[::1]:${port}`), port).toThrow(`Invalid port: ${port}`);
+    }
+    expect(getDestination('http', 'x.test:1')).toEqual({ hostname: 'x.test', port: 1 });
+    expect(getDestination('http', 'x.test:065535')).toEqual({ hostname: 'x.test', port: 65535 });
+    // No port at all is still the default one.
+    expect(getDestination('http', 'x.test')).toEqual({ hostname: 'x.test', port: 80 });
+  });
 });

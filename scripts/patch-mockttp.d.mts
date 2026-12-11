@@ -41,6 +41,10 @@ export const HOST_PORT_MARKER: string;
 export const TARGET_PATH_MARKER: string;
 /** Marks the part that takes a port only when it is ASCII digits (URL_TARGET). */
 export const STRICT_PORT_MARKER: string;
+/** Marks the part of the patch that takes a port only from 1 to 65535. */
+export const PORT_RANGE_MARKER: string;
+/** Marks the part that refuses a port outside 1 to 65535 in a URL a rule gives. */
+export const EFFECTIVE_PORT_MARKER: string;
 /** The code SERVER_EDITS inserts to keep request heads' chunks. */
 export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */

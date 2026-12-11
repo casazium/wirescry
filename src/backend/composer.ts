@@ -57,6 +57,8 @@ export function validateComposerRequest(input: unknown): ValidComposerRequest {
     throw new Error('Enter a full URL, starting with http:// or https://.');
   }
   if (!parsedUrl.hostname) throw new Error('The URL needs a host.');
+  // URL takes ports up to 65535, 0 included; nothing can be reached on 0, and Node reads it as none.
+  if (parsedUrl.port === '0') throw new Error('Port 0 isn’t one a server can listen on. Use 1 to 65535.');
   if (parsedUrl.username || parsedUrl.password) {
     throw new Error('Put credentials in an Authorization header, not in the URL.');
   }
