@@ -1708,6 +1708,8 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
       const requestBody = await put('request', item.requestBody);
       const responseBody = await put('response', item.responseBody);
       if (cleared()) break;
+      // Past the store's limits (64 MB, 250,000 messages), the oldest messages across all
+      // connections are dropped, earlier ones in this file included; the count stays the full total.
       for (const message of item.messages ?? []) websockets.add(id, message);
       const summary: ExchangeSummary = {
         ...item.summary,
