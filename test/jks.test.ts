@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,34 +33,51 @@ describe('trustStoreJks', () => {
     expect(jks.length).toBe(bodyLength + 20);
   });
 
-  // Two keytool JVMs, one after the other: on a Windows CI runner busy with the rest of the suite,
-  // that took over the default 20 s.
-  it.skipIf(!keytool)('is read by keytool, with every certificate trusted', { timeout: 60_000 }, async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry jks test-'));
-    try {
-      const file = path.join(dir, 'trust.jks');
-      await writeFile(file, trustStoreJks(certs, 'changeit'));
-      const ok = spawnSync(
-        keytool!,
-        ['-list', '-keystore', file, '-storepass', 'changeit', '-storetype', 'JKS'],
-        {
-          encoding: 'utf8',
-        },
+  /** Runs keytool without blocking, so a slow one is waited for and a stuck one is ended. */
+  const runKeytool = (args: string[]) =>
+    new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      execFile(keytool!, args, { encoding: 'utf8', timeout: 100_000 }, (error, stdout, stderr) =>
+        resolve({ code: error ? (typeof error.code === 'number' ? error.code : null) : 0, stdout, stderr }),
       );
-      expect(ok.status).toBe(0);
-      expect(ok.stdout.match(/trustedCertEntry/g)).toHaveLength(5);
-      expect(ok.stdout).toContain('wirescry-ca');
+    });
 
-      const wrong = spawnSync(
-        keytool!,
-        ['-list', '-keystore', file, '-storepass', 'wrong', '-storetype', 'JKS'],
-        {
-          encoding: 'utf8',
-        },
-      );
-      expect(wrong.status).not.toBe(0); // The checksum covers the password.
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+  // Two keytool JVMs, one after the other: on a Windows CI runner busy with the Java tests, the two
+  // once took 120 s (4 s on another run). They run without blocking, so the time limit holds.
+  it.skipIf(!keytool)(
+    'is read by keytool, with every certificate trusted',
+    { timeout: 240_000 },
+    async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry jks test-'));
+      try {
+        const file = path.join(dir, 'trust.jks');
+        await writeFile(file, trustStoreJks(certs, 'changeit'));
+        const ok = await runKeytool([
+          '-list',
+          '-keystore',
+          file,
+          '-storepass',
+          'changeit',
+          '-storetype',
+          'JKS',
+        ]);
+        expect(ok.code, ok.stderr).toBe(0);
+        expect(ok.stdout.match(/trustedCertEntry/g)).toHaveLength(5);
+        expect(ok.stdout).toContain('wirescry-ca');
+
+        const wrong = await runKeytool([
+          '-list',
+          '-keystore',
+          file,
+          '-storepass',
+          'wrong',
+          '-storetype',
+          'JKS',
+        ]);
+        // The checksum covers the password: keytool says so and exits with an error (not killed).
+        expect(wrong.code).toBeGreaterThan(0);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

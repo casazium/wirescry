@@ -9,7 +9,7 @@ import { generateCACertificate, getLocal, type Mockttp } from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import type { ProxyStatus } from '../src/shared/api';
-import { apiClient, exchangesIn, TOKEN, UI_ORIGIN, startUpstreamOnPickedPort } from './helpers';
+import { apiClient, exchangesIn, TOKEN, UI_ORIGIN, startUpstreamOnPickedPort, retried } from './helpers';
 
 const run = promisify(execFile);
 
@@ -95,8 +95,9 @@ describe.skipIf(!linuxDocker())('Docker containers through Wirescry (real Docker
     const status = (api.messages[0] as { status: ProxyStatus }).status;
     expect(status.docker.state).toBe('ready');
     dockerHost = status.terminalEnv.DOCKER_HOST!;
-    await docker(['pull', '-q', CURL], false);
-    for (const image of [BUSYBOX, NODE, PYTHON, JAVA, DOCKER_CLI]) await docker(['pull', '-q', image], false);
+    // Pulled from Docker Hub, whose sign-in has failed for a minute at a time (504s), so tried again.
+    for (const image of [CURL, BUSYBOX, NODE, PYTHON, JAVA, DOCKER_CLI])
+      await retried(() => docker(['pull', '-q', image], false), [10_000, 30_000, 60_000]);
   }, 600_000);
 
   afterAll(async () => {

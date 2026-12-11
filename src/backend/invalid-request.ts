@@ -43,6 +43,8 @@ const clean = (text: string): string => text.replace(HIDDEN_ALL, '\uFFFD');
 
 // Not global, as HIDDEN.
 const NOT_ASCII = /[\u0080-\u{10ffff}]/u;
+/** Every character outside ASCII, to replace. */
+const ALL_NOT_ASCII = new RegExp(NOT_ASCII.source, 'gu');
 // After the scheme: URL skips any slashes and backslashes before the host.
 const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 
@@ -110,11 +112,16 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
  */
 function usableHost(host: string | undefined): string | undefined {
   // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
-  // so a bidi control there could make the row show another host), or a URL's other parts: not a
-  // host. The Host header's own value, cleaned, is tried next.
-  if (!host || host.length > MAX_HOST || /[\s/\\?#@]/.test(host) || HIDDEN.test(host)) return undefined;
+  // so a bidi control there could make the row show another host), or a URL's other parts, in the
+  // name or in the port's ASCII: not a host. The Host header's own value, cleaned, is tried next.
+  if (!host || host.length > MAX_HOST) return undefined;
   // The name, and the port after its last colon (after the brackets of an IPv6 address).
   const colon = host.startsWith('[') ? host.indexOf(']') + 1 : host.lastIndexOf(':');
+  // Characters outside ASCII in the port are shown as U+FFFD (below), so only its ASCII is checked
+  // here: a header's bytes come as latin1, and a UTF-8 digit's can read as a no-break space
+  // (\u0660, D9 A0) or a control, which left a refused request with no row.
+  const checked = colon > 0 ? host.slice(0, colon) + host.slice(colon).replace(ALL_NOT_ASCII, '') : host;
+  if (/[\s/\\?#@]/.test(checked) || HIDDEN.test(checked)) return undefined;
   // No name before the port (":80", as Mockttp gives for http:///p): no host.
   if (colon === 0 && host.startsWith(':')) return undefined;
   const name = colon > 0 ? host.slice(0, colon) : host;
@@ -125,7 +132,7 @@ function usableHost(host: string | undefined): string | undefined {
   // A port that isn't a number is often why the request was refused, so it's shown; but
   // characters outside ASCII in it are shown as U+FFFD, so it can't hold a name that reads as
   // another ("x:g\u043e\u043egle.com").
-  const port = rawPort.replace(/[\u0080-\u{10ffff}]/gu, '\uFFFD');
+  const port = rawPort.replace(ALL_NOT_ASCII, '\uFFFD');
   // A % escape is no part of a name, and URL reads "%67oogle.com" as google.com.
   if (name.includes('%')) return undefined;
   // ASCII, or ASCII and U+FFFD where a hidden character was: as it is.
