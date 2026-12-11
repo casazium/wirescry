@@ -1,5 +1,6 @@
 /** Text from a device or the ADB server: untrusted, so cleaned before it's shown. */
 
+import { cutWhole } from '../../shared/cut';
 import { INVISIBLE } from '../../shared/visible';
 
 const HIDDEN = new RegExp(INVISIBLE.source, 'gu');
@@ -16,6 +17,6 @@ export function cleanText(text: string | undefined, max = MAX_LABEL): string | u
     .replace(HIDDEN, '')
     .replace(/\s+/g, ' ')
     .trim();
-  // Trimmed again after the cap, which can end on a space.
-  return cleaned ? [...cleaned].slice(0, max).join('').trimEnd() : undefined;
+  // Cut between whole characters, never inside a flag; trimmed again, as the cut can end on a space.
+  return cleaned ? cutWhole(cleaned, max).trimEnd() : undefined;
 }

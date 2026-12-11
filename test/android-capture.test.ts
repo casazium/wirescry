@@ -231,6 +231,13 @@ describe('Capture', () => {
     expect(list.find((r) => r.id === ID)).toEqual({ ...saved, label: 'Pixel 8' });
   });
 
+  it('saves a device name as it was given, a flag at its end included', async () => {
+    const { records, capture } = setup({ random: () => 0.5 });
+    const label = `${'a'.repeat(98)}🇬🇧`;
+    expect(await capture.capture({ ...PIXEL, label })).toEqual({});
+    expect((await records.list())[0]!.label).toBe(label);
+  });
+
   it('records first, then adds the reverse rule and the proxy, and reads it back', async () => {
     const { device, listeners, records, capture } = setup({ random: () => 0.5 });
     expect(await capture.capture(PIXEL)).toEqual({});

@@ -3,6 +3,7 @@ import { accessSync, constants, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { adbServerVersion, DEFAULT_ADB_PORT, type AdbEndpoint } from './adb-client';
+import { cleanText } from './text';
 
 /**
  * Finding the user's adb and starting its server when none runs. Wirescry doesn't bundle adb
@@ -131,6 +132,11 @@ export interface EnsureOptions {
   timeoutMs?: number;
 }
 
+/** An error as the Android section shows it: one line, nothing hidden, at most 500 characters. */
+function shownError(message: string): string {
+  return cleanText(message, 500) ?? 'No reason given.';
+}
+
 /**
  * Checks for a running server, starting one with the user's adb only if nothing is listening.
  * A server that answers is never restarted, even an old one.
@@ -141,7 +147,7 @@ export async function ensureAdbServer(options: EnsureOptions): Promise<AdbServer
     return { state: 'running', version: await version(), started: false };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ECONNREFUSED') return { state: 'failed', error: (error as Error).message };
+    if (code !== 'ECONNREFUSED') return { state: 'failed', error: shownError((error as Error).message) };
   }
   if (!options.start) return { state: 'not-running' };
   const adbPath = options.findAdb();
@@ -152,7 +158,8 @@ export async function ensureAdbServer(options: EnsureOptions): Promise<AdbServer
   } catch (error) {
     return {
       state: 'failed',
-      error: `Couldn’t start the ADB server with ${adbPath}: ${(error as Error).message}`,
+      // execFile's message carries adb's own output, several lines of it.
+      error: shownError(`Couldn’t start the ADB server with ${adbPath}: ${(error as Error).message}`),
       adbPath,
     };
   }

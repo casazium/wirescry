@@ -179,6 +179,12 @@ describe('Cleaning device text', () => {
     expect(cleanText(`${'\u00ad'.repeat(150)}Pixel 8`)).toBe('Pixel 8');
   });
 
+  it('never cuts a flag or an emoji in half at the cap', () => {
+    expect(cleanText(`${'a'.repeat(99)}🇬🇧`)).toBe('a'.repeat(99));
+    expect(cleanText(`${'a'.repeat(98)}🇬🇧`)).toBe(`${'a'.repeat(98)}🇬🇧`);
+    expect(cleanText(`${'a'.repeat(99)}👋🏽`)).toBe('a'.repeat(99));
+  });
+
   it('never ends on a space where the cap cuts', () => {
     expect(cleanText(`${'a'.repeat(99)} b`)).toBe('a'.repeat(99));
   });

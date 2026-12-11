@@ -108,6 +108,8 @@ function isRecord(value: unknown): value is CaptureRecord {
     typeof r.id === 'string' &&
     ID.test(r.id) &&
     typeof r.label === 'string' &&
+    // Lenient, in UTF-16 units: a record is how Wirescry puts the device's proxy back, so one isn't
+    // refused over its name. list() cleans the name and cuts it to 100 characters.
     r.label.length <= 200 &&
     (r.previousProxy === null || (typeof r.previousProxy === 'string' && isPlainProxy(r.previousProxy))) &&
     port(r.devicePort) &&
@@ -408,7 +410,8 @@ export class DeviceCapture {
     const record: CaptureRecord = {
       version: 1,
       id: target.id,
-      label: target.label.slice(0, 200),
+      // Already cleaned and cut (cleanText): kept as it is, so a flag at its end stays whole.
+      label: target.label,
       previousProxy,
       ...(target.emulator ? { emulator: true } : {}),
       devicePort: 0,

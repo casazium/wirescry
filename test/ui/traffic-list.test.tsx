@@ -125,9 +125,14 @@ describe('TrafficList', () => {
         summary('c', { source: { kind: 'android', id: 'g', label: 'Samsung Galaxy Tab S9 FE+' } }),
         summary('d', { source: { kind: 'android', id: 'e', label: '📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱' } }),
         summary('e', { source: { kind: 'android', id: 'f', label: '📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱📱' } }),
+        summary('f', { source: { kind: 'android', id: 'h', label: `${'x'.repeat(14)}🇬🇧🇫🇷` } }),
       ],
     });
-    const [phone, mac, tablet, emoji, sixteen] = screen.getAllByTestId('exchange-row');
+    const [phone, mac, tablet, emoji, sixteen, flags] = screen.getAllByTestId('exchange-row');
+    // A flag that doesn't fit is left out whole, not half shown as a letter in a box.
+    expect(flags!.querySelector('.device-badge [aria-hidden="true"]')?.textContent).toBe(
+      `${'x'.repeat(14)}…`,
+    );
     // Shortened by characters: 15 whole emoji, none cut in half; 16 is short enough.
     expect(emoji!.querySelector('.device-badge [aria-hidden="true"]')?.textContent).toBe(
       `${'📱'.repeat(15)}…`,
