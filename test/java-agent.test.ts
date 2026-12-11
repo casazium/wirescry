@@ -43,11 +43,13 @@ import java.util.concurrent.*;
 public class Probe {
   public static void main(String[] args) throws Exception {
     System.out.println("started");
-    // Asked with "watch=<folder>": prints "status seen" when a status first shows there (the folder
-    // is the test's own, so any is this program's). Only looks for the file, never opens it (on
-    // Windows, that could hold up its rename). With "until-status" too, the program ends once it has
-    // seen one, and waits at most its usual time for it.
+    // Asked with "watch=<folder>": prints "status seen" when this program's status first shows there
+    // (named <pid>-<id>.properties; earlier programs' stay). Only looks for the file, never opens it
+    // (on Windows, that could hold up its rename). With "until-status" too, the program ends once it
+    // has seen it, and waits at most its usual time for it.
     final CountDownLatch seen = new CountDownLatch(1);
+    // "<pid>@<host>" on every JVM from 8 on.
+    final String mine = java.lang.management.ManagementFactory.getRuntimeMXBean().getName().split("@")[0] + "-";
     for (String arg : args) {
       if (!arg.startsWith("watch=")) continue;
       final File folder = new File(arg.substring("watch=".length()));
@@ -57,7 +59,7 @@ public class Probe {
             File[] files = folder.listFiles();
             if (files != null) {
               for (File f : files) {
-                if (f.getName().endsWith(".properties")) {
+                if (f.getName().startsWith(mine) && f.getName().endsWith(".properties")) {
                   System.out.println("status seen");
                   seen.countDown();
                   return;
@@ -108,6 +110,27 @@ const probe = (java: string, ms: number, extra: string[] = [], programArgs: stri
 async function started(r: Run) {
   await waitForOutput(r, 'started', 10_000);
 }
+
+/**
+ * How long a program runs whose agent a test watches while it runs: far past the test, which
+ * afterEach ends it after. A program of a few seconds could end first on a busy machine, and the
+ * agent then never got to what the test waited for.
+ */
+const OUTLIVES_TEST = 120_000;
+
+/** Fails unless `r` is still running, so what the test saw came from a running program. */
+function expectStillRunning(r: Run) {
+  expect({ exitCode: r.child.exitCode, signal: r.child.signalCode }, r.stdout()).toEqual({
+    exitCode: null,
+    signal: null,
+  });
+}
+
+/**
+ * Program arguments that end it once its first status shows in the agent's folder, rather than
+ * after a set time that a busy machine could take before the status comes.
+ */
+const untilStatus = (agent: { dir: string }) => [`watch=${path.join(agent.dir, 'status')}`, 'until-status'];
 
 describe.skipIf(!buildJava)('the Java agent', () => {
   it('builds the same jars from the same sources, on one machine', async () => {
@@ -275,8 +298,9 @@ describe.skipIf(!buildJava)('the Java agent', () => {
 
       it.skipIf(major < 11)(
         'leaves class-data sharing on: no warning in the program’s output',
-        // A class-data dump, then a 5 s program: over the default 20 s on a loaded runner.
-        { timeout: 60_000 },
+        // A class-data dump, then a program that ends at its first status (30 s at most): over the
+        // default 20 s on a loaded runner.
+        { timeout: 90_000 },
         async (ctx) => {
           // A shared archive of our own, like the one most JDKs ship (this test's may not), made for
           // runs with an agent (java.instrument). Appending to the bootstrap class path would make
@@ -298,23 +322,25 @@ describe.skipIf(!buildJava)('the Java agent', () => {
           if (/not supported in this VM/.test(`${dump.stdout}${dump.stderr}`)) return ctx.skip();
           expect(dump.status, dump.stderr).toBe(0);
           const agent = await agentFolder();
-          const r = probe(java, 5000, [
-            `-XX:SharedArchiveFile=${archive}`,
-            '-Xshare:auto',
-            `-javaagent:${agent.stub}`,
-          ]);
-          await expect
-            .poll(() => statusOf(agent.dir, r.child.pid), { timeout: 10_000 })
-            .toMatchObject({ enabled: true });
+          const r = probe(
+            java,
+            30_000,
+            [`-XX:SharedArchiveFile=${archive}`, '-Xshare:auto', `-javaagent:${agent.stub}`],
+            untilStatus(agent),
+          );
           expect(await r.exit).toBe(0);
+          await r.closed; // all its output read
           expect(r.stderr()).toBe('');
-          expect(r.stdout()).toBe(`started${os.EOL}done${os.EOL}`);
+          expect(r.stdout(), 'no status within 30 s').toBe(
+            `started${os.EOL}status seen${os.EOL}done${os.EOL}`,
+          );
+          expect(await statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true });
         },
       );
 
       it('follows a change of port, and turns off for a program started with startup agents off', async () => {
         const agent = await agentFolder();
-        const r = probe(java, 8000, [`-javaagent:${agent.stub}`]);
+        const r = probe(java, OUTLIVES_TEST, [`-javaagent:${agent.stub}`]);
         await started(r);
         await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ appliedConfig: 1 });
         await agent.update({ config: 2, proxyPort: 9001, seq: 2 });
@@ -328,6 +354,7 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             enabled: false,
             reason: 'startup-off',
           });
+        expectStillRunning(r);
       });
 
       it('runs its control thread at normal priority, so a busy program can’t starve it', async () => {
@@ -396,37 +423,40 @@ describe.skipIf(!buildJava)('the Java agent', () => {
 
       it(
         'ignores keys it doesn’t know, and turns off for a protocol it doesn’t or a key given twice',
-        { timeout: 90_000 },
+        // Three programs, each ending at its first status: 30 s at most, after a start that a cold
+        // Windows runner has taken 17 s over.
+        { timeout: 180_000 },
         async () => {
           const agent = await agentFolder();
           const file = path.join(agent.dir, 'control.properties');
           const good = await readFile(file, 'utf8');
           // From a newer Wirescry that only added a key.
           await writeWhole(file, good.replace('end=1', 'newerSetting=yes\nend=1'));
-          const r = probe(java, 5000, [`-javaagent:${agent.stub}`]);
-          await expect
-            .poll(() => statusOf(agent.dir, r.child.pid))
-            .toMatchObject({ enabled: true, reason: 'on' });
+          const r = probe(java, 30_000, [`-javaagent:${agent.stub}`], untilStatus(agent));
           expect(await r.exit).toBe(0);
+          await r.closed; // all its output read
+          expect(r.stdout(), 'no status within 30 s').toContain(`status seen${os.EOL}`);
+          expect(await statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true, reason: 'on' });
           await writeWhole(file, good.replace('end=1', 'enabled=false\nend=1'));
-          // These two wait for the default 5 s; 9 s leaves room for a late write.
-          const twice = probe(java, 9000, [`-javaagent:${agent.stub}`]);
-          await started(twice);
-          await expect
-            .poll(() => statusOf(agent.dir, twice.child.pid), { timeout: 10_000 })
-            .toMatchObject({ enabled: false, reason: 'bad-control' });
+          // These two wait for the default 5 s, and end once they've written.
+          const twice = probe(java, 30_000, [`-javaagent:${agent.stub}`], untilStatus(agent));
           expect(await twice.exit).toBe(0);
+          await twice.closed;
+          expect(twice.stdout(), 'no status within 30 s').toContain(`status seen${os.EOL}`);
+          expect(await statusOf(agent.dir, twice.child.pid)).toMatchObject({
+            enabled: false,
+            reason: 'bad-control',
+          });
           await writeWhole(file, good.replace('protocol=1', 'protocol=2'));
           // Without good settings, the status file waits the default 5 s.
-          const r2 = probe(java, 9000, [`-javaagent:${agent.stub}`]);
-          await started(r2);
-          await expect
-            .poll(() => statusOf(agent.dir, r2.child.pid), { timeout: 10_000 })
-            .toMatchObject({
-              enabled: false,
-              reason: 'bad-control',
-            });
+          const r2 = probe(java, 30_000, [`-javaagent:${agent.stub}`], untilStatus(agent));
           expect(await r2.exit).toBe(0);
+          await r2.closed;
+          expect(r2.stdout(), 'no status within 30 s').toContain(`status seen${os.EOL}`);
+          expect(await statusOf(agent.dir, r2.child.pid)).toMatchObject({
+            enabled: false,
+            reason: 'bad-control',
+          });
         },
       );
 
@@ -454,7 +484,7 @@ describe.skipIf(!buildJava)('the Java agent', () => {
 
       it.skipIf(!posix)('turns off when the control file becomes writable by others', async () => {
         const agent = await agentFolder();
-        const r = probe(java, 8000, [`-javaagent:${agent.stub}`]);
+        const r = probe(java, OUTLIVES_TEST, [`-javaagent:${agent.stub}`]);
         await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true });
         // Writable by others only (not the group), so each check is tested on its own.
         await chmod(path.join(agent.dir, 'control.properties'), 0o602);
@@ -464,12 +494,13 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             enabled: false,
             reason: 'unsafe-files',
           });
+        expectStillRunning(r);
       });
 
       it('rides out one bad read, and turns off after three or a missing file', async () => {
         const agent = await agentFolder();
         const file = path.join(agent.dir, 'control.properties');
-        const r = probe(java, 15000, [`-javaagent:${agent.stub}`]);
+        const r = probe(java, OUTLIVES_TEST, [`-javaagent:${agent.stub}`]);
         await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true });
         const good = await readFile(file, 'utf8');
         // Half-written: no end=1. One poll sees it, then a good file returns.
@@ -496,13 +527,14 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             enabled: false,
             reason: 'no-control',
           });
+        expectStillRunning(r);
       }, 40_000);
 
       it.skipIf(major < 9)('turns off within seconds when Wirescry’s process is gone (Java 9+)', async () => {
         // Stands in for Wirescry's backend.
         const wirescry = track(spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']));
         const agent = await agentFolder({ wirescryPid: wirescry.pid });
-        const r = probe(java, 15000, [`-javaagent:${agent.stub}`]);
+        const r = probe(java, OUTLIVES_TEST, [`-javaagent:${agent.stub}`]);
         await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true });
         wirescry.kill('SIGKILL');
         await expect
@@ -511,12 +543,13 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             enabled: false,
             reason: 'wirescry-gone',
           });
+        expectStillRunning(r);
       });
 
       it('turns off when Wirescry’s heartbeat stops for 15 reads, and on when it starts again', async () => {
         // No pid: the heartbeat alone, as on Java 8.
         const agent = await agentFolder({ wirescryPid: undefined });
-        const r = probe(java, 30000, [`-javaagent:${agent.stub}`]);
+        const r = probe(java, OUTLIVES_TEST, [`-javaagent:${agent.stub}`]);
         await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true });
         // Well inside the 15 reads, however slow the first was.
         await new Promise((resolve) => setTimeout(resolve, 8000));
@@ -529,11 +562,12 @@ describe.skipIf(!buildJava)('the Java agent', () => {
           });
         await agent.update({ seq: 2 });
         await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ enabled: true });
+        expectStillRunning(r);
       }, 40_000);
 
       describe('attached', () => {
         it('lists the program by its main class only, never its arguments', async () => {
-          const r = probe(java, 15000, [], ['--password=hunter2']);
+          const r = probe(java, OUTLIVES_TEST, [], ['--password=hunter2']);
           await started(r);
           const { code, lines, why } = attacher(['list']);
           expect(code, why).toBe(0);
@@ -541,11 +575,12 @@ describe.skipIf(!buildJava)('the Java agent', () => {
           expect(JSON.stringify(lines)).not.toContain('hunter2');
           // The attacher leaves itself out.
           expect(lines.every((l: { name: string }) => !l.name.includes('wirescry-attach'))).toBe(true);
+          expectStillRunning(r);
         });
 
         it('attaches, reports, follows Detach, and a second attach changes nothing', async () => {
           const agent = await agentFolder({ startup: false });
-          const r = probe(java, 20000);
+          const r = probe(java, OUTLIVES_TEST);
           await started(r);
           const id = newId();
           const { code, lines, why } = attacher(['load', String(r.child.pid), agent.stub, `id=${id}`]);
@@ -571,16 +606,18 @@ describe.skipIf(!buildJava)('the Java agent', () => {
             .toMatchObject({ enabled: true, appliedConfig: 3 });
           // Still the first agent, and only one status file.
           expect((await readStatuses(agent.dir)).map((s) => s.id)).toEqual([id]);
+          expectStillRunning(r);
           expect(r.stdout()).toBe(`started${os.EOL}`);
         });
 
         it.skipIf(major < 9)('names a program that refuses agents loaded while it runs', async () => {
           const agent = await agentFolder();
-          const r = probe(java, 15000, ['-XX:-EnableDynamicAgentLoading']);
+          const r = probe(java, OUTLIVES_TEST, ['-XX:-EnableDynamicAgentLoading']);
           await started(r);
           const { code, lines, why } = attacher(['load', String(r.child.pid), agent.stub, `id=${newId()}`]);
           expect(code, why).toBe(1);
           expect(lines[0]).toMatchObject({ ok: false, reason: 'dynamic-loading-disabled' });
+          expectStillRunning(r);
         });
 
         it('refuses bad arguments, and a pid with no JVM', async () => {
@@ -604,7 +641,7 @@ describe.skipIf(!buildJava)('the Java agent', () => {
           // Outlives the test by far (afterEach ends it). It used to run for 8 s; on a busy machine
           // the test's six attaches took longer, and an attach that reaches a program as it exits
           // fails with "Premature EOF".
-          const r = probe(java, 120_000);
+          const r = probe(java, OUTLIVES_TEST);
           await started(r);
           // A dot would make a writable file name; the others can't name a file at all.
           for (const args of ['id=bad.id', 'id=../x', 'id=', 'nonsense', 'id=a,id=b']) {
@@ -626,10 +663,7 @@ describe.skipIf(!buildJava)('the Java agent', () => {
           expectAttached(['load', String(r.child.pid), agent.stub, `id=${id}`]);
           await expect.poll(() => statusOf(agent.dir, r.child.pid)).toMatchObject({ id, enabled: true });
           // Every attach above reached a program that was still running.
-          expect({ exitCode: r.child.exitCode, signal: r.child.signalCode }, r.stdout()).toEqual({
-            exitCode: null,
-            signal: null,
-          });
+          expectStillRunning(r);
           expect(r.stdout()).toBe(`started${os.EOL}`);
         }, 60_000);
       });
