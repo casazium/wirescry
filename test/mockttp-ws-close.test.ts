@@ -1,0 +1,203 @@
+/**
+ * Wirescry's Mockttp patch part "WebSocket close timeout" (scripts/patch-mockttp.mjs): Mockttp's
+ * WebSocket to the server had no time to finish a close, so ws destroyed its socket 1 ms after the
+ * client closed. A client's big last message was lost, and the server saw 1006. The part as text,
+ * then the real backend: last messages arrive with the close, in both directions; a side that
+ * vanishes is still noticed; and a server that never finishes a close is let go after the timeout.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import https from 'node:https';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { generateCACertificate } from 'mockttp';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import WebSocket, { WebSocketServer } from 'ws';
+import {
+  patchText,
+  WS_CLOSE_MARKER,
+  WS_CLOSE_TIMEOUT,
+  WS_EDITS,
+  WS_TARGET,
+} from '../scripts/patch-mockttp.mjs';
+import { startBackend, type RunningBackend } from '../src/backend/backend';
+import { localhostCertificate, TOKEN, tunnelThroughProxy, UI_ORIGIN } from './helpers';
+
+const require = createRequire(import.meta.url);
+const mockttpDir = path.dirname(path.dirname(require.resolve('mockttp')));
+const installed = () => readFileSync(path.join(mockttpDir, WS_TARGET), 'utf8');
+const part = WS_EDITS.find((edit) => edit.name === 'ws-close-timeout')!;
+
+describe('The WebSocket close timeout part of the Mockttp patch', () => {
+  it('is in the installed Mockttp, and applies once', () => {
+    expect(installed()).toContain(WS_CLOSE_MARKER);
+    const original = installed().replace(part.replace, () => part.find);
+    expect(original).not.toContain(WS_CLOSE_MARKER);
+    const once = patchText(original, WS_EDITS, WS_TARGET);
+    expect(once).toBe(installed());
+    expect(patchText(once, WS_EDITS, WS_TARGET)).toBe(once);
+  });
+
+  it('refuses a file where it no longer fits', () => {
+    const changed = installed().replace(part.replace, () => '    const ws = x();\n');
+    expect(() => patchText(changed, WS_EDITS, WS_TARGET)).toThrow(/"ws-close-timeout" part/);
+  });
+});
+
+describe('The end of a WebSocket through Wirescry', () => {
+  let dataDir: string;
+  let backend: RunningBackend;
+  let leaf: { key: string; cert: string };
+  /** What each test opened, closed after it whether or not it passed. */
+  const cleanups: Array<() => void> = [];
+
+  beforeAll(async () => {
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-ws-close-'));
+    const upstreamCA = await generateCACertificate();
+    leaf = await localhostCertificate(upstreamCA);
+    backend = await startBackend({
+      dataDir,
+      token: TOKEN,
+      allowedOrigins: [UI_ORIGIN],
+      upstreamCAs: [upstreamCA.cert],
+    });
+  });
+
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0)) cleanup();
+  });
+
+  afterAll(async () => {
+    await backend?.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  interface End {
+    ws: WebSocket;
+    messages: string[];
+    closed?: { code: number; reason: string };
+  }
+
+  function endOf(ws: WebSocket): End {
+    const end: End = { ws, messages: [] };
+    ws.on('error', () => {});
+    ws.on('message', (m) => end.messages.push(String(m)));
+    ws.on('close', (code, reason) => (end.closed = { code, reason: String(reason) }));
+    return end;
+  }
+
+  /** Both ends of a WebSocket through the proxy; every message is compressed if `deflate`. */
+  async function connect({ deflate = false, tls = false } = {}): Promise<{ client: End; server: End }> {
+    const perMessageDeflate = deflate && { threshold: 0 };
+    const listener = tls ? https.createServer(leaf) : undefined;
+    const wss = new WebSocketServer({
+      ...(listener ? { server: listener } : { host: '127.0.0.1', port: 0 }),
+      perMessageDeflate,
+    });
+    cleanups.push(() => {
+      for (const ws of wss.clients) ws.terminate();
+      wss.close();
+      listener?.close();
+    });
+    listener?.listen(0, '127.0.0.1');
+    await once(listener ?? wss, 'listening');
+    const server = new Promise<End>((resolve) => wss.once('connection', (ws) => resolve(endOf(ws))));
+    const target = `localhost:${((listener ?? wss).address() as net.AddressInfo).port}`;
+    const socket = await tunnelThroughProxy(backend.proxyPort, target);
+    const ws = new WebSocket(`${tls ? 'wss' : 'ws'}://${target}/`, {
+      // Trusting Wirescry's certificate isn't what's tested.
+      ...(tls ? { socket, rejectUnauthorized: false } : { createConnection: () => socket }),
+      perMessageDeflate,
+    } as WebSocket.ClientOptions);
+    cleanups.push(() => ws.terminate());
+    const client = endOf(ws);
+    await once(ws, 'open');
+    return { client, server: await server };
+  }
+
+  /** Text that doesn't compress away. */
+  const text = (bytes: number) => randomBytes(Math.ceil((bytes * 3) / 4)).toString('base64');
+
+  const cases = [
+    { name: '100 KB, compressed', bytes: 100_000, deflate: true },
+    { name: '2 MB, compressed', bytes: 2_000_000, deflate: true },
+    { name: '15 MB, not compressed', bytes: 15_000_000, deflate: false },
+    { name: '2 MB, compressed, over TLS', bytes: 2_000_000, deflate: true, tls: true },
+    { name: '5 bytes', bytes: 5, deflate: true },
+  ];
+  for (const from of ['client', 'server'] as const) {
+    const to = from === 'client' ? 'server' : 'client';
+    for (const { name, bytes, ...options } of cases) {
+      it(`passes on a ${from}'s last message, sent right before its close: ${name}`, async () => {
+        const ends = await connect(options);
+        const last = text(bytes);
+        ends[from].ws.send('first');
+        ends[from].ws.send(last);
+        ends[from].ws.close(4321, 'bye');
+        await expect.poll(() => ends[to].closed, { timeout: 20_000 }).toEqual({ code: 4321, reason: 'bye' });
+        expect(ends[to].messages.length).toBe(2);
+        expect(ends[to].messages[0]).toBe('first');
+        // Not toEqual on the texts: a failure would print megabytes.
+        expect(ends[to].messages[1] === last).toBe(true);
+        await expect.poll(() => ends[from].closed?.code, { timeout: 20_000 }).toBe(4321);
+      }, 60_000);
+    }
+
+    it(`soon tells the ${to} when the ${from} vanishes without a close`, async () => {
+      const ends = await connect({ deflate: true });
+      ends[from].ws.send('first');
+      await expect.poll(() => ends[to].messages).toEqual(['first']);
+      ends[from].ws.terminate();
+      await expect.poll(() => ends[to].closed, { timeout: 10_000 }).toBeDefined();
+    }, 30_000);
+  }
+
+  it('gives a server that never finishes the close the timeout, then lets it go', async () => {
+    // Takes the upgrade, then reads and never answers, not even the close.
+    let closed = false;
+    const received: Buffer[] = [];
+    const server = net.createServer((socket) => {
+      cleanups.push(() => socket.destroy());
+      socket.on('error', () => {});
+      socket.on('close', () => (closed = true));
+      socket.once('data', (head) => {
+        const key = /^sec-websocket-key: *(\S+)/im.exec(String(head))![1];
+        const accept = createHash('sha1')
+          .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+          .digest('base64');
+        socket.write(
+          'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+            `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        );
+        socket.on('data', (data) => received.push(data));
+      });
+    });
+    cleanups.push(() => server.close());
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const target = `127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    const socket = await tunnelThroughProxy(backend.proxyPort, target);
+    const ws = new WebSocket(`ws://${target}/`, {
+      createConnection: () => socket,
+      perMessageDeflate: false,
+    });
+    cleanups.push(() => ws.terminate());
+    await once(ws, 'open');
+    const startedAt = Date.now();
+    ws.close(1000);
+    // The client doesn't wait for the server.
+    await once(ws, 'close');
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    // The close frame (FIN and opcode 8, masked, 2 bytes), and still connected well after it.
+    await expect.poll(() => Buffer.concat(received).subarray(0, 2).toString('hex')).toBe('8882');
+    await sleep(2_000);
+    expect(closed).toBe(false);
+    await expect.poll(() => closed, { timeout: WS_CLOSE_TIMEOUT + 15_000 }).toBe(true);
+    expect(Date.now() - startedAt).toBeGreaterThan(WS_CLOSE_TIMEOUT - 1_000);
+  }, 90_000);
+});

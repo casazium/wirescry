@@ -55,6 +55,7 @@ import {
   URL_TARGET,
   WS_EDITS,
   WS_BACKPRESSURE_MARKER,
+  WS_CLOSE_MARKER,
   WS_LOOP_MARKER,
   WS_MARKERS,
   WS_TARGET,
@@ -462,7 +463,7 @@ describe('the Mockttp patch script', () => {
       EFFECTIVE_PORT_MARKER,
     ]);
     expect(SOCKET_MARKERS).toEqual([SOCKET_LOOP_MARKER]);
-    expect(WS_MARKERS).toEqual([WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER]);
+    expect(WS_MARKERS).toEqual([WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER, WS_CLOSE_MARKER]);
     expect(EXCHANGE_MARKERS).toEqual([PROXY_REFUSAL_MARKER]);
     expect(MOCKTTP_PATCHED_FILES).toEqual({
       [TARGET]: MARKERS,
