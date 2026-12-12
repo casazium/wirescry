@@ -179,7 +179,16 @@ export interface ExchangeDetail {
   destination?: { hostname: string; port: number };
   /** True if the client was on this computer (not a container on its own network, or a device). */
   fromThisComputer?: true;
+  /**
+   * The client put a user name, a password or both in the URL (`user:password@`). They're taken out
+   * of the URL shown: Wirescry sends the server only the URL's path. (A Host header holding them,
+   * as Python's urllib sends, is kept and sent as it came.)
+   */
+  urlUserInfo?: UrlUserInfo;
 }
+
+/** What a URL had before its host: a user name, a password, or both. */
+export type UrlUserInfo = 'user' | 'password' | 'both';
 
 /** One WebSocket message, without its content. */
 export interface WebSocketMessage {

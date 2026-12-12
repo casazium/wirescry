@@ -84,6 +84,14 @@ describe('followingRequest', () => {
     expect(followingRequest([redirected], redirected, 'https://shop.test/old')).toBeUndefined();
   });
 
+  it('finds the follow-up of a Location with a user name and password, which its row’s URL hasn’t', () => {
+    const list = [redirected, exchange('next', 'https://shop.test/new', 120)];
+    expect(followingRequest(list, redirected, 'https://alice:pw@shop.test/new')?.id).toBe('next');
+    expect(followingRequest(list, redirected, 'https://alice@shop.test/new')?.id).toBe('next');
+    // Only them: another host or path is still another URL.
+    expect(followingRequest(list, redirected, 'https://alice:pw@other.test/new')).toBeUndefined();
+  });
+
   it('matches the URL as it’s requested: the fragment never reaches the server', () => {
     const list = [redirected, exchange('next', 'https://shop.test/new', 120)];
     expect(followingRequest(list, redirected, 'https://shop.test/new#reviews')?.id).toBe('next');

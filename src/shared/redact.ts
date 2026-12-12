@@ -1227,7 +1227,12 @@ export function redactHeader(
   }
   let spans: Span[];
   if (URL_HEADERS.has(lower)) spans = urlSpans(value, 0, sink);
-  else if (lower === 'link') spans = linkSpans(value, sink);
+  else if (lower === 'host' || lower === ':authority') {
+    // An authority, which can hold `user:password@` as a URL's does (Python's urllib sends a URL's
+    // there too): its password and a user name that looks like a token, then the other rules.
+    spans = authoritySpans(value, 0, value.length, sink);
+    pushAll(spans, textSpans(value, sink));
+  } else if (lower === 'link') spans = linkSpans(value, sink);
   else if (lower === 'refresh') spans = refreshSpans(value, sink);
   else if (lower === 'sec-websocket-protocol') spans = protocolSpans(value);
   else {

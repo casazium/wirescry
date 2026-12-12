@@ -6,6 +6,7 @@ import type {
   ExchangeSummary,
   FormattedBody,
   Header,
+  UrlUserInfo,
 } from '../../shared/api';
 import { binaryHeaderHex, describeGrpcTimeout, grpcStatusName, isGrpcClientCancel } from '../../shared/grpc';
 import type { Command } from './api-client';
@@ -154,6 +155,38 @@ function Body({
         onSave={onSave}
       />
     </>
+  );
+}
+
+/** What the client put before a URL's host, as the note names it. */
+const USER_INFO_NAMES: Record<UrlUserInfo, string> = {
+  user: 'a user name',
+  password: 'a password',
+  both: 'a user name and password',
+};
+
+/**
+ * Says the client put a user name or password in the URL, which is shown without them: Wirescry
+ * sends a server only the path. A Host header holding them too (Python's urllib) was sent as it came.
+ */
+function UserInfoNote({
+  detail,
+  userInfo,
+}: {
+  detail: ExchangeDetail;
+  userInfo: UrlUserInfo;
+}): React.JSX.Element {
+  const them = userInfo === 'both' ? 'them' : 'it';
+  const inHost = detail.requestHeaders.some(
+    ([name, value]) => name.toLowerCase() === 'host' && value.includes('@'),
+  );
+  return (
+    <p className="note">
+      The client put {USER_INFO_NAMES[userInfo]} in the URL. Wirescry sends a server only a URL’s path, so the
+      URL is shown without {them}.
+      {inHost && ` The client’s Host header has ${them} too, and was sent on as it came.`} To log in, a client
+      sends a user name and password in an Authorization header.
+    </p>
   );
 }
 
@@ -476,6 +509,7 @@ export function DetailPane({
             summary is left.
           </p>
         )}
+        {detail?.urlUserInfo && <UserInfoNote detail={detail} userInfo={detail.urlUserInfo} />}
         <section>
           <h2 ref={overviewHeading} tabIndex={-1}>
             Overview

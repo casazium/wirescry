@@ -15,6 +15,7 @@ import {
   describeClosedAfterInvalid,
   describeRuleEnded,
   upstreamErrorCode,
+  urlUserInfo,
 } from '../shared/failure';
 import type { BodyStore, BodyWriter } from './body-store';
 import type { CertificateAuthority } from './ca';
@@ -888,6 +889,7 @@ async function startListener(
   await server.on('request-initiated', (req) => {
     const composed = options.isComposed?.(req.remotePort, req.remoteIpAddress, req.id) ?? false;
     if (!composed && options.isPaused?.()) return;
+    const { url, userInfo } = urlUserInfo(req.url);
     save({
       summary: {
         ...(composed ? { composed: true as const } : {}),
@@ -898,7 +900,7 @@ async function startListener(
         httpVersion: req.httpVersion,
         host: hostOf(req),
         path: req.path,
-        url: req.url,
+        url,
         startedAt: req.timingEvents.startTime,
         ...(isGrpcContentType(mediaType(req.headers['content-type'])) ? { grpc: true as const } : {}),
       },
@@ -908,6 +910,7 @@ async function startListener(
       ...(req.remoteIpAddress && isLoopbackHost(req.remoteIpAddress)
         ? { fromThisComputer: true as const }
         : {}),
+      ...(userInfo ? { urlUserInfo: userInfo } : {}),
     });
     if (req.remoteIpAddress && req.remotePort !== undefined) {
       const key = `${req.remoteIpAddress}:${req.remotePort}`;
@@ -1209,6 +1212,7 @@ async function startListener(
 
   await server.on('websocket-request', (req) => {
     if (options.isPaused?.()) return;
+    const { url, userInfo } = urlUserInfo(req.url);
     save({
       summary: {
         ...(options.source ? { source: { ...options.source } } : {}),
@@ -1218,12 +1222,13 @@ async function startListener(
         httpVersion: req.httpVersion,
         host: hostOf(req),
         path: req.path,
-        url: req.url,
+        url,
         startedAt: req.timingEvents.startTime,
         websocket: true,
       },
       requestHeaders: req.rawHeaders,
       timing: timingOf(req.timingEvents),
+      ...(userInfo ? { urlUserInfo: userInfo } : {}),
     });
   });
 
