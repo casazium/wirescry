@@ -38,7 +38,7 @@
     "http-encoding": "^2.2.0",
     "js-beautify": "^2.0.3",
     "mockttp": "^4.7.0",
-    "ws": "^8.23.1",
+    "ws": "^8.23.2",
     "xml-formatter": "^3.7.0",
     "zod": "^4.6.7"
   },
