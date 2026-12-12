@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { knownPart } from '../src/backend/har-redact';
 import { entryTimeLimitMs, HarRedactor } from '../src/backend/redactor';
 
@@ -25,10 +25,13 @@ beforeAll(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-redactor-'));
 });
 
-afterEach(async () => {
-  for (const redactor of redactors.splice(0)) await redactor.close();
+beforeEach(() => {
   log = path.join(dir, `log-${Math.random().toString(36).slice(2)}`);
   process.env.WIRESCRY_FAKE_WORKER_LOG = log;
+});
+
+afterEach(async () => {
+  for (const redactor of redactors.splice(0)) await redactor.close();
 });
 
 afterAll(async () => {
@@ -188,6 +191,10 @@ describe('HarRedactor when the worker misbehaves', () => {
 
   it('fails an entry that runs out of time, once, and then works on with a new worker', async () => {
     const redactor = make(FAKE);
+    // Taught first, so the worker is running: the time limit counts its start too, and a slow one
+    // was stopped before it had logged that it started.
+    await redactor.collect([{ a: 1 }]);
+    expect(await started()).toBe(1);
     const before = performance.now();
     await expect(redactor.redact({ mode: 'hang' }, META, 100)).rejects.toThrow('took too long');
     const took = performance.now() - before;
