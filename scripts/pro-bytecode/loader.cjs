@@ -8,9 +8,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const Module = require('node:module');
 
-// The V8 flags the bytecode was compiled with (src/shared/backend-v8-flags.json, filled in
-// by compile.mjs). The backend gets them at launch. They can't be set here: changing a V8
-// flag in a running process makes it abort the next time it creates a V8 context.
+// The V8 flags the bytecode was compiled with (src/shared/backend-v8-flags.json and
+// bytecode-v8-flags.json, filled in by compile.mjs). The backend gets them at launch. They can't
+// be set here: changing a V8 flag in a running process makes it abort the next time it creates a
+// V8 context.
 const V8_FLAGS = JSON.parse('__V8_FLAGS__');
 
 const MAGIC = 'WSBC0001';
@@ -34,7 +35,8 @@ function load() {
   const length = data.readUInt32LE(8);
   const tag = '/*' + data.subarray(12, HEADER).toString('hex') + '*/';
   if (length < tag.length || length > 0x1fffffff) throw new Error('the Pro bytecode file is damaged');
-  // V8 checks the source's length, not its text, so spaces stand in for the code.
+  // V8 checks the source's length, not its text, so spaces stand in for the code. From Electron
+  // 45.6.1 it checks a SHA-256 of the text, unless --no-code-cache-source-hash-sha256 is given.
   const placeholder = tag + ' '.repeat(length - tag.length);
   const params = ['exports', 'require', 'module', '__filename', '__dirname'];
   const fn = vm.compileFunction(placeholder, params, { filename, cachedData: data.subarray(HEADER) });

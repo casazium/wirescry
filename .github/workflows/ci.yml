@@ -127,8 +127,9 @@ jobs:
       - run: npm run test:electron -- --exclude 'test/java-agent.test.ts' --exclude 'test/java-agent-trust.test.ts' --exclude 'test/java-agent-proxy.test.ts' --exclude 'test/java-agent-host.test.ts' --exclude 'test/java-agent-startup.test.ts' --exclude 'test/java-agent-attach-jvm.test.ts' --exclude 'test/java-agent-apache.test.ts' --exclude 'test/java-agent-jetty.test.ts' --exclude 'test/java-agent-netty.test.ts'
 
   smoke:
-    # The free app, built and driven end to end (e2e/smoke.test.ts). Release builds run the
-    # same test against each packaged app, with Pro.
+    # The free app, built and driven end to end (e2e/smoke.test.ts), and a stand-in for Pro compiled
+    # to bytecode and loaded (e2e/pro-bytecode.test.ts). Release builds run the same
+    # tests on each system before packaging, with Pro.
     name: Smoke test (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 20
