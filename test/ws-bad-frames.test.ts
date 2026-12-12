@@ -5,8 +5,8 @@
  * - GHSA-w7p6-25gg-jppr: after a frame it refused, ws went on to read what had already arrived,
  *   and threw where nothing catches it. That stops Wirescry's backend. It takes a compressed
  *   message big enough that the next two chunks arrive while it's being decompressed: a frame that
- *   is refused once its data is read (through the proxy, a close with a code that doesn't exist;
- *   Mockttp turns the check for bad UTF-8 off), then some more bytes.
+ *   is refused once its data is read (here a close with a code that doesn't exist; bad UTF-8 won't
+ *   do, as Mockttp turns that check off), then some more bytes.
  * - GHSA-rx28-c24h-x234: each fragment of an unfinished message kept the whole chunk it came in,
  *   of which it may be a single byte.
  *
@@ -38,6 +38,11 @@ function frame(side: Side, opcode: number, data: Buffer, { fin = true, compresse
   let head: Buffer;
   if (data.length < 126) {
     head = Buffer.from([first, mask | data.length]);
+  } else if (data.length < 65_536) {
+    head = Buffer.alloc(4);
+    head[0] = first;
+    head[1] = mask | 126;
+    head.writeUInt16BE(data.length, 2);
   } else {
     head = Buffer.alloc(10);
     head[0] = first;
@@ -52,7 +57,7 @@ const CONTINUATION = 0;
 const CLOSE = 8;
 const PONG = 10;
 
-/** Takes a while to decompress: about 15 ms on a fast computer. */
+/** Takes a while to decompress: about 10 ms on a fast computer. */
 const BIG = 15 * 1024 * 1024;
 const bigText = zlib
   .deflateRawSync(Buffer.alloc(BIG, 'a'), { finishFlush: zlib.constants.Z_SYNC_FLUSH })
@@ -66,6 +71,27 @@ const collectGarbage = (() => {
   v8.setFlagsFromString('--expose-gc');
   return vm.runInNewContext('gc') as () => void;
 })();
+
+/**
+ * Bytes held in buffers. Not `arrayBuffers`, which Electron's Node always gives as 0; `external`
+ * counts them too, in both.
+ */
+function heldBytes(): number {
+  collectGarbage();
+  return process.memoryUsage().external;
+}
+
+/** heldBytes once what earlier work left behind has gone: the same, near enough, 3 times running. */
+async function settledBytes(): Promise<number> {
+  let last = heldBytes();
+  for (let same = 0, i = 0; same < 3 && i < 100; i++) {
+    await sleep(50);
+    const now = heldBytes();
+    same = Math.abs(now - last) < 1e6 ? same + 1 : 0;
+    last = now;
+  }
+  return last;
+}
 
 /** What nothing caught while `run` ran. */
 async function uncaughtDuring(run: () => Promise<void>): Promise<unknown[]> {
@@ -159,12 +185,20 @@ describe('WebSocket frames meant to break Wirescry', () => {
     });
   }
 
+  it('sees the memory buffers hold, here and in Electron (so the tests below can fail)', async () => {
+    const before = await settledBytes();
+    const held = Array.from({ length: 1_000 }, () => Buffer.allocUnsafeSlow(65_536));
+    expect((heldBytes() - before) / 1e6).toBeGreaterThan(60);
+    held.length = 0;
+    await expect.poll(() => (heldBytes() - before) / 1e6, { timeout: 10_000 }).toBeLessThan(5);
+  });
+
   for (const side of ['client', 'server'] as const) {
     const other = side === 'client' ? 'server' : 'client';
 
     it(`goes on working after a ${side} sends a bad close, then more, behind a big message`, async () => {
       // How long the decompressing takes varies, so the rest follows at several distances.
-      for (const gap of [1, 2, 3, 5, 8, 12, 20]) {
+      for (const gap of [0, 1, 2, 3, 5, 8, 12, 20]) {
         const uncaught = await uncaughtDuring(() =>
           connected(async (ends) => {
             const raw = ends[side].raw();
@@ -205,13 +239,9 @@ describe('WebSocket frames meant to break Wirescry', () => {
       // Each chunk is one byte of the message and 500 pongs: about 64 KB.
       const CHUNKS = 1_500;
       const pongs = Buffer.concat(Array(500).fill(frame(side, PONG, Buffer.alloc(125))));
-      const buffers = () => {
-        collectGarbage();
-        return process.memoryUsage().arrayBuffers;
-      };
       await connected(async (ends) => {
         const raw = ends[side].raw();
-        const before = buffers();
+        const before = await settledBytes();
         for (let i = 0; i < CHUNKS; i++) {
           const part = frame(side, i === 0 ? TEXT : CONTINUATION, Buffer.from('a'), { fin: false });
           if (!raw.write(Buffer.concat([part, pongs]))) {
@@ -221,7 +251,7 @@ describe('WebSocket frames meant to break Wirescry', () => {
         // Every pong has come out the other side, so Wirescry has read every fragment.
         await expect.poll(() => ends[other].pongs, { timeout: 60_000 }).toBe(CHUNKS * 500);
         // Kept whole, they'd be about 95 MB.
-        await expect.poll(() => (buffers() - before) / 1e6, { timeout: 10_000 }).toBeLessThan(30);
+        await expect.poll(() => (heldBytes() - before) / 1e6, { timeout: 10_000 }).toBeLessThan(30);
         raw.write(frame(side, CONTINUATION, Buffer.from('z')));
         await expect
           .poll(() => ends[other].messages, { timeout: 10_000 })
