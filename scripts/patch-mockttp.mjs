@@ -76,10 +76,12 @@
 //
 // A ninth: Mockttp 4.7.0 makes its WebSocket to the server without ws's closeTimeout, how long ws
 // waits for a close to finish before it destroys the socket. ws fills in its 30 s only for sockets
-// it connects itself, so this one had none, which a timer takes as 1 ms. A client that sent a big
-// message and closed right after lost it: the server's socket was destroyed while the message was
-// still being compressed (from about 25 KB) or written, and the server saw a broken connection
-// (1006). The patch gives it ws's 30 s, as the client's side has.
+// it connects or accepts itself, so this one had none, which a timer takes as 1 ms. A client that
+// sent a big message and closed right after lost it: the server's socket was destroyed while the
+// message was still being compressed (from about 25 KB) or written, and the server saw a broken
+// connection (1006). The patch gives a close that comes from the client up to ws's 30 s, all told.
+// One that comes from the server keeps the 1 ms: Mockttp tells the client of it only once the
+// server's socket has closed, so a server slow to drop its connection would hold that up.
 //
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
@@ -119,9 +121,9 @@ export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
 export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 /** Marks the parts that stop reading a WebSocket while what it sent on waits to be written (WS_TARGET). */
 export const WS_BACKPRESSURE_MARKER = 'Wirescry patch: WebSocket backpressure';
-/** Marks the part that gives a close on the server's side time to finish (WS_TARGET). */
+/** Marks the part that gives a client's close time to reach the server (WS_TARGET). */
 export const WS_CLOSE_MARKER = 'Wirescry patch: WebSocket close timeout';
-/** How long a close on the server's side may take, in ms: ws's own default. */
+/** How long that may take, in ms: ws's own default. */
 export const WS_CLOSE_TIMEOUT = 30_000;
 /** Bytes waiting to be written to one side, past which the other side isn't read (WS_TARGET). */
 export const WS_HIGH = 1024 * 1024;
@@ -597,12 +599,14 @@ export const WS_EDITS = [
   },
   {
     name: 'ws-close-timeout',
-    tag: `    // ${WS_CLOSE_MARKER}`,
-    find: '    const ws = new ws_1.default(null, undefined, { maxPayload });\n',
+    tag: `        // ${WS_CLOSE_MARKER}`,
+    find: "    inSocket.on('close', (num, reason) => {\n        if (isValidStatusCode(num)) {\n",
     replace:
-      `    // ${WS_CLOSE_MARKER}: without one, ws destroys the socket 1 ms after a close starts,\n` +
-      '    // and what was still being sent is lost.\n' +
-      `    const ws = new ws_1.default(null, undefined, { maxPayload, closeTimeout: ${WS_CLOSE_TIMEOUT} });\n`,
+      "    inSocket.on('close', (num, reason) => {\n" +
+      `        // ${WS_CLOSE_MARKER}: the client closed, so give what's still being sent to the\n` +
+      '        // server time to get there. Without this, ws destroys its socket after 1 ms.\n' +
+      `        outSocket._closeTimeout ??= ${WS_CLOSE_TIMEOUT};\n` +
+      '        if (isValidStatusCode(num)) {\n',
   },
 ];
 

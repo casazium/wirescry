@@ -3,7 +3,8 @@
  * WebSocket to the server had no time to finish a close, so ws destroyed its socket 1 ms after the
  * client closed. A client's big last message was lost, and the server saw 1006. The part as text,
  * then the real backend: last messages arrive with the close, in both directions; a side that
- * vanishes is still noticed; and a server that never finishes a close is let go after the timeout.
+ * vanishes is still noticed; a server that never finishes a client's close is let go after the
+ * timeout; and a server's own close reaches the client at once, however slow that server is.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
@@ -44,7 +45,7 @@ describe('The WebSocket close timeout part of the Mockttp patch', () => {
   });
 
   it('refuses a file where it no longer fits', () => {
-    const changed = installed().replace(part.replace, () => '    const ws = x();\n');
+    const changed = installed().replace(part.replace, () => '    inSocket.on(x);\n');
     expect(() => patchText(changed, WS_EDITS, WS_TARGET)).toThrow(/"ws-close-timeout" part/);
   });
 });
@@ -157,14 +158,22 @@ describe('The end of a WebSocket through Wirescry', () => {
     }, 30_000);
   }
 
-  it('gives a server that never finishes the close the timeout, then lets it go', async () => {
-    // Takes the upgrade, then reads and never answers, not even the close.
-    let closed = false;
-    const received: Buffer[] = [];
-    const server = net.createServer((socket) => {
+  /**
+   * A client through the proxy to a server that takes the upgrade, then only reads, and never
+   * answers a close: its socket, what it received, and whether its connection has closed.
+   */
+  async function connectToMute() {
+    const mute: { socket?: net.Socket; received: Buffer[]; closed: boolean } = {
+      received: [],
+      closed: false,
+    };
+    // Half-open allowed, so that Wirescry ending its side doesn't end this one by itself.
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      mute.socket = socket;
       cleanups.push(() => socket.destroy());
       socket.on('error', () => {});
-      socket.on('close', () => (closed = true));
+      socket.on('close', () => (mute.closed = true));
+      socket.on('end', () => (mute.closed = true));
       socket.once('data', (head) => {
         const key = /^sec-websocket-key: *(\S+)/im.exec(String(head))![1];
         const accept = createHash('sha1')
@@ -174,7 +183,7 @@ describe('The end of a WebSocket through Wirescry', () => {
           'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
             `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
         );
-        socket.on('data', (data) => received.push(data));
+        socket.on('data', (data) => mute.received.push(data));
       });
     });
     cleanups.push(() => server.close());
@@ -187,17 +196,30 @@ describe('The end of a WebSocket through Wirescry', () => {
       perMessageDeflate: false,
     });
     cleanups.push(() => ws.terminate());
+    const client = endOf(ws);
     await once(ws, 'open');
+    return { client, mute };
+  }
+
+  it('gives a server that never finishes a client’s close the timeout, then lets it go', async () => {
+    const { client, mute } = await connectToMute();
     const startedAt = Date.now();
-    ws.close(1000);
+    client.ws.close(1000);
     // The client doesn't wait for the server.
-    await once(ws, 'close');
-    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    await expect.poll(() => client.closed?.code, { timeout: 10_000 }).toBe(1000);
     // The close frame (FIN and opcode 8, masked, 2 bytes), and still connected well after it.
-    await expect.poll(() => Buffer.concat(received).subarray(0, 2).toString('hex')).toBe('8882');
+    await expect.poll(() => Buffer.concat(mute.received).subarray(0, 2).toString('hex')).toBe('8882');
     await sleep(2_000);
-    expect(closed).toBe(false);
-    await expect.poll(() => closed, { timeout: WS_CLOSE_TIMEOUT + 15_000 }).toBe(true);
+    expect(mute.closed).toBe(false);
+    await expect.poll(() => mute.closed, { timeout: WS_CLOSE_TIMEOUT + 15_000 }).toBe(true);
     expect(Date.now() - startedAt).toBeGreaterThan(WS_CLOSE_TIMEOUT - 1_000);
   }, 90_000);
+
+  it('tells the client at once of a server’s close, though the server keeps its connection', async () => {
+    const { client, mute } = await connectToMute();
+    // A text message "last", then a close with code 4002 and the reason "bye".
+    mute.socket!.write(Buffer.from('81046c617374' + '88050fa2627965', 'hex'));
+    await expect.poll(() => client.closed, { timeout: 10_000 }).toEqual({ code: 4002, reason: 'bye' });
+    expect(client.messages).toEqual(['last']);
+  }, 30_000);
 });

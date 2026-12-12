@@ -26,9 +26,9 @@ export const SOCKET_LOOP_MARKER: string;
 export const WS_LOOP_MARKER: string;
 export const WS_BACKPRESSURE_MARKER: string;
 export const WS_BACKPRESSURE_HELPER: string;
-/** Marks the part that gives a close on the server's side time to finish (WS_TARGET). */
+/** Marks the part that gives a client's close time to reach the server (WS_TARGET). */
 export const WS_CLOSE_MARKER: string;
-/** How long a close on the server's side may take, in ms. */
+/** How long that may take, in ms. */
 export const WS_CLOSE_TIMEOUT: number;
 export const WS_HIGH: number;
 export const WS_LOW: number;
