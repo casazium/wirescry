@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 // electron-main.cjs starts this process with the backend's V8 flags
-// (src/shared/backend-v8-flags.json), which V8 bakes into the bytecode.
+// (src/shared/backend-v8-flags.json and bytecode-v8-flags.json), which V8 bakes into the bytecode.
 
 const params = ['exports', 'require', 'module', '__filename', '__dirname'];
 const [source, out] = process.argv.slice(-2);
@@ -16,7 +16,8 @@ try {
   const tagBytes = randomBytes(16);
   const tag = '/*' + tagBytes.toString('hex') + '*/';
   // The tag leads the placeholder the loader builds, so it must lead here too: V8 keys
-  // the cache on the source's length, and the loader rebuilds it from the header.
+  // the cache on the source's length (with --no-code-cache-source-hash-sha256; on a hash of its
+  // text without), and the loader rebuilds it from the header.
   const code = tag + fs.readFileSync(source, 'utf8');
   const { cachedData } = vm.compileFunction(code, params, { produceCachedData: true });
   if (!Buffer.isBuffer(cachedData) || cachedData.length === 0) throw new Error('V8 produced no bytecode');

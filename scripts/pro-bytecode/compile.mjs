@@ -33,7 +33,9 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const here = dirname(fileURLToPath(import.meta.url));
 /** The backend's V8 flags; the loader checks the backend was started with them. */
-const v8Flags = JSON.parse(readFileSync(join(here, '../../src/shared/backend-v8-flags.json'), 'utf8'));
+const v8Flags = ['backend-v8-flags.json', 'bytecode-v8-flags.json'].flatMap((name) =>
+  JSON.parse(readFileSync(join(here, '../../src/shared', name), 'utf8')),
+);
 const root = resolve(here, '../..');
 const chunks = join(root, 'out/main/chunks');
 const LOADER_MARK = '/* wirescry-pro-bytecode-loader */';

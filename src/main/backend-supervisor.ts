@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import { utilityProcess, type UtilityProcess } from 'electron';
 import type { PluginStatus } from '../shared/api';
 import backendV8Flags from '../shared/backend-v8-flags.json';
+import bytecodeV8Flags from '../shared/bytecode-v8-flags.json';
 import type {
   BackendMessage,
   BackendStartMessage,
@@ -43,11 +44,13 @@ const MAX_RESTARTS = 5;
 /**
  * V8 flags for the backend, given when its process starts. The first lets Pro's rules use
  * linear-time regexes (the `l` flag); the others are what Pro's bytecode was compiled with
- * (scripts/pro-bytecode), or V8 rejects it. They must be set at launch: changing a V8 flag
- * once the process is running breaks every V8 context made afterwards, so a worker thread
- * or a decompression stream aborts the whole backend. Nothing may change them at run time.
+ * (scripts/pro-bytecode), or V8 rejects it. bytecode-v8-flags.json holds those that only Electron's
+ * V8 knows: plain Node, which runs the tests with backend-v8-flags.json, doesn't start with them.
+ * They must be set at launch: changing a V8 flag once the process is running breaks every V8
+ * context made afterwards, so a worker thread or a decompression stream aborts the whole backend.
+ * Nothing may change them at run time.
  */
-export const BACKEND_V8_FLAGS: readonly string[] = backendV8Flags;
+export const BACKEND_V8_FLAGS: readonly string[] = [...backendV8Flags, ...bytecodeV8Flags];
 const RESTART_WINDOW_MS = 60_000;
 
 /**

@@ -4,7 +4,10 @@
 const path = require('node:path');
 const { app, utilityProcess } = require('electron');
 // The backend's V8 flags, given at launch as the backend gets them (src/main/backend-supervisor.ts).
-const v8Flags = require('../../src/shared/backend-v8-flags.json');
+const v8Flags = [
+  ...require('../../src/shared/backend-v8-flags.json'),
+  ...require('../../src/shared/bytecode-v8-flags.json'),
+];
 
 if (process.platform === 'darwin') app.dock?.hide();
 

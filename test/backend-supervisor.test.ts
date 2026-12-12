@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileLogger } from '../src/main/logger';
+import backendV8Flags from '../src/shared/backend-v8-flags.json';
+import bytecodeV8Flags from '../src/shared/bytecode-v8-flags.json';
 
 /** A stand-in for Electron's UtilityProcess. */
 class FakeChild extends EventEmitter {
@@ -30,11 +32,14 @@ class FakeChild extends EventEmitter {
 }
 
 const forked: FakeChild[] = [];
+/** The execArgv of the last backend started. */
+let lastExecArgv: string[] | undefined;
 let nextExitAfter: number | null = 0;
 
 vi.mock('electron', () => ({
   utilityProcess: {
-    fork: () => {
+    fork: (_file: string, _args: string[], options: { execArgv?: string[] }) => {
+      lastExecArgv = options.execArgv;
       const child = new FakeChild(nextExitAfter);
       forked.push(child);
       return child;
@@ -43,6 +48,25 @@ vi.mock('electron', () => ({
 }));
 
 const { BackendSupervisor } = await import('../src/main/backend-supervisor');
+
+describe('BackendSupervisor.start', () => {
+  it("gives the backend every V8 flag Pro's bytecode needs, in one argument", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-supervisor-'));
+    const supervisor = new BackendSupervisor({
+      dataDir,
+      allowedOrigins: [],
+      pluginsEnabled: false,
+      app: { version: '0.0.0', releaseDate: '' },
+    });
+    try {
+      supervisor.start();
+      expect(lastExecArgv).toEqual([`--js-flags=${[...backendV8Flags, ...bytecodeV8Flags].join(' ')}`]);
+    } finally {
+      await supervisor.shutdown();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('BackendSupervisor.shutdown', () => {
   let dataDir: string;
