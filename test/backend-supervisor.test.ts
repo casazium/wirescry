@@ -147,6 +147,30 @@ describe('BackendSupervisor.shutdown', () => {
     expect(existsSync(bodies())).toBe(false);
   });
 
+  it('quits at once, with no warning, when the backend has already crashed', async () => {
+    // This backend would never answer: if quitting waited on it, it would take 3 s and warn.
+    nextExitAfter = null;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const s = supervisor();
+      s.start();
+      const dead = forked[0]!;
+      dead.emit('exit', 1);
+      expect(error).toHaveBeenCalledWith('[wirescry] backend exited with code 1');
+      const started = Date.now();
+      await s.shutdown();
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(warn).not.toHaveBeenCalled();
+      expect(dead.messages).not.toContainEqual({ type: 'shutdown' });
+      expect(dead.killed).toBe(false);
+      expect(existsSync(bodies())).toBe(false);
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it('does not restart a backend that crashed just before quitting', async () => {
     vi.useFakeTimers();
     nextExitAfter = 0;
