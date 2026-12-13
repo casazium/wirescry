@@ -266,6 +266,8 @@ export function harEntry(item: HarExportItem, meta?: HarEntryMeta): Record<strin
         data,
         // Only its start is written: an importer treats its end as cut (messagesOf).
         ...(cut ? { _wirescryCut: true } : {}),
+        // Sent by the client after the server had closed, so never passed on.
+        ...(m.fromClient && m.notPassedOn === true ? { _wirescryNotPassedOn: true } : {}),
       };
     });
     if (messages.dropped > 0) {
@@ -304,6 +306,8 @@ export interface ImportedMessage {
   content: Buffer;
   /** The file says only its start was kept (`_wirescryCut: true`). */
   cut?: true;
+  /** The file says the client sent it after the server had closed (`_wirescryNotPassedOn: true`). */
+  notPassedOn?: true;
 }
 
 /** An exchange read from a HAR file, ready for the store. Bodies are decoded already. */
@@ -493,6 +497,8 @@ function messagesOf(value: unknown, startedAt: number): ImportedMessage[] | unde
       content,
       // Read only as true: a file can make more hidden, never less.
       ...(m._wirescryCut === true ? { cut: true as const } : {}),
+      // A client's message only, as Wirescry writes it.
+      ...(m.type === 'send' && m._wirescryNotPassedOn === true ? { notPassedOn: true as const } : {}),
     });
   }
   return messages;

@@ -624,6 +624,9 @@ export const WS_EDITS = [
       '    return ws;\n',
   },
   {
+    // Marks a message dropped because the other side's socket wasn't open: the server had closed.
+    // A send that was tried and failed isn't marked: its error comes after the message's event has
+    // gone out, so "Not passed on" means dropped before sending, not every message that didn't arrive.
     name: 'ws-not-passed-on',
     tag: `        // ${WS_NOT_PASSED_ON_MARKER}:`,
     find:

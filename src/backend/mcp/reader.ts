@@ -538,6 +538,7 @@ export class Reader {
           messageCut(page.messages[i], Buffer.from(page.messages[i].base64, 'base64').length))
           ? { cut: true as const }
           : {}),
+        ...(page.messages[i]?.notPassedOn === true ? { notPassedOn: true as const } : {}),
       })),
       ...(shown.messages.some((m) => m.masked && !('hidden' in m.masked) && m.masked.full)
         ? { note: FULL_NOTE }

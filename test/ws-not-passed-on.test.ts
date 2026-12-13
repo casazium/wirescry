@@ -26,6 +26,9 @@ import { startBackend, type RunningBackend } from '../src/backend/backend';
 import { WebSocketStore } from '../src/backend/websocket-store';
 import type { WebSocketMessages } from '../src/shared/api';
 import { apiClient, exchangesIn, TOKEN, tunnelThroughProxy, UI_ORIGIN } from './helpers';
+import { harEntry, parseHar, type HarEntryMeta, type HarExportItem } from '../src/backend/har';
+import { collectKnown, knownPart, redactHarEntry } from '../src/backend/har-redact';
+import { KnownValues } from '../src/shared/redact-body';
 
 const require = createRequire(import.meta.url);
 const mockttpDir = path.dirname(path.dirname(require.resolve('mockttp')));
@@ -178,5 +181,110 @@ describe("The store's mark for a message not passed on", () => {
     // A server's message is never one: Mockttp records only what it sent the client.
     expect(add(store, false, true).notPassedOn).toBeUndefined();
     expect(store.get('c').messages.map((m) => m.notPassedOn ?? false)).toEqual([true, false, false, false]);
+  });
+});
+
+describe('a HAR file', () => {
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const item = (messages: { fromClient: boolean; notPassedOn?: true }[]): HarExportItem => ({
+    detail: {
+      summary: {
+        id: 'ws',
+        method: 'GET',
+        protocol: 'http',
+        httpVersion: '1.1',
+        host: 'example.com',
+        path: '/socket',
+        url: 'ws://example.com/socket',
+        startedAt: 0,
+        status: 101,
+        websocket: true,
+      },
+      requestHeaders: [],
+      responseHeaders: [],
+      timing: { startTimestamp: 0 },
+    },
+    requestBody: null,
+    responseBody: null,
+    messages: {
+      messages: messages.map((m, index) => ({
+        index,
+        fromClient: m.fromClient,
+        isBinary: false,
+        time: index,
+        size: 2,
+        ...(m.notPassedOn ? { notPassedOn: m.notPassedOn } : {}),
+        base64: Buffer.from('hi').toString('base64'),
+      })),
+      dropped: 0,
+      total: messages.length,
+    },
+  });
+  const exported = () => {
+    const meta: HarEntryMeta = { cut: { request: false, response: false }, base64Frames: [], cutFrames: [] };
+    // A server message carrying the mark (the store never keeps one) isn't written with it.
+    const entry = harEntry(
+      item([
+        { fromClient: true },
+        { fromClient: true, notPassedOn: true },
+        { fromClient: false, notPassedOn: true },
+      ]),
+      meta,
+    ) as Json;
+    return { entry, meta };
+  };
+  const file = (messages: Json[]) =>
+    JSON.stringify({
+      log: {
+        entries: [
+          {
+            startedDateTime: '2026-12-01T12:00:00.000Z',
+            _resourceType: 'websocket',
+            request: { method: 'GET', url: 'ws://example.com/socket' },
+            response: { status: 101 },
+            _webSocketMessages: messages,
+          },
+        ],
+      },
+    });
+
+  it('marks a message not passed on, keeps the mark when redacted, and reads it back', async () => {
+    const { entry, meta } = exported();
+    expect(entry._webSocketMessages.map((m: Json) => m._wirescryNotPassedOn)).toEqual([
+      undefined,
+      true,
+      undefined,
+    ]);
+    const known = new KnownValues();
+    collectKnown(knownPart(entry), known);
+    const redacted = redactHarEntry(entry, meta, known).entry as Json;
+    expect(redacted._webSocketMessages.map((m: Json) => m._wirescryNotPassedOn)).toEqual([
+      undefined,
+      true,
+      undefined,
+    ]);
+    const parsed = await parseHar(JSON.stringify({ log: { entries: [redacted] } }), 10);
+    expect(parsed.exchanges[0]!.messages!.map((m) => m.notPassedOn)).toEqual([undefined, true, undefined]);
+  });
+
+  it("reads the mark only as true, and only on a client's message", async () => {
+    const at = (n: number) => 1_796_212_800 + n;
+    const parsed = await parseHar(
+      file([
+        { type: 'send', time: at(1), opcode: 1, data: 'a', _wirescryNotPassedOn: true },
+        { type: 'send', time: at(2), opcode: 1, data: 'b', _wirescryNotPassedOn: 'true' },
+        { type: 'send', time: at(3), opcode: 1, data: 'c', _wirescryNotPassedOn: 1 },
+        { type: 'receive', time: at(4), opcode: 1, data: 'd', _wirescryNotPassedOn: true },
+        { type: 'send', time: at(5), opcode: 1, data: 'e' },
+      ]),
+      10,
+    );
+    expect(parsed.exchanges[0]!.messages!.map((m) => m.notPassedOn)).toEqual([
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 });
