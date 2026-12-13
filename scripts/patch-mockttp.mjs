@@ -158,6 +158,11 @@ export const STRICT_PORT_MARKER = 'Wirescry patch: ports are digits';
 export const PORT_RANGE_MARKER = 'Wirescry patch: ports in range';
 /** Marks the part of the patch that refuses a port outside 1 to 65535 in a URL a rule gives. */
 export const EFFECTIVE_PORT_MARKER = 'Wirescry patch: URL ports in range';
+/**
+ * Marks the parts that send a head early one byte to a character, as Node sends it otherwise
+ * (UTILS_TARGET, TARGET, EXCHANGE_TARGET, WS_TARGET).
+ */
+export const FLUSH_AS_SENT_MARKER = 'Wirescry patch: early heads as latin1';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -183,6 +188,29 @@ function wirescryDropUpgradeOffer(rawHeaders) {
         return kept.length > 0 ? [[name, kept.join(', ')]] : [];
     });
 }
+`;
+
+export const FLUSH_AS_SENT_HELPER = `
+// ${FLUSH_AS_SENT_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
+// Sends an HTTP/1 head now, as flushHeaders() does, but one byte to a character (latin1), as Node
+// sends a head with end() or a body. Node reads each header byte in as one character, and
+// flushHeaders() sends the head as UTF-8, so every byte from 0x80 to 0xFF went out as two:
+// "café" sent in UTF-8 reached the other side as "cafÃ©". An HTTP/2 head is left to flushHeaders().
+// A request with Expect: 100-continue had its head queued, as UTF-8, while it was built: until
+// it has a socket, that head is still waiting, and is sent as latin1 too.
+function wirescryFlushHeadersAsSent(message) {
+    if (!(message instanceof require('http').OutgoingMessage) ||
+        typeof message._implicitHeader !== 'function' || typeof message._send !== 'function')
+        return message.flushHeaders();
+    if (!message._header)
+        message._implicitHeader();
+    for (const queued of message.outputData ?? []) {
+        if (queued.data === message._header && !queued.encoding)
+            queued.encoding = 'latin1';
+    }
+    message._send('', 'latin1');
+}
+exports.wirescryFlushHeadersAsSent = wirescryFlushHeadersAsSent;
 `;
 
 /**
@@ -237,6 +265,30 @@ export const EDITS = [
       '        // breakpoint added.\n' +
       '        rawHeaders = wirescryDropUpgradeOffer(rawHeaders);\n' +
       '        const clientReqBody = clientReq.body.asStream();\n',
+  },
+  {
+    name: 'flush-as-sent-trailers',
+    tag: `        // ${FLUSH_AS_SENT_MARKER}: before trailers`,
+    find: '        response.flushHeaders();\n        response.addTrailers(result.trailers);\n',
+    replace:
+      `        // ${FLUSH_AS_SENT_MARKER}: before trailers, as Node sends any other head.\n` +
+      '        (0, request_utils_1.wirescryFlushHeadersAsSent)(response);\n        response.addTrailers(result.trailers);\n',
+  },
+  {
+    name: 'flush-as-sent-stream',
+    tag: `            // ${FLUSH_AS_SENT_MARKER}: before a stream`,
+    find: '            response.flushHeaders();\n            if (this.stream.readableEnded || this.stream.destroyed) {\n',
+    replace:
+      `            // ${FLUSH_AS_SENT_MARKER}: before a stream, as Node sends any other head.\n` +
+      '            (0, request_utils_1.wirescryFlushHeadersAsSent)(response);\n            if (this.stream.readableEnded || this.stream.destroyed) {\n',
+  },
+  {
+    name: 'flush-as-sent-passthrough',
+    tag: `                    // ${FLUSH_AS_SENT_MARKER}: the server's head as it came`,
+    find: '                    clientRes.flushHeaders();\n                    serverRes.body.pipe(clientRes);\n',
+    replace:
+      `                    // ${FLUSH_AS_SENT_MARKER}: the server's head as it came.\n` +
+      '                    (0, request_utils_1.wirescryFlushHeadersAsSent)(clientRes);\n                    serverRes.body.pipe(clientRes);\n',
   },
 ];
 
@@ -489,6 +541,15 @@ export const EXCHANGE_EDITS = [
       '    // response, as in Mockttp 4.6.5. https-proxy-agent replays it, and the request never reaches\n' +
       '    // the proxy (it gets a socket that only reads). Mockttp 4.7.0 replaced it with an error here.\n',
   },
+  {
+    name: 'flush-as-sent-upstream',
+    tag: `    // ${FLUSH_AS_SENT_MARKER}: the client's head as it came`,
+    find: '    request.setNoDelay(true);\n    request.flushHeaders();\n',
+    replace:
+      '    request.setNoDelay(true);\n' +
+      `    // ${FLUSH_AS_SENT_MARKER}: the client's head as it came.\n` +
+      "    require('../../util/request-utils').wirescryFlushHeadersAsSent(request);\n",
+  },
 ];
 
 /** Mockttp's socket helpers, where a request is checked for a loop back to Mockttp. */
@@ -644,6 +705,15 @@ export const WS_EDITS = [
       `            (globalThis[Symbol.for('${WS_NOT_PASSED_ON_KEY}')] ??= new WeakSet()).add(msg);\n` +
       '        }\n' +
       '    });\n',
+  },
+  {
+    name: 'flush-as-sent-ws-rejection',
+    tag: `            // ${FLUSH_AS_SENT_MARKER}: the server's refusal as it came`,
+    find: "            downstreamSocket.write(rawResponse(statusCode || 500, statusMessage || 'Unknown error', (0, header_utils_1.pairFlatRawHeaders)(rawHeaders)));\n",
+    replace:
+      `            // ${FLUSH_AS_SENT_MARKER}: the server's refusal as it came, one byte to a\n` +
+      '            // character, as Node read it: written as UTF-8, its header bytes from 0x80 to 0xFF went out as two.\n' +
+      "            downstreamSocket.write(rawResponse(statusCode || 500, statusMessage || 'Unknown error', (0, header_utils_1.pairFlatRawHeaders)(rawHeaders)), 'latin1');\n",
   },
 ];
 
@@ -909,6 +979,13 @@ export const UTILS_EDITS = [
       '            // An empty target too: the URL is then built from the host alone.\n' +
       '            req.path = rawUri;\n',
   },
+  {
+    name: 'flush-as-sent-helper',
+    tag: `// ${FLUSH_AS_SENT_MARKER} (scripts/patch-mockttp.mjs in Wirescry).`,
+    find: 'const writeHead = (response, status, statusMessage, headers) => {\n',
+    replace:
+      FLUSH_AS_SENT_HELPER.slice(1) + 'const writeHead = (response, status, statusMessage, headers) => {\n',
+  },
 ];
 
 /** Mockttp's server, where it starts listening. */
@@ -1069,7 +1146,13 @@ export const URL_EDITS = [
 ];
 
 /** The text the packaging check looks for in TARGET: every part of the patch is in place. */
-export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER];
+export const MARKERS = [
+  CALLBACK_MARKER,
+  BEFORE_RESPONSE_MARKER,
+  TRAILERS_MARKER,
+  UPGRADE_MARKER,
+  FLUSH_AS_SENT_MARKER,
+];
 
 /** The same for SERVER_TARGET. */
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
@@ -1082,6 +1165,7 @@ export const UTILS_MARKERS = [
   HOST_PORT_MARKER,
   HOST_AS_SENT_MARKER,
   TARGET_PATH_MARKER,
+  FLUSH_AS_SENT_MARKER,
 ];
 
 /** The same for LISTEN_TARGET. */
@@ -1110,10 +1194,16 @@ export const PASSTHROUGH_MARKERS = [IPV6_TLS_MARKER, HOST_AS_SENT_MARKER];
 export const SOCKET_MARKERS = [SOCKET_LOOP_MARKER];
 
 /** The same for WS_TARGET. */
-export const WS_MARKERS = [WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER, WS_CLOSE_MARKER, WS_NOT_PASSED_ON_MARKER];
+export const WS_MARKERS = [
+  WS_LOOP_MARKER,
+  WS_BACKPRESSURE_MARKER,
+  WS_CLOSE_MARKER,
+  WS_NOT_PASSED_ON_MARKER,
+  FLUSH_AS_SENT_MARKER,
+];
 
 /** The same for EXCHANGE_TARGET. */
-export const EXCHANGE_MARKERS = [PROXY_REFUSAL_MARKER];
+export const EXCHANGE_MARKERS = [PROXY_REFUSAL_MARKER, FLUSH_AS_SENT_MARKER];
 
 export const TARGET = 'dist/rules/requests/request-step-impls.js';
 
@@ -1172,7 +1262,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range, early heads as latin1).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

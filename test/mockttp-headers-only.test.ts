@@ -64,6 +64,7 @@ import {
   WS_TARGET,
   EXCHANGE_EDITS,
   EXCHANGE_MARKERS,
+  FLUSH_AS_SENT_MARKER,
   EXCHANGE_TARGET,
   PROXY_REFUSAL_MARKER,
   WHOLE_HEAD_MARKER,
@@ -94,7 +95,11 @@ describe('the Mockttp patch script', () => {
       'before-response-end',
       'upgrade-helper',
       'upgrade-forward',
+      'flush-as-sent-trailers',
+      'flush-as-sent-stream',
+      'flush-as-sent-passthrough',
     ]);
+    for (const edit of EDITS.slice(4)) expect(edit.tag).toContain(FLUSH_AS_SENT_MARKER);
     for (const edit of EDITS) expect(out).toContain(edit.replace);
     expect(out).toContain('before\n');
   });
@@ -448,7 +453,13 @@ describe('the Mockttp patch script', () => {
     const { MOCKTTP_PATCHED_FILES } = require('../scripts/check-mockttp-patched.cjs') as {
       MOCKTTP_PATCHED_FILES: Record<string, string[]>;
     };
-    expect(MARKERS).toEqual([CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER, UPGRADE_MARKER]);
+    expect(MARKERS).toEqual([
+      CALLBACK_MARKER,
+      BEFORE_RESPONSE_MARKER,
+      TRAILERS_MARKER,
+      UPGRADE_MARKER,
+      FLUSH_AS_SENT_MARKER,
+    ]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER]);
     expect(UTILS_MARKERS).toEqual([
       CONNECTION_MARKER,
@@ -457,6 +468,7 @@ describe('the Mockttp patch script', () => {
       HOST_PORT_MARKER,
       HOST_AS_SENT_MARKER,
       TARGET_PATH_MARKER,
+      FLUSH_AS_SENT_MARKER,
     ]);
     expect(LISTEN_MARKERS).toEqual([
       LISTEN_MARKER,
@@ -478,8 +490,9 @@ describe('the Mockttp patch script', () => {
       WS_BACKPRESSURE_MARKER,
       WS_CLOSE_MARKER,
       WS_NOT_PASSED_ON_MARKER,
+      FLUSH_AS_SENT_MARKER,
     ]);
-    expect(EXCHANGE_MARKERS).toEqual([PROXY_REFUSAL_MARKER]);
+    expect(EXCHANGE_MARKERS).toEqual([PROXY_REFUSAL_MARKER, FLUSH_AS_SENT_MARKER]);
     expect(MOCKTTP_PATCHED_FILES).toEqual({
       [TARGET]: MARKERS,
       [SERVER_TARGET]: SERVER_MARKERS,
@@ -854,6 +867,7 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
       'host-as-sent-helper',
       'host-as-sent',
       'target-path',
+      'flush-as-sent-helper',
     ]);
     for (const edit of UTILS_EDITS.slice(0, 3)) expect(edit.tag).toContain(CONNECTION_MARKER);
     expect(UTILS_EDITS[3]!.tag).toContain(REQUEST_LINE_MARKER);
@@ -862,6 +876,7 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
     expect(UTILS_EDITS[6]!.tag).toContain(HOST_AS_SENT_MARKER);
     expect(UTILS_EDITS[7]!.tag).toContain(HOST_AS_SENT_MARKER);
     expect(UTILS_EDITS[8]!.tag).toContain(TARGET_PATH_MARKER);
+    expect(UTILS_EDITS[9]!.tag).toContain(FLUSH_AS_SENT_MARKER);
     // HTTP/2 heads, from rules' replies (callbacks included) and Mockttp's own error replies.
     expect(UTILS_EDITS[2]!.replace).toContain(
       'const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers)',

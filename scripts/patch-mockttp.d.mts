@@ -53,6 +53,10 @@ export const STRICT_PORT_MARKER: string;
 export const PORT_RANGE_MARKER: string;
 /** Marks the part that refuses a port outside 1 to 65535 in a URL a rule gives. */
 export const EFFECTIVE_PORT_MARKER: string;
+/** Marks the parts that send a head early one byte to a character (UTILS_TARGET, TARGET, EXCHANGE_TARGET, WS_TARGET). */
+export const FLUSH_AS_SENT_MARKER: string;
+/** The helper UTILS_EDITS adds, which sends a head early one byte to a character. */
+export const FLUSH_AS_SENT_HELPER: string;
 /** The code SERVER_EDITS inserts to keep request heads' chunks. */
 export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */

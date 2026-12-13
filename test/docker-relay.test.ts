@@ -22,6 +22,8 @@ class FakeDaemon {
   /** Status the create answers with, to try Docker's other refusals. */
   createStatus?: { status: number; message: string; once?: boolean };
   readonly seenRelayHeader: string[] = [];
+  /** The x-label header of each request, as the bytes that came, in hex. */
+  readonly seenLabels: string[] = [];
   listed: unknown = [];
   readonly upgraded = new Set<net.Socket>();
   followClosed = false;
@@ -34,6 +36,8 @@ class FakeDaemon {
   constructor(readonly socketPath: string) {
     this.server.on('upgrade', (req, socket: net.Socket, head: Buffer) => {
       this.upgraded.add(socket);
+      const label = req.headers['x-label'];
+      if (typeof label === 'string') this.seenLabels.push(Buffer.from(label, 'latin1').toString('hex'));
       socket.write(
         `HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n`,
       );
@@ -74,6 +78,8 @@ class FakeDaemon {
     const body = Buffer.concat(chunks);
     const url = req.url ?? '';
     if (req.headers['x-wirescry-relay']) this.seenRelayHeader.push(url);
+    const label = req.headers['x-label'];
+    if (typeof label === 'string') this.seenLabels.push(Buffer.from(label, 'latin1').toString('hex'));
     const json = (status: number, value: unknown, headers: Record<string, string> = {}) => {
       const text = JSON.stringify(value);
       res.writeHead(status, {
@@ -178,6 +184,12 @@ class FakeDaemon {
       res.socket?.setNoDelay(true);
       setImmediate(() => res.write('{"status":"start"}\n'));
       setTimeout(() => res.end('{"status":"die"}\n'), 150);
+      return;
+    }
+    if (url === '/labelled') {
+      // A header value in UTF-8 ("café"): Node takes it one character a byte, as it reads one.
+      res.writeHead(200, { 'x-label': Buffer.from('café').toString('latin1') });
+      res.end(Buffer.from('ok'));
       return;
     }
     if (url === '/follow') {
@@ -350,6 +362,39 @@ describe('Docker relay', () => {
     });
     expect(first.text).toBe('{"status":"start"}\n{"status":"die"}\n');
     expect(first.at).toBeLessThan(first.done - 100);
+  });
+
+  it("passes on Docker's header bytes as they came", async () => {
+    // The relay sends a streamed head at once: Node's flushHeaders() would send it as UTF-8.
+    const label = await new Promise<string>((resolve, reject) => {
+      http
+        .get({ socketPath: relay.listenPath, path: '/labelled', headers: { host: 'docker' } }, (res) => {
+          res.resume();
+          resolve(String(res.headers['x-label']));
+        })
+        .on('error', reject);
+    });
+    expect(Buffer.from(label, 'latin1').toString('hex')).toBe(Buffer.from('café').toString('hex'));
+  });
+
+  it("passes on the header bytes of a client's request that expects 100-continue", async () => {
+    // Node sends such a head as it builds the request, as UTF-8 unless told otherwise. The client
+    // writes its bytes itself: Node's own client would send its head that way too.
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect(relay.listenPath, () =>
+        socket.write(
+          Buffer.concat([
+            Buffer.from('POST /labelled HTTP/1.1\r\nHost: docker\r\nX-Label: '),
+            Buffer.from('café'),
+            Buffer.from('\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'),
+          ]),
+        ),
+      );
+      socket.on('data', () => undefined);
+      socket.on('close', () => resolve());
+      socket.on('error', reject);
+    });
+    expect(daemon.seenLabels).toEqual([Buffer.from('café').toString('hex')]);
   });
 
   it("stops following Docker's stream when the client hangs up", async () => {
@@ -701,6 +746,22 @@ describe('Docker relay', () => {
     await waitFor(
       () => daemon.upgraded.size === 1 && [...daemon.upgraded].every((s) => s.destroyed || s.readableEnded),
     );
+  });
+
+  it("passes on the header bytes of an attach or exec connection's request as they came", async () => {
+    const socket = net.connect(relay.listenPath);
+    let received = '';
+    socket.on('data', (d: Buffer) => (received += d.toString()));
+    socket.write(
+      Buffer.concat([
+        Buffer.from('POST /containers/c1/attach HTTP/1.1\r\nHost: docker\r\nX-Label: '),
+        Buffer.from('café'),
+        Buffer.from('\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n'),
+      ]),
+    );
+    await waitFor(() => received.includes('101'));
+    socket.destroy();
+    expect(daemon.seenLabels).toEqual([Buffer.from('café').toString('hex')]);
   });
 
   it('closes taken-over connections when it stops', async () => {

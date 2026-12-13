@@ -2,6 +2,7 @@ import { mkdir, lstat, unlink, chmod } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { pipeline } from 'node:stream';
+import { flushHeadAsSent, keepQueuedHeadAsSent } from '../flush-head';
 import { composeNames } from './compose';
 import {
   HOST_NAME,
@@ -259,6 +260,8 @@ export class DockerRelay {
         path,
         headers: [...rawHeaders, RELAY_HEADER, '1'],
       });
+      // A client's Expect: 100-continue has Node send the head as the request is built.
+      keepQueuedHeadAsSent(request);
       request.once('response', (response) => {
         // The helper (Windows) couldn't reach Docker's pipe: an error like net.connect's.
         const code = response.headers[DIAL_ERROR_HEADER];
@@ -351,7 +354,7 @@ export class DockerRelay {
   private pipe(response: http.IncomingMessage, res: http.ServerResponse): void {
     res.writeHead(response.statusCode ?? 502, response.statusMessage, forwardHeaders(response.rawHeaders));
     // Docker streams (logs -f, events, pull progress) arrive in pieces; send each at once.
-    res.flushHeaders();
+    flushHeadAsSent(res);
     // Either side breaking off ends the other: a client that hangs up stops the stream from
     // Docker, and Docker dying mid-response cuts the client off instead of leaving it waiting.
     // Through the helper, a cut-off is passed on as a reset, which must happen before
@@ -766,7 +769,8 @@ export class DockerRelay {
     }
     // Other Wirescry relays pass this on untouched (see handle()).
     lines.push(`${RELAY_HEADER}: 1`);
-    daemon.write(`${lines.join('\r\n')}\r\n\r\n`);
+    // One byte to a character, as Node read it: as UTF-8, a header byte from 0x80 to 0xFF went out as two.
+    daemon.write(`${lines.join('\r\n')}\r\n\r\n`, 'latin1');
     // Measured: Node 24 (Electron's) puts body and what follows in `head`; Node 26 gives the
     // body as the request's data and only what follows in `head`. Both end the request after,
     // so passing on its data and then `head` keeps the order either way.
