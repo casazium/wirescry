@@ -146,6 +146,8 @@ export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors'
 export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
 /** Marks the part that keeps a refused request's URL when its Host has no valid port (UTILS_TARGET). */
 export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
+/** Marks the part that reads a refused request's header values one byte to a character (UTILS_TARGET). */
+export const HEADERS_LATIN1_MARKER = 'Wirescry patch: header values as latin1';
 /** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
 export const TARGET_PATH_MARKER = 'Wirescry patch: target as sent';
 /** Marks the part of the patch that takes a port only when it is digits. */
@@ -787,6 +789,18 @@ export const UTILS_EDITS = [
       "        const requestLine = lines[0].subarray(0, lines[0].length).toString('latin1');\n",
   },
   {
+    // Header values as UTF-8 here, but one byte to a character (latin1) when Node read the request:
+    // Wirescry reads a host's bytes back as UTF-8 (src/backend/invalid-request.ts), and a value
+    // already decoded would be decoded twice ("xÃ" and a soft hyphen came out as "xí").
+    name: 'headers-latin1',
+    tag: `                // ${HEADERS_LATIN1_MARKER}`,
+    find: "                .map((headerParts) => headerParts.map(p => p.toString('utf8').trim()));\n",
+    replace:
+      `                // ${HEADERS_LATIN1_MARKER}: one byte to a character, as Node reads\n` +
+      "                // them, so every refused request's values come the same way.\n" +
+      "                .map((headerParts) => headerParts.map(p => p.toString('latin1').trim()));\n",
+  },
+  {
     name: 'host-port-url',
     tag: `                    // ${HOST_PORT_MARKER}`,
     find:
@@ -984,7 +998,13 @@ export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
-export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_MARKER, TARGET_PATH_MARKER];
+export const UTILS_MARKERS = [
+  CONNECTION_MARKER,
+  REQUEST_LINE_MARKER,
+  HEADERS_LATIN1_MARKER,
+  HOST_PORT_MARKER,
+  TARGET_PATH_MARKER,
+];
 
 /** The same for LISTEN_TARGET. */
 export const LISTEN_MARKERS = [
@@ -1074,7 +1094,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

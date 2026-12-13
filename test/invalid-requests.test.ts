@@ -225,6 +225,40 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toMatch(/its destination isn't valid \(.*abc.*\)/);
   });
 
+  it("reads a UTF-8 Host once, not twice, in a request Wirescry can't read", async () => {
+    // Node refuses "Bad Header", so Mockttp reads the request itself; it read header values as UTF-8,
+    // and Wirescry then read them back as UTF-8 again. Now both parsers give them byte by byte.
+    const sent = (p: string, host: Buffer, extra = '') =>
+      rawExchange(backend.proxyPort, [
+        Buffer.concat([
+          Buffer.from(`GET ${p} HTTP/1.1\r\nHost: `),
+          host,
+          Buffer.from(`\r\nBad Header: x\r\n${extra}\r\n`),
+        ]),
+      ]);
+    expect(await sent('/twice-cafe', Buffer.from('café.test:abc'), 'X-Name: café ☕\r\n')).toMatch(
+      /^HTTP\/1\.1 400/,
+    );
+    const row = await invalidAt('/twice-cafe');
+    expect(row.host).toBe('xn--caf-dma.test:abc');
+    // Other headers on the row are shown as sent too.
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.requestHeaders).toContainEqual(['X-Name', 'café ☕']);
+
+    // "xÃ", a soft hyphen and ".test" in UTF-8 (78 C3 83 C2 AD …). Read as UTF-8 twice, it came out
+    // as xí.test, a name never sent, with the hidden character gone. Read once, the soft hyphen is
+    // there, and a name with a hidden character is no host.
+    await sent('/twice-hidden', Buffer.from([0x78, 0xc3, 0x83, 0xc2, 0xad, 0x2e, 0x74, 0x65, 0x73, 0x74]));
+    await sent('/twice-after', Buffer.from('after.test'));
+    await invalidAt('/twice-after');
+    expect(
+      exchangesIn(client.messages).filter((e) => e.path === '/twice-hidden' || e.host === 'xn--x-jga.test'),
+    ).toEqual([]);
+  });
+
   it("keeps the path of a request Wirescry can't read whose Host has a port that isn't a number", async () => {
     // Before, Mockttp's guess gave no URL here, and the row's path was /.
     for (const [p, host] of [

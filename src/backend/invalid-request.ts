@@ -51,21 +51,12 @@ const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
-/** A header's value as it came, uncleaned: Mockttp's raw pairs. */
-function rawHeader(raw: unknown, name: string): string | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  for (const pair of raw) {
-    if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[0].toLowerCase() === name) {
-      return typeof pair[1] === 'string' ? pair[1] : undefined;
-    }
-  }
-  return undefined;
-}
-
 const UTF8 = new TextDecoder('utf-8', { fatal: true });
 
 /**
- * Text from the request line or a header comes one byte to a character (latin1). Bytes outside
+ * Text from the request line or a header comes one byte to a character (latin1): from Node's
+ * parser, and from Mockttp's own for a request Node couldn't read (Wirescry's Mockttp patch "header
+ * values as latin1"; it read them as UTF-8, which this would then decode twice). Bytes outside
  * ASCII that are valid UTF-8 are read back as UTF-8, as they were sent: "café" in UTF-8 arrives as
  * "cafÃ©", which isn't the name the client meant (and punycode of it is another name). Bytes that
  * aren't valid UTF-8 (a lone latin1 é) are left as they came.
@@ -126,7 +117,8 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
   for (const pair of raw) {
     if (!Array.isArray(pair) || typeof pair[0] !== 'string') continue;
     const name = clean(pair[0]);
-    const value = clean(typeof pair[1] === 'string' ? pair[1] : '');
+    // Shown as sent: read back as UTF-8 when its bytes are UTF-8 (see asSent), then cleaned.
+    const value = clean(asSent(typeof pair[1] === 'string' ? pair[1] : ''));
     bytes += Buffer.byteLength(name) + Buffer.byteLength(value);
     if (bytes > MAX_HEADER_BYTES) return { headers, cut: true };
     headers.push([name, value]);
@@ -138,8 +130,7 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
  * A host as a row may show it: without spaces or hidden characters, of a sensible length, and in a
  * form that can't read as another host. Undefined when it isn't one.
  */
-function usableHost(sent: string | undefined): string | undefined {
-  const host = sent === undefined ? undefined : asSent(sent);
+function usableHost(host: string | undefined): string | undefined {
   // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
   // so a bidi control there could make the row show another host), or a URL's other parts, in the
   // name or in the port's ASCII: not a host. The Host header's own value, cleaned, is tried next.
@@ -175,17 +166,6 @@ function usableHost(sent: string | undefined): string | undefined {
   // Compared composed (NFC), as IDNA composes: a Mac may send "café" as e and a combining accent.
   const composed = name.normalize('NFC').toLowerCase();
   return ascii && domainToUnicode(ascii) === composed ? ascii + port : undefined;
-}
-
-/**
- * A Host or :authority header's host. Its value as it came when that is UTF-8 outside ASCII (cleaning
- * would have broken its bytes), or else cleaned, as the row shows other headers.
- */
-function headerHost(raw: unknown, headers: Header[], name: string): string | undefined {
-  const value = rawHeader(raw, name);
-  return value !== undefined && asSent(value) !== value
-    ? usableHost(value)
-    : usableHost(header(headers, name));
 }
 
 interface Parsed {
@@ -263,7 +243,10 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
   const built = target !== undefined && !ABSOLUTE.test(target) && ABSOLUTE.test(rawUrl);
   const joinedHost = built ? hostJoinedTo(rawUrl, target) : undefined;
   const unreadable = built && (!joinedHost || /[\\/?#@]/.test(joinedHost));
-  const urlHost = unreadable ? undefined : (usableHost(absolute?.host) ?? usableHost(unparsed?.host));
+  // Read back as UTF-8 here, once: usableHost takes text as sent (see asSent).
+  const urlHost = unreadable
+    ? undefined
+    : (usableHost(absolute?.host) ?? usableHost(unparsed && asSent(unparsed.host)));
   // A URL whose own host isn't usable (a % escape, a look-alike) gets another host, a guess, and
   // its path would read as a path on that host: the path is /. Unless Mockttp built the URL itself
   // from the Host header, for a request sent with a path: the row's host is then that header's (the
@@ -272,13 +255,16 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     urlHost === undefined && (absolute !== undefined || unparsed !== undefined) && !built;
   const host =
     urlHost ??
-    headerHost(request.rawHeaders, headers, 'host') ??
-    headerHost(request.rawHeaders, headers, ':authority') ??
+    // Header values are read back as UTF-8 and cleaned already (keptHeaders).
+    usableHost(header(headers, 'host')) ??
+    usableHost(header(headers, ':authority')) ??
     (destination && typeof destination.hostname === 'string' && !fromDoubtfulUrl(rawUrl, destination.hostname)
       ? usableHost(
-          typeof destination.port === 'number'
-            ? `${destination.hostname}:${destination.port}`
-            : destination.hostname,
+          asSent(
+            typeof destination.port === 'number'
+              ? `${destination.hostname}:${destination.port}`
+              : destination.hostname,
+          ),
         )
       : undefined);
   if (!host) return undefined;
@@ -430,7 +416,7 @@ export function invalidExchange(
     typeof destination.port === 'number' &&
     !fromDoubtfulUrl(typeof event.request.url === 'string' ? event.request.url : '', destination.hostname)
       ? (() => {
-          const hostname = usableHost(destination.hostname);
+          const hostname = usableHost(asSent(destination.hostname));
           return hostname ? { destination: { hostname, port: destination.port } } : {};
         })()
       : {}),
