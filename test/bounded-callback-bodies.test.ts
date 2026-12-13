@@ -157,6 +157,54 @@ describe('wirescryReadBounded', () => {
     }
   });
 
+  it('reads other types as usual, even ones that start like a stream’s', async () => {
+    for (const type of ['application/grpcx', 'text/event-stream-x', 'application/grpc-webx', 'text/plain']) {
+      const res = response({ 'content-type': type });
+      const read = wirescryReadBounded(res, 'GET', 10);
+      res.body.end('short');
+      expect(await read).toEqual({ body: Buffer.from('short') });
+    }
+  });
+
+  it('counts gRPC-Web and a type’s parameters as a stream', async () => {
+    for (const type of [
+      'application/grpc-web+proto',
+      'application/grpc-web-text',
+      'text/event-stream; charset=utf-8',
+    ]) {
+      expect(await wirescryReadBounded(response({ 'content-type': type }), 'GET', 1_000_000)).toEqual({
+        tooLarge: true,
+        prefix: [],
+      });
+    }
+  });
+
+  it('takes a limit that isn’t a number of 0 or more as 0, never as no limit', async () => {
+    for (const limit of [0, Number.NaN, -1, '5' as unknown as number, null as unknown as number]) {
+      const res = response();
+      const read = wirescryReadBounded(res, 'GET', limit);
+      res.body.write('x');
+      expect(await read).toEqual({ tooLarge: true, prefix: [Buffer.from('x')] });
+      const empty = response();
+      const none = wirescryReadBounded(empty, 'GET', limit);
+      empty.body.end();
+      expect(await none).toEqual({ body: Buffer.alloc(0) });
+    }
+  });
+
+  it('settles at once for a body that has already ended, or was aborted', async () => {
+    const ended = response();
+    ended.body.end();
+    ended.body.resume();
+    await new Promise((resolve) => ended.body.once('end', resolve));
+    expect(await wirescryReadBounded(ended, 'GET', 10)).toEqual({ body: Buffer.alloc(0) });
+    const aborted = response();
+    aborted.body.destroy();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(aborted.body.readableAborted).toBe(true);
+    await expect(wirescryReadBounded(aborted, 'GET', 10)).rejects.toThrow('Aborted');
+  });
+
   it('reads as usual what has no body, whatever its Content-Length says', async () => {
     for (const [method, status] of [
       ['HEAD', 200],
@@ -187,10 +235,13 @@ describe('wirescryReadBounded', () => {
 
 const LIMIT = 1000;
 const BIG = randomBytes(5000);
+/** Larger than a socket's write buffer once a 20 KB limit has been read, so writing it waits. */
+const HUGE = randomBytes(400 * 1024);
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 
-/** The upstream's answers, by path. `events` is ended by the test. */
+/** The upstream's answers, by path. `events` is ended by the test, and `broken` broken by it. */
 let finishEvents: (() => void) | undefined;
+let breakUpstream: (() => void) | undefined;
 function answer(req: http.IncomingMessage, res: http.ServerResponse): void {
   const url = req.url ?? '/';
   if (url === '/small') {
@@ -223,7 +274,17 @@ function answer(req: http.IncomingMessage, res: http.ServerResponse): void {
   } else if (url === '/broken') {
     res.writeHead(200, { 'content-type': 'application/octet-stream' });
     res.write(BIG.subarray(0, 1500));
-    setTimeout(() => req.socket.destroy(), 50);
+    breakUpstream = () => req.socket.destroy();
+  } else if (url === '/huge-chunked') {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    let at = 0;
+    const next = () => {
+      if (at >= HUGE.length) return res.end();
+      res.write(HUGE.subarray(at, at + 16 * 1024));
+      at += 16 * 1024;
+      setImmediate(next);
+    };
+    next();
   } else if (url === '/upload') {
     let size = 0;
     req.on('data', (chunk: Buffer) => (size += chunk.length));
@@ -475,10 +536,39 @@ describe('Bounded callback bodies through the backend', () => {
   });
 
   it('breaks the client’s response when the server fails part way through a body too large', async () => {
-    const plugin = boundedPlugin({ limit: LIMIT });
+    // The server fails once the callback has run, while the rest streams on.
+    const plugin = boundedPlugin({
+      limit: LIMIT,
+      respond: () => {
+        setImmediate(() => breakUpstream?.());
+        return undefined;
+      },
+    });
     const b = await start(plugin);
     await expect(viaProxy(b.proxyPort, url('/broken'))).rejects.toThrow();
     expect(plugin.seen).toEqual([{ path: '/broken', tooLarge: true, bodySize: 0 }]);
+  });
+
+  it('answers 502 when the server fails while the callback has a body too large', async () => {
+    const plugin = boundedPlugin({
+      limit: LIMIT,
+      respond: async () => {
+        breakUpstream?.();
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return undefined;
+      },
+    });
+    const b = await start(plugin);
+    expect((await viaProxy(b.proxyPort, url('/broken'))).status).toBe(502);
+    expect(plugin.seen).toEqual([{ path: '/broken', tooLarge: true, bodySize: 0 }]);
+  });
+
+  it('passes on a large first part and the rest, whole, when writing has to wait', async () => {
+    const plugin = boundedPlugin({ limit: 20_000 });
+    const b = await start(plugin);
+    const got = await viaProxy(b.proxyPort, url('/huge-chunked'));
+    expect(sha(got.body)).toBe(sha(HUGE));
+    expect(plugin.seen).toEqual([{ path: '/huge-chunked', tooLarge: true, bodySize: 0 }]);
   });
 
   it('tells beforeRequest when an upload is longer than the proxy holds, and passes it on whole', async () => {

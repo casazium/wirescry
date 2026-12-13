@@ -225,18 +225,22 @@ export const BOUNDED_BODY_HELPER = `
 // callback's wirescryMaxBody). Without a limit, it reads it all, as Mockttp does. Resolves with
 // { body } when the whole body was read, or with { tooLarge: true, prefix } when it's longer than
 // the limit: \`prefix\` holds the chunks read so far, and the rest is left in the stream, paused.
-// A Content-Length over the limit is too large at once, as is a body that streams with no end
-// (an event stream, gRPC, or multipart/x-mixed-replace), so a broad rule can't hold it up. A
+// A limit that isn't a number of 0 or more counts as 0, so a mistake never means no limit.
+// A Content-Length over the limit is too large at once, as is a body that may stream with no end
+// (an event stream, gRPC or gRPC-Web, or multipart/x-mixed-replace), so a broad rule can't hold
+// it up. A Content-Length that isn't one plain number ("5, 5") is left to the byte count. A
 // response that has no body (to HEAD, or 204 or 304) is read as usual, whatever it says its
 // length is.
 function wirescryReadBounded(serverRes, method, limit) {
     const input = serverRes.body;
     const status = serverRes.statusCode;
-    if (typeof limit !== 'number' || !(limit >= 0) || method === 'HEAD' || status === 204 ||
-        status === 304 || serverRes.endedWithHead)
+    if (limit === undefined || method === 'HEAD' || status === 204 || status === 304 ||
+        serverRes.endedWithHead)
         return (0, buffer_utils_1.streamToBuffer)(input).then((body) => ({ body }));
+    if (typeof limit !== 'number' || !(limit >= 0))
+        limit = 0;
     const type = String(serverRes.headers['content-type'] ?? '').trim().toLowerCase();
-    if (/^(text\\/event-stream|application\\/grpc|multipart\\/x-mixed-replace)\\b/.test(type))
+    if (/^(text\\/event-stream|application\\/grpc(-web(-text)?)?(\\+[a-z0-9.+-]+)?|multipart\\/x-mixed-replace)\\s*(;|$)/.test(type))
         return Promise.resolve({ tooLarge: true, prefix: [] });
     const length = serverRes.headers['content-length'];
     if (typeof length === 'string' && /^\\s*\\d+\\s*$/.test(length) && Number(length) > limit)

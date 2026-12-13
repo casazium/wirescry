@@ -56,19 +56,25 @@ export interface WirescryCallbackResponse {
    * The body was too large to read for this callback (see BoundedBeforeResponse), so it
    * reads as empty here. The callback may still change the status and headers, but not the
    * body: a body it returns is ignored, and the response keeps its own Content-Length or
-   * chunked framing (so keep those headers as they are). The body then passes on as it
-   * came, beginning with the bytes read before it turned out too large.
+   * chunked framing. So keep Content-Length, Transfer-Encoding and Content-Encoding as they
+   * are (adding chunked framing to a response with a length breaks it over HTTP/1), and
+   * don't change the status to 204 or 304, which drops the body. The body then passes on
+   * as it came, beginning with the bytes read before it turned out too large.
    */
   wirescryBodyTooLarge?: boolean;
 }
 
 /**
  * A `beforeResponse` callback with a limit: `wirescryMaxBody` is the most response body,
- * in bytes, read for it, as sent (before Content-Encoding is undone). A response over it
- * is too large (WirescryCallbackResponse): by its Content-Length at once, or once that much
- * has arrived. So is any response that streams with no end in sight (`text/event-stream`,
- * `application/grpc…` and `multipart/x-mixed-replace`), so a broad rule doesn't hold
- * it up. A response that can't have a body (to HEAD, or 204 or 304) is read as usual.
+ * in bytes, read for it, as sent (before Content-Encoding is undone). A value that isn't a
+ * number of 0 or more counts as 0. A response over it is too large (WirescryCallbackResponse):
+ * by its Content-Length at once, or once that much has arrived. So is any response that may
+ * stream with no end (`text/event-stream`, `application/grpc`, `application/grpc-web` and
+ * their `+…` forms, and `multipart/x-mixed-replace`), so a broad rule doesn't hold it up.
+ * A response that can't have a body (to HEAD, or 204 or 304) is read as usual.
+ *
+ * Any other response with no Content-Length that arrives slowly (NDJSON, a long poll) is
+ * held until the limit has arrived or it ends, so keep rules that use it specific.
  */
 export type BoundedBeforeResponse = NonNullable<PassThroughTransforms['beforeResponse']> & {
   wirescryMaxBody?: number;
