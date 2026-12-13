@@ -12,6 +12,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: headers-only HTTP/2 replies after beforeResponse',
     'Wirescry patch: trailers after an empty body',
     'Wirescry patch: non-WebSocket upgrade offers',
+    'Wirescry patch: early heads as latin1',
   ],
   // SERVER_MARKERS.
   'dist/server/http-combo-server.js': [
@@ -27,6 +28,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: URL despite a bad Host port',
     'Wirescry patch: Host as sent in UTF-8',
     'Wirescry patch: target as sent',
+    'Wirescry patch: early heads as latin1',
   ],
   // LISTEN_MARKERS.
   'dist/server/mockttp-server.js': [
@@ -57,9 +59,13 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: WebSocket backpressure',
     'Wirescry patch: WebSocket close timeout',
     'Wirescry patch: WebSocket messages not passed on',
+    'Wirescry patch: early heads as latin1',
   ],
   // EXCHANGE_MARKERS.
-  'dist/rules/upstream/h1-exchange.js': ['Wirescry patch: upstream proxy refusals'],
+  'dist/rules/upstream/h1-exchange.js': [
+    'Wirescry patch: upstream proxy refusals',
+    'Wirescry patch: early heads as latin1',
+  ],
 };
 
 /** Throws unless every patched file in Mockttp's package folder holds all its markers. */
