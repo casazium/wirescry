@@ -74,6 +74,15 @@
 // of header text. The patch keeps each head's chunks on Node's HTTP/1 server until the head is
 // complete, and gives Mockttp all of them when Node refuses it. Bodies are never kept.
 //
+// A ninth: Mockttp 4.7.0 makes its WebSocket to the server without ws's closeTimeout, how long ws
+// waits for a close to finish before it destroys the socket. ws fills in its 30 s only for sockets
+// it connects or accepts itself, so this one had none, which a timer takes as 1 ms. A client that
+// sent a big message and closed right after lost it: the server's socket was destroyed while the
+// message was still being compressed (from about 25 KB) or written, and the server saw a broken
+// connection (1006). The patch gives it ws's 30 s, all told, however the client goes. When the
+// server closes first it's 1 ms, as before: Mockttp tells the client only once the server's socket has
+// closed, so a server slow to drop its connection would hold that up.
+//
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
 // (and the postinstall entry) if so; otherwise update the patch.
@@ -112,6 +121,10 @@ export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
 export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 /** Marks the parts that stop reading a WebSocket while what it sent on waits to be written (WS_TARGET). */
 export const WS_BACKPRESSURE_MARKER = 'Wirescry patch: WebSocket backpressure';
+/** Marks the part that gives what a client sent last time to reach the server (WS_TARGET). */
+export const WS_CLOSE_MARKER = 'Wirescry patch: WebSocket close timeout';
+/** How long that may take, in ms: ws's own default. */
+export const WS_CLOSE_TIMEOUT = 30_000;
 /** Bytes waiting to be written to one side, past which the other side isn't read (WS_TARGET). */
 export const WS_HIGH = 1024 * 1024;
 /** Bytes waiting, at or under which the other side is read again. */
@@ -584,6 +597,23 @@ export const WS_EDITS = [
     find: "            outSocket.pong(data, undefined, onPipeFailed('pong'));\n",
     replace: "            outSocket.pong(data, undefined, wirescryCounted(data, onPipeFailed('pong')));\n",
   },
+  {
+    name: 'ws-close-timeout',
+    tag: `    // ${WS_CLOSE_MARKER}`,
+    find:
+      '        skipUTF8Validation: true // Preserve even invalid weird stuff\n' +
+      '    });\n' +
+      '    return ws;\n',
+    replace:
+      '        skipUTF8Validation: true // Preserve even invalid weird stuff\n' +
+      '    });\n' +
+      `    // ${WS_CLOSE_MARKER}: time for what's still being sent to the server to get\n` +
+      "    // there after the client has gone. Not set, it's 1 ms, as it is when the server closes first:\n" +
+      '    // the client hears of that only when this socket has closed.\n' +
+      `    ws._closeTimeout = ${WS_CLOSE_TIMEOUT};\n` +
+      "    ws._receiver.prependListener('conclude', () => { ws._closeTimeout = undefined; });\n" +
+      '    return ws;\n',
+  },
 ];
 
 /** The part that makes pipeWebSocket stop reading while what it sent on waits (WS_TARGET). */
@@ -941,7 +971,7 @@ export const PASSTHROUGH_MARKERS = [IPV6_TLS_MARKER];
 export const SOCKET_MARKERS = [SOCKET_LOOP_MARKER];
 
 /** The same for WS_TARGET. */
-export const WS_MARKERS = [WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER];
+export const WS_MARKERS = [WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER, WS_CLOSE_MARKER];
 
 /** The same for EXCHANGE_TARGET. */
 export const EXCHANGE_MARKERS = [PROXY_REFUSAL_MARKER];
@@ -1003,7 +1033,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

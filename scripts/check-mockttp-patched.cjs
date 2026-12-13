@@ -49,6 +49,7 @@ const MOCKTTP_PATCHED_FILES = {
   'dist/rules/websockets/websocket-step-impls.js': [
     'Wirescry patch: WebSocket loops',
     'Wirescry patch: WebSocket backpressure',
+    'Wirescry patch: WebSocket close timeout',
   ],
   // EXCHANGE_MARKERS.
   'dist/rules/upstream/h1-exchange.js': ['Wirescry patch: upstream proxy refusals'],
