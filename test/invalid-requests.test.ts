@@ -390,19 +390,37 @@ describe('requests the proxy cannot read', () => {
 
   it('shows a request whose Host port has digits outside ASCII, which left no row', async () => {
     // Arabic-Indic ٨٠ is D9 A8 D9 A0: read as latin1, A0 is a no-break space, which made the whole
-    // Host no host to show.
+    // Host no host to show. Read back as UTF-8, each digit shows as one U+FFFD.
     const answer = await rawExchange(backend.proxyPort, [
       Buffer.from('GET /arabic-port HTTP/1.1\r\nHost: localhost:\u0668\u0660\r\n\r\n', 'utf8'),
     ]);
     expect(answer).toMatch(/^HTTP\/1\.1 400/);
     const row = await invalidAt('/arabic-port');
     expect(row).toMatchObject({
-      host: 'localhost:\uFFFD\uFFFD\uFFFD\uFFFD',
+      host: 'localhost:\uFFFD\uFFFD',
       path: '/arabic-port',
       status: 400,
     });
     expect(row.failure!.message).toContain('Invalid port');
     expect(seen.some((line) => line.includes('/arabic-port'))).toBe(false);
+  });
+
+  it('shows a refused request whose Host name is in raw UTF-8, which left no row', async () => {
+    // café is 63 61 66 C3 A9: read as latin1 it's "cafÃ©", which is no name to show, so the 400
+    // left nothing in Traffic. Read back as UTF-8, it's shown as punycode, as a name outside ASCII is.
+    const answer = await rawExchange(backend.proxyPort, [
+      Buffer.from('GET /utf8-name HTTP/1.1\r\nHost: café.test:abc\r\n\r\n', 'utf8'),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/utf8-name');
+    expect(row).toMatchObject({ host: 'xn--caf-dma.test:abc', path: '/utf8-name', status: 400 });
+    expect(row.failure!.message).toContain('Invalid port');
+    // A look-alike in raw UTF-8 (Cyrillic о) is shown as punycode too, never as the name it mimics.
+    await rawExchange(backend.proxyPort, [
+      Buffer.from('GET /utf8-lookalike HTTP/1.1\r\nHost: gооgle.com:abc\r\n\r\n', 'utf8'),
+    ]);
+    expect((await invalidAt('/utf8-lookalike')).host).toBe('xn--ggle-55da.com:abc');
+    expect(seen.some((line) => line.includes('/utf8-'))).toBe(false);
   });
 
   it('refuses port 0, which Node took as none and sent on to port 80, and ports over 65535', async () => {

@@ -51,6 +51,34 @@ const PERCENT_IN_AUTHORITY = /^https?:[/\\]*[^/?#\\]*%/i;
 const header = (headers: Header[], name: string): string | undefined =>
   headers.find(([n]) => n.toLowerCase() === name)?.[1];
 
+/** A header's value as it came, uncleaned: Mockttp's raw pairs. */
+function rawHeader(raw: unknown, name: string): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  for (const pair of raw) {
+    if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[0].toLowerCase() === name) {
+      return typeof pair[1] === 'string' ? pair[1] : undefined;
+    }
+  }
+  return undefined;
+}
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Text from the request line or a header comes one byte to a character (latin1). Bytes outside
+ * ASCII that are valid UTF-8 are read back as UTF-8, as they were sent: "café" in UTF-8 arrives as
+ * "cafÃ©", which isn't the name the client meant (and punycode of it is another name). Bytes that
+ * aren't valid UTF-8 (a lone latin1 é) are left as they came.
+ */
+function asSent(text: string): string {
+  if (!NOT_ASCII.test(text) || /[\u0100-\u{10ffff}]/u.test(text)) return text;
+  try {
+    return UTF8.decode(Buffer.from(text, 'latin1'));
+  } catch {
+    return text;
+  }
+}
+
 const ABSOLUTE = /^https?:\/\//i;
 
 /**
@@ -110,7 +138,8 @@ function keptHeaders(raw: unknown): { headers: Header[]; cut: boolean } {
  * A host as a row may show it: without spaces or hidden characters, of a sensible length, and in a
  * form that can't read as another host. Undefined when it isn't one.
  */
-function usableHost(host: string | undefined): string | undefined {
+function usableHost(sent: string | undefined): string | undefined {
+  const host = sent === undefined ? undefined : asSent(sent);
   // Spaces, hidden characters (Mockttp puts a Host header's value in the URL it gives, uncleaned,
   // so a bidi control there could make the row show another host), or a URL's other parts, in the
   // name or in the port's ASCII: not a host. The Host header's own value, cleaned, is tried next.
@@ -146,6 +175,17 @@ function usableHost(host: string | undefined): string | undefined {
   // Compared composed (NFC), as IDNA composes: a Mac may send "café" as e and a combining accent.
   const composed = name.normalize('NFC').toLowerCase();
   return ascii && domainToUnicode(ascii) === composed ? ascii + port : undefined;
+}
+
+/**
+ * A Host or :authority header's host. Its value as it came when that is UTF-8 outside ASCII (cleaning
+ * would have broken its bytes), or else cleaned, as the row shows other headers.
+ */
+function headerHost(raw: unknown, headers: Header[], name: string): string | undefined {
+  const value = rawHeader(raw, name);
+  return value !== undefined && asSent(value) !== value
+    ? usableHost(value)
+    : usableHost(header(headers, name));
 }
 
 interface Parsed {
@@ -232,8 +272,8 @@ export function parseClientError(event: ClientErrorEvent): Parsed | undefined {
     urlHost === undefined && (absolute !== undefined || unparsed !== undefined) && !built;
   const host =
     urlHost ??
-    usableHost(header(headers, 'host')) ??
-    usableHost(header(headers, ':authority')) ??
+    headerHost(request.rawHeaders, headers, 'host') ??
+    headerHost(request.rawHeaders, headers, ':authority') ??
     (destination && typeof destination.hostname === 'string' && !fromDoubtfulUrl(rawUrl, destination.hostname)
       ? usableHost(
           typeof destination.port === 'number'
