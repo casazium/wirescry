@@ -25,6 +25,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: request line as latin1',
     'Wirescry patch: header values as latin1',
     'Wirescry patch: URL despite a bad Host port',
+    'Wirescry patch: Host as sent in UTF-8',
     'Wirescry patch: target as sent',
   ],
   // LISTEN_MARKERS.

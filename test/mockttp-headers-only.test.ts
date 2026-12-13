@@ -58,6 +58,7 @@ import {
   WS_CLOSE_MARKER,
   WS_NOT_PASSED_ON_MARKER,
   HEADERS_LATIN1_MARKER,
+  HOST_AS_SENT_MARKER,
   WS_LOOP_MARKER,
   WS_MARKERS,
   WS_TARGET,
@@ -454,6 +455,7 @@ describe('the Mockttp patch script', () => {
       REQUEST_LINE_MARKER,
       HEADERS_LATIN1_MARKER,
       HOST_PORT_MARKER,
+      HOST_AS_SENT_MARKER,
       TARGET_PATH_MARKER,
     ]);
     expect(LISTEN_MARKERS).toEqual([
@@ -849,13 +851,17 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
       'request-line-latin1',
       'headers-latin1',
       'host-port-url',
+      'host-as-sent-helper',
+      'host-as-sent',
       'target-path',
     ]);
     for (const edit of UTILS_EDITS.slice(0, 3)) expect(edit.tag).toContain(CONNECTION_MARKER);
     expect(UTILS_EDITS[3]!.tag).toContain(REQUEST_LINE_MARKER);
     expect(UTILS_EDITS[4]!.tag).toContain(HEADERS_LATIN1_MARKER);
     expect(UTILS_EDITS[5]!.tag).toContain(HOST_PORT_MARKER);
-    expect(UTILS_EDITS[6]!.tag).toContain(TARGET_PATH_MARKER);
+    expect(UTILS_EDITS[6]!.tag).toContain(HOST_AS_SENT_MARKER);
+    expect(UTILS_EDITS[7]!.tag).toContain(HOST_AS_SENT_MARKER);
+    expect(UTILS_EDITS[8]!.tag).toContain(TARGET_PATH_MARKER);
     // HTTP/2 heads, from rules' replies (callbacks included) and Mockttp's own error replies.
     expect(UTILS_EDITS[2]!.replace).toContain(
       'const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers)',

@@ -30,6 +30,7 @@ export const WS_BACKPRESSURE_HELPER: string;
 export const WS_CLOSE_MARKER: string;
 export const WS_NOT_PASSED_ON_MARKER: string;
 export const HEADERS_LATIN1_MARKER: string;
+export const HOST_AS_SENT_MARKER: string;
 export const WS_NOT_PASSED_ON_KEY: string;
 /** How long that may take, in ms. */
 export const WS_CLOSE_TIMEOUT: number;

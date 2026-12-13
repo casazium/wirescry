@@ -1,0 +1,192 @@
+/**
+ * Wirescry's Mockttp patch parts "Host as sent in UTF-8" (scripts/patch-mockttp.mjs). Node reads a
+ * header one byte to a character, so a Host sent in UTF-8 ("café.test") reached Mockttp as
+ * "cafÃ©.test", and the URL it built, and so the connection, went to that misreading's punycode
+ * (xn--caf-1ea30a.test): a host the client never named. Now it's read back as UTF-8. The parts as
+ * text, then the real backend.
+ */
+import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { HOST_AS_SENT_MARKER, patchText, UTILS_EDITS, UTILS_TARGET } from '../scripts/patch-mockttp.mjs';
+import { startBackend, type RunningBackend } from '../src/backend/backend';
+import type { ExchangeSummary } from '../src/shared/api';
+import { apiClient, exchangesIn, TOKEN, UI_ORIGIN } from './helpers';
+
+const require = createRequire(import.meta.url);
+const mockttpDir = path.dirname(path.dirname(require.resolve('mockttp')));
+
+describe('The Host as sent in UTF-8 parts of the Mockttp patch', () => {
+  const installed = () => readFileSync(path.join(mockttpDir, UTILS_TARGET), 'utf8');
+  for (const name of ['host-as-sent-helper', 'host-as-sent']) {
+    const part = UTILS_EDITS.find((edit) => edit.name === name)!;
+
+    it(`"${name}" is in the installed Mockttp, and applies once`, () => {
+      expect(installed()).toContain(part.tag);
+      const original = installed().replace(part.replace, () => part.find);
+      expect(original).not.toContain(part.tag);
+      const patched = patchText(original, UTILS_EDITS, UTILS_TARGET);
+      expect(patched).toBe(installed());
+      expect(patchText(patched, UTILS_EDITS, UTILS_TARGET)).toBe(patched);
+    });
+
+    it(`"${name}" refuses a file where it no longer fits`, () => {
+      const original = installed().replace(part.replace, () => part.find);
+      const changed = original.replace(part.find, () => part.find + part.find);
+      expect(() => patchText(changed, UTILS_EDITS, UTILS_TARGET)).toThrow(
+        new RegExp(`"${name}" part .* 2 places`),
+      );
+    });
+  }
+
+  it('both parts carry the marker the packaging check looks for', () => {
+    for (const name of ['host-as-sent-helper', 'host-as-sent'])
+      expect(UTILS_EDITS.find((edit) => edit.name === name)!.tag).toContain(HOST_AS_SENT_MARKER);
+  });
+});
+
+/** Writes one request, as bytes, straight to the proxy, and returns the status line of its answer. */
+function sendRaw(port: number, request: Buffer): Promise<string> {
+  return new Promise((resolve) => {
+    let answer = '';
+    const socket = net.connect(port, '127.0.0.1', () => socket.write(request));
+    socket.setEncoding('latin1');
+    socket.on('data', (data: string) => {
+      answer += data;
+      if (answer.includes('\r\n\r\n')) socket.destroy();
+    });
+    socket.on('error', () => undefined);
+    socket.on('close', () => resolve(answer.split('\r\n')[0]!));
+    setTimeout(() => socket.destroy(), 10_000);
+  });
+}
+
+const utf8 = (text: string) => Buffer.from(text, 'utf8');
+/** A request whose Host is these bytes. */
+const withHost = (pathname: string, host: Buffer, upgrade = false) =>
+  Buffer.concat([
+    utf8(`GET ${pathname} HTTP/1.1\r\nHost: `),
+    host,
+    utf8(
+      upgrade
+        ? '\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+        : '\r\n\r\n',
+    ),
+  ]);
+/** Full-width digits and dots, which IDNA reads as ASCII ones. */
+const fullWidth = (text: string) =>
+  text.replace(/[0-9.]/g, (c) => (c === '.' ? '．' : String.fromCharCode(0xff10 + Number(c))));
+
+describe('A Host sent in UTF-8, through Wirescry', () => {
+  let dataDir: string;
+  let backend: RunningBackend;
+  let client: Awaited<ReturnType<typeof apiClient>>;
+  let upstream: http.Server;
+  let upstreamPort: number;
+  /** What the server got: path and Host. */
+  const seen: string[] = [];
+
+  beforeAll(async () => {
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-host-as-sent-'));
+    upstream = http.createServer((req, res) => {
+      seen.push(`${req.url} ${req.headers.host}`);
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    upstreamPort = (upstream.address() as net.AddressInfo).port;
+    backend = await startBackend({ dataDir, token: TOKEN, allowedOrigins: [UI_ORIGIN] });
+    client = await apiClient(backend.apiPort);
+  });
+
+  afterAll(async () => {
+    client?.close();
+    await backend?.stop();
+    upstream?.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  /** The row for a path, once it has an answer. */
+  const rowAt = async (pathname: string, answered = true): Promise<ExchangeSummary> => {
+    const find = () =>
+      exchangesIn(client.messages)
+        .filter(
+          (e) => e.path === pathname && (!answered || e.status !== undefined || e.failure !== undefined),
+        )
+        .at(-1);
+    await expect.poll(find, { timeout: 15_000 }).toBeDefined();
+    return find()!;
+  };
+
+  it('goes to the host the client named, and the row shows it as punycode', async () => {
+    expect(await sendRaw(backend.proxyPort, withHost('/as-sent-cafe', utf8('café.test:81')))).toMatch(
+      /^HTTP\/1\.1 502/,
+    );
+    const cafe = await rowAt('/as-sent-cafe');
+    expect(cafe).toMatchObject({
+      host: 'xn--caf-dma.test:81',
+      url: 'http://xn--caf-dma.test:81/as-sent-cafe',
+    });
+    // It looked up the name sent, not the misreading's punycode (xn--caf-1ea30a.test).
+    expect(cafe.failure).toMatchObject({ kind: 'dns', detail: 'getaddrinfo ENOTFOUND xn--caf-dma.test' });
+
+    // A look-alike: Cyrillic о, shown as the punycode it is.
+    await sendRaw(backend.proxyPort, withHost('/as-sent-lookalike', utf8('gооgle.com:81')));
+    expect((await rowAt('/as-sent-lookalike')).host).toBe('xn--ggle-55da.com:81');
+
+    // A WebSocket's offer too.
+    void sendRaw(backend.proxyPort, withHost('/as-sent-ws', utf8('café.test:81'), true));
+    // Its row is there before the offer's answer: it fails only once the client gives up.
+    expect((await rowAt('/as-sent-ws', false)).url).toBe('ws://xn--caf-dma.test:81/as-sent-ws');
+  });
+
+  it('reaches the server when the name sent is one IDNA reads as ASCII', async () => {
+    // Full-width "127.0.0.1": IDNA maps it to 127.0.0.1. Misread, it was no host at all.
+    const answer = await sendRaw(
+      backend.proxyPort,
+      withHost('/as-sent-full-width', utf8(`${fullWidth('127.0.0.1')}:${upstreamPort}`)),
+    );
+    expect(answer).toBe('HTTP/1.1 200 OK');
+    expect((await rowAt('/as-sent-full-width')).host).toBe(`127.0.0.1:${upstreamPort}`);
+    expect(seen.filter((line) => line.startsWith('/as-sent-full-width'))).toHaveLength(1);
+  });
+
+  it('reads bytes that are not UTF-8, and plain ASCII, as before', async () => {
+    // Node's own client sends é as the one byte E9: that still means é.
+    await sendRaw(backend.proxyPort, withHost('/as-sent-latin1', Buffer.from('café.test:81', 'latin1')));
+    const latin1 = await rowAt('/as-sent-latin1');
+    expect(latin1.host).toBe('xn--caf-dma.test:81');
+    expect(latin1.failure).toMatchObject({ detail: 'getaddrinfo ENOTFOUND xn--caf-dma.test' });
+
+    expect(
+      await sendRaw(backend.proxyPort, withHost('/as-sent-ascii', utf8(`127.0.0.1:${upstreamPort}`))),
+    ).toBe('HTTP/1.1 200 OK');
+    expect(seen).toContain(`/as-sent-ascii 127.0.0.1:${upstreamPort}`);
+  });
+
+  it('refuses a name sent in UTF-8 with a character a person does not see, and sends nothing on', async () => {
+    // A soft hyphen (C2 AD) and a zero-width space (E2 80 8B). The URL would drop either one and
+    // connect to "a.test"; read byte by byte, the soft hyphen went to "aÂ.test" (xn--a-wfa.test).
+    for (const [pathname, hidden] of [
+      ['/as-sent-shy', '­'],
+      ['/as-sent-zwsp', '​'],
+    ] as const) {
+      expect(
+        await sendRaw(backend.proxyPort, withHost(pathname, utf8(`a${hidden}.test:${upstreamPort}`))),
+        pathname,
+      ).toMatch(/^HTTP\/1\.1 400/);
+      const row = await rowAt(pathname);
+      expect(row.failure, pathname).toMatchObject({
+        kind: 'invalid',
+        code: 'ERR_INVALID_URL',
+        message: expect.stringContaining('(Invalid host: it has a hidden character)'),
+      });
+      expect(row.host, pathname).not.toMatch(/xn--|^a\.test/);
+    }
+    expect(seen.filter((line) => /^\/as-sent-(shy|zwsp)/.test(line))).toEqual([]);
+  });
+});

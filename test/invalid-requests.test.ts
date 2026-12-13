@@ -1263,10 +1263,9 @@ describe('requests the proxy cannot read', () => {
   });
 
   it('replaces C1 controls (U+0080 to U+009F, sent as UTF-8) in the headers, host and reason', async () => {
-    // A bad header makes Node refuse the request, and Mockttp's own guess at it reads header values
-    // as UTF-8 (so a C1 control arrives only as its two UTF-8 bytes; a lone byte 0x80 to 0x9F is
-    // already U+FFFD) and the request line one byte to a character. A request Node parsed and Mockttp
-    // refused keeps its bytes one to a character: see the next test.
+    // A bad header makes Node refuse the request, and Mockttp's own guess at it reads it one byte to a
+    // character (Wirescry's patch), which Wirescry reads back as UTF-8. A request Node parsed and
+    // Mockttp refused: see the next test.
     const utf8 = (text: string) => Buffer.from(text, 'utf8');
     const answer = await rawExchange(backend.proxyPort, [
       utf8(
@@ -1293,15 +1292,15 @@ describe('requests the proxy cannot read', () => {
     ]);
     expect(port).toMatch(/^HTTP\/1\.1 400/);
     expect((await invalidAt('/c1-port')).failure!.message).toBe(
-      // Mockttp quotes the port one byte to a character: é's two bytes as Ã©, and each C1 control's
-      // as Â and the control, which is replaced.
-      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\u00c2\uFFFDy\u00c2\uFFFD\u00c3\u00a9).",
+      // Its bytes are UTF-8 with control characters in them: refused for those, before its port is
+      // read (Wirescry's Mockttp patch "Host as sent in UTF-8").
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid host: it has a hidden character).",
     );
   });
 
   it('replaces characters a person does not see in the headers and host, so a row shows what was sent', async () => {
-    // Mockttp's guess reads header values as UTF-8, so any character can arrive in them, and it
-    // puts the Host header's value in the URL it gives.
+    // Mockttp's guess reads header values one byte to a character, and Wirescry reads them back as
+    // UTF-8, so any character can arrive in them; it puts the Host header's value in the URL it gives.
     const utf8 = (text: string) => Buffer.from(text, 'utf8');
     const hidden = '\u202e\u200b\u00ad\u2066\u200d\u{E0041}\ufeff\u061c\u2028';
     const answer = await rawExchange(backend.proxyPort, [

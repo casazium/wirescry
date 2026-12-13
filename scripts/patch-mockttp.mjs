@@ -148,6 +148,8 @@ export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
 export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
 /** Marks the part that reads a refused request's header values one byte to a character (UTILS_TARGET). */
 export const HEADERS_LATIN1_MARKER = 'Wirescry patch: header values as latin1';
+/** Marks the parts that read an accepted request's Host sent in UTF-8 as sent (UTILS_TARGET). */
+export const HOST_AS_SENT_MARKER = 'Wirescry patch: Host as sent in UTF-8';
 /** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
 export const TARGET_PATH_MARKER = 'Wirescry patch: target as sent';
 /** Marks the part of the patch that takes a port only when it is digits. */
@@ -822,6 +824,53 @@ export const UTILS_EDITS = [
       '                }\n',
   },
   {
+    // Node reads a header one byte to a character, so a Host sent in UTF-8 ("café.test") arrived as
+    // "cafÃ©.test", and the URL Mockttp built from it, and so the connection, went to its punycode
+    // (xn--caf-1ea30a.test): a host the client never named. Read back as UTF-8 when its bytes are
+    // valid UTF-8; otherwise as before, so a lone latin1 byte (Node's own client sends é as E9) still
+    // means that character. UTF-8 with a character a person doesn't see is refused: the URL would
+    // drop a soft hyphen, say, and connect to a name without it.
+    name: 'host-as-sent-helper',
+    tag: `// ${HOST_AS_SENT_MARKER}: helper`,
+    find: 'function preprocessRequest(req, options) {\n',
+    replace:
+      `// ${HOST_AS_SENT_MARKER}: helper. A Host or :authority value, read back as UTF-8\n` +
+      '// when its bytes are UTF-8, refused if that hides a character; otherwise as it came.\n' +
+      "const wirescryUtf8 = new TextDecoder('utf-8', { fatal: true });\n" +
+      'function wirescryHostAsSent(value) {\n' +
+      "    if (typeof value !== 'string' || !/[\\x80-\\xff]/.test(value) || /[^\\x00-\\xff]/.test(value))\n" +
+      '        return value;\n' +
+      '    let text;\n' +
+      "    try { text = wirescryUtf8.decode(Buffer.from(value, 'latin1')); }\n" +
+      '    catch { return value; }\n' +
+      '    if (/[\\p{Cc}\\p{Cf}\\p{Z}\\p{Default_Ignorable_Code_Point}]/u.test(text))\n' +
+      "        throw Object.assign(new TypeError('Invalid host: it has a hidden character'), { code: 'ERR_INVALID_URL' });\n" +
+      '    return text;\n' +
+      '}\n' +
+      'function preprocessRequest(req, options) {\n',
+  },
+  {
+    name: 'host-as-sent',
+    tag: `        // ${HOST_AS_SENT_MARKER}`,
+    find:
+      '        const urlDestination = (0, url_1.getDestination)(req.protocol, (!isTunnelToIp\n' +
+      '            ? (req.socket[socket_extensions_1.LastTunnelAddress] ?? // Tunnel domain name is preferred if available\n' +
+      "                (0, header_utils_1.getHeaderValue)(rawHeaders, ':authority') ??\n" +
+      "                (0, header_utils_1.getHeaderValue)(rawHeaders, 'host') ??\n" +
+      '                req.socket[socket_extensions_1.TlsMetadata]?.sniHostname)\n' +
+      "            : ((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority') ??\n" +
+      "                (0, header_utils_1.getHeaderValue)(rawHeaders, 'host') ??\n",
+    replace:
+      `        // ${HOST_AS_SENT_MARKER}: Host and :authority read back as UTF-8 (wirescryHostAsSent).\n` +
+      '        const urlDestination = (0, url_1.getDestination)(req.protocol, (!isTunnelToIp\n' +
+      '            ? (req.socket[socket_extensions_1.LastTunnelAddress] ?? // Tunnel domain name is preferred if available\n' +
+      "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority')) ??\n" +
+      "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, 'host')) ??\n" +
+      '                req.socket[socket_extensions_1.TlsMetadata]?.sniHostname)\n' +
+      "            : (wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority')) ??\n" +
+      "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, 'host')) ??\n",
+  },
+  {
     name: 'target-path',
     tag: `            // ${TARGET_PATH_MARKER}`,
     find:
@@ -1006,6 +1055,7 @@ export const UTILS_MARKERS = [
   REQUEST_LINE_MARKER,
   HEADERS_LATIN1_MARKER,
   HOST_PORT_MARKER,
+  HOST_AS_SENT_MARKER,
   TARGET_PATH_MARKER,
 ];
 
@@ -1097,7 +1147,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);
