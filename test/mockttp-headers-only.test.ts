@@ -465,7 +465,7 @@ describe('the Mockttp patch script', () => {
       WS_NOT_PASSED_ON_MARKER,
     ]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
-    expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
+    expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER, HOST_AS_SENT_MARKER]);
     expect(URL_MARKERS).toEqual([
       IPV6_AUTHORITY_MARKER,
       STRICT_PORT_MARKER,

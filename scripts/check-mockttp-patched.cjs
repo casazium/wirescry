@@ -45,7 +45,10 @@ const MOCKTTP_PATCHED_FILES = {
   // CERT_MARKERS.
   'dist/util/certificates.js': ['Wirescry patch: certificates for unnamed tunnels'],
   // PASSTHROUGH_MARKERS.
-  'dist/rules/passthrough-handling.js': ['Wirescry patch: IPv6 upstream TLS host'],
+  'dist/rules/passthrough-handling.js': [
+    'Wirescry patch: IPv6 upstream TLS host',
+    'Wirescry patch: Host as sent in UTF-8',
+  ],
   // SOCKET_MARKERS.
   'dist/util/socket-util.js': ['Wirescry patch: loops by both ends'],
   // WS_MARKERS.
