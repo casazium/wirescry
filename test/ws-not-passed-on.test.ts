@@ -94,7 +94,7 @@ describe("A client's message that crosses the server's close, through Wirescry",
    * A server, and a client written by hand through a tunnel: it sends what it's told when it's told,
    * and never answers a close, as a client whose message is already on its way can't take it back.
    */
-  async function connect() {
+  async function connect(pathname: string) {
     const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     cleanups.push(() => {
       for (const ws of wss.clients) ws.terminate();
@@ -116,7 +116,7 @@ describe("A client's message that crosses the server's close, through Wirescry",
     cleanups.push(() => socket.destroy());
     socket.on('error', () => {});
     socket.write(
-      `GET /crossing HTTP/1.1\r\nHost: ${target}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+      `GET ${pathname} HTTP/1.1\r\nHost: ${target}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
         `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
     );
     let head = '';
@@ -127,10 +127,17 @@ describe("A client's message that crosses the server's close, through Wirescry",
     return { server, send };
   }
 
+  /** The id of the row for a path: each test's connection has a path of its own. */
+  async function rowId(api: Awaited<ReturnType<typeof apiClient>>, pathname: string): Promise<string> {
+    const find = () => exchangesIn(api.messages).findLast((e) => e.path === pathname)?.id;
+    await expect.poll(find).toBeDefined();
+    return find()!;
+  }
+
   it("marks a client's message that arrived after the server closed as not passed on", async () => {
     const api = await apiClient(backend.apiPort);
     cleanups.push(() => api.close());
-    const { server, send } = await connect();
+    const { server, send } = await connect('/crossing');
 
     // Before the close: passed on, and shown as such.
     send('before the close');
@@ -141,7 +148,7 @@ describe("A client's message that crosses the server's close, through Wirescry",
     await expect.poll(() => server.closed).toBe(true);
     send('after the close');
 
-    const id = exchangesIn(api.messages).findLast((e) => e.path === '/crossing')!.id;
+    const id = await rowId(api, '/crossing');
     const page = async () =>
       (await api.send<WebSocketMessages>({ command: 'getWebSocketMessages', exchangeId: id })).messages;
     await expect.poll(async () => (await page()).length).toBe(2);
@@ -156,12 +163,13 @@ describe("A client's message that crosses the server's close, through Wirescry",
   it('marks nothing on a connection whose messages all reach the server', async () => {
     const api = await apiClient(backend.apiPort);
     cleanups.push(() => api.close());
-    const { server, send } = await connect();
+    const { server, send } = await connect('/all-reach');
     for (const text of ['one', 'two', 'three']) send(text);
     await expect.poll(() => server.messages).toEqual(['one', 'two', 'three']);
     // And a server's message after them, which the client gets.
     server.ws!.send('from the server');
-    const id = exchangesIn(api.messages).findLast((e) => e.path === '/crossing')!.id;
+    // Its own row: the last row for /crossing could be the test before's, if this one's is late.
+    const id = await rowId(api, '/all-reach');
     const page = async () =>
       (await api.send<WebSocketMessages>({ command: 'getWebSocketMessages', exchangeId: id })).messages;
     await expect.poll(async () => (await page()).length).toBe(4);
