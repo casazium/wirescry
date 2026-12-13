@@ -390,8 +390,15 @@ describe('Docker relay', () => {
           ]),
         ),
       );
-      socket.on('data', () => undefined);
-      socket.on('close', () => resolve());
+      // Done once the answer has come: through the Windows helper, a pipe never says it closed.
+      let received = '';
+      socket.on('data', (data: Buffer) => {
+        received += data.toString('latin1');
+        if (/HTTP\/1\.1 200[^]*\r\n\r\n/.test(received)) {
+          socket.destroy();
+          resolve();
+        }
+      });
       socket.on('error', reject);
     });
     expect(daemon.seenLabels).toEqual([Buffer.from('café').toString('hex')]);
