@@ -186,41 +186,22 @@ describe('A Host sent in UTF-8, through Wirescry', () => {
     expect(seen).toContain(`/as-sent-ascii 127.0.0.1:${upstreamPort}`);
   });
 
-  it('refuses a name sent in UTF-8 with a character a person does not see, and sends nothing on', async () => {
-    // A soft hyphen (C2 AD) and a zero-width space (E2 80 8B). The URL would drop either one and
-    // connect to "a.test"; read byte by byte, the soft hyphen went to "aÂ.test" (xn--a-wfa.test).
+  it('reads a name with a character IDNA drops as a Host sent byte by byte is read: without it', async () => {
+    // A soft hyphen (C2 AD) and a zero-width space (E2 80 8B) in UTF-8. The URL drops either, so the
+    // request goes to localhost and the row says so, as for a soft hyphen sent as the one byte AD
+    // (test/hidden-ordinary.test.ts). Read byte by byte, the soft hyphen went to "localÂhost", and
+    // the zero-width space's bytes made no URL at all.
     for (const [pathname, hidden] of [
-      ['/as-sent-shy', '­'],
-      ['/as-sent-zwsp', '​'],
+      ['/as-sent-shy', '\u00ad'],
+      ['/as-sent-zwsp', '\u200b'],
     ] as const) {
       expect(
-        await sendRaw(backend.proxyPort, withHost(pathname, utf8(`a${hidden}.test:${upstreamPort}`))),
+        await sendRaw(backend.proxyPort, withHost(pathname, utf8(`local${hidden}host:${upstreamPort}`))),
         pathname,
-      ).toMatch(/^HTTP\/1\.1 400/);
-      const row = await rowAt(pathname);
-      expect(row.failure, pathname).toMatchObject({
-        kind: 'invalid',
-        code: 'ERR_INVALID_URL',
-        message: expect.stringContaining('(Invalid host: it has a hidden character)'),
-      });
-      expect(row.host, pathname).not.toMatch(/xn--|^a\.test/);
+      ).toBe('HTTP/1.1 200 OK');
+      expect((await rowAt(pathname)).host, pathname).toBe(`localhost:${upstreamPort}`);
     }
-    expect(seen.filter((line) => /^\/as-sent-(shy|zwsp)/.test(line))).toEqual([]);
-  });
-
-  it('refuses a name with a character a person does not see however it was sent: ASCII, or one latin1 byte', async () => {
-    // A tab, which Node lets into a header's value, and a soft hyphen as the one byte AD. The URL
-    // dropped either, and the request went to ab.test.
-    for (const [pathname, host] of [
-      ['/as-sent-tab', Buffer.from(`a\tb.test:${upstreamPort}`, 'latin1')],
-      ['/as-sent-latin1-shy', Buffer.from(`a\u00adb.test:${upstreamPort}`, 'latin1')],
-    ] as const) {
-      expect(await sendRaw(backend.proxyPort, withHost(pathname, host)), pathname).toMatch(/^HTTP\/1\.1 400/);
-      const row = await rowAt(pathname);
-      expect(row.failure, pathname).toMatchObject({ kind: 'invalid', code: 'ERR_INVALID_URL' });
-      expect(row.host, pathname).not.toMatch(/^ab\.test/);
-    }
-    expect(seen.filter((line) => /^\/as-sent-(tab|latin1-shy)/.test(line))).toEqual([]);
+    expect(seen.filter((line) => /^\/as-sent-(shy|zwsp)/.test(line))).toHaveLength(2);
   });
 
   /** A request inside a tunnel to `target`, and the status line of its answer. */
@@ -240,18 +221,18 @@ describe('A Host sent in UTF-8, through Wirescry', () => {
     });
   };
 
-  it('through a tunnel to an IP, goes there, and names it as the Host does, or by the IP', async () => {
+  it('through a tunnel to an IP, goes there, and names it as the Host does', async () => {
     const tunnel = `127.0.0.1:${upstreamPort}`;
     // The URL's name is the Host's, read as sent; the connection follows the tunnel.
     expect(
       await throughTunnel(tunnel, withHost('/as-sent-tunnel-ip', utf8(`café.test:${upstreamPort}`))),
     ).toBe('HTTP/1.1 200 OK');
     expect((await rowAt('/as-sent-tunnel-ip')).host).toBe(`xn--caf-dma.test:${upstreamPort}`);
-    // A Host with a hidden character isn't used, and isn't refused: the request goes where it went.
+    // A soft hyphen in it: named without it, as the URL reads it, and still sent to the IP.
     expect(
       await throughTunnel(tunnel, withHost('/as-sent-tunnel-ip-shy', utf8(`a\u00ad.test:${upstreamPort}`))),
     ).toBe('HTTP/1.1 200 OK');
-    expect((await rowAt('/as-sent-tunnel-ip-shy')).host).toBe(tunnel);
+    expect((await rowAt('/as-sent-tunnel-ip-shy')).host).toBe(`a.test:${upstreamPort}`);
     expect(seen.filter((line) => line.startsWith('/as-sent-tunnel-ip'))).toHaveLength(2);
   });
 
@@ -263,6 +244,14 @@ describe('A Host sent in UTF-8, through Wirescry', () => {
       ),
     ).toBe('HTTP/1.1 200 OK');
     expect((await rowAt('/as-sent-tunnel-name')).host).toBe(`localhost:${upstreamPort}`);
+    // A Host with a hidden character isn't read either.
+    expect(
+      await throughTunnel(
+        `localhost:${upstreamPort}`,
+        withHost('/as-sent-tunnel-name-shy', utf8('a\u00ad\u200b.test:81')),
+      ),
+    ).toBe('HTTP/1.1 200 OK');
+    expect((await rowAt('/as-sent-tunnel-name-shy')).host).toBe(`localhost:${upstreamPort}`);
   });
 
   it('names a server reached by its IP over TLS as the Host does, in punycode', async () => {
@@ -292,6 +281,26 @@ describe('A Host sent in UTF-8, through Wirescry', () => {
       // Never the Host misread byte by byte.
       expect(names.filter((name) => name !== 'xn--caf-dma.test')).toEqual([]);
       inner.destroy();
+
+      // An ASCII Host's name is sent as it was; an IP's is no name, which TLS can't send.
+      for (const [pathname, host] of [
+        ['/as-sent-tls-ascii', `localhost:${port}`],
+        ['/as-sent-tls-ip', `127.0.0.1:${port}`],
+      ] as const) {
+        const again = tls.connect({
+          socket: await tunnelThroughProxy(backend.proxyPort, `127.0.0.1:${port}`),
+          rejectUnauthorized: false,
+        });
+        await new Promise<void>((resolve, reject) =>
+          again.once('secureConnect', resolve).once('error', reject),
+        );
+        again.on('error', () => undefined);
+        again.write(withHost(pathname, utf8(host)));
+        again.resume();
+        await rowAt(pathname);
+        again.destroy();
+      }
+      expect(names).toEqual(['xn--caf-dma.test', 'localhost']);
     } finally {
       secure.close();
     }

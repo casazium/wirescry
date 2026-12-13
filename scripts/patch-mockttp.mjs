@@ -721,8 +721,7 @@ export const PASSTHROUGH_EDITS = [
   {
     // The name sent to a server reached by its IP (TLS's server name, and the certificate's check),
     // from the Host as the URL has it (UTILS_TARGET's "host-as-sent"): it was the Host misread one
-    // byte to a character, "cafÃ©.test", a name the client never sent. One with a hidden character
-    // isn't used: the next source is.
+    // byte to a character, "cafÃ©.test", a name the client never sent.
     name: 'host-as-sent-tls',
     tag: `        // ${HOST_AS_SENT_MARKER}:`,
     find:
@@ -736,8 +735,8 @@ export const PASSTHROUGH_EDITS = [
     replace:
       `        // ${HOST_AS_SENT_MARKER}: the Host read back as UTF-8, as in the URL, and the\n` +
       '        // name as punycode, as TLS sends it and as the URL has it.\n' +
-      "        (0, request_utils_1.wirescryHostAsSent)((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority'), false) ??\n" +
-      "            (0, request_utils_1.wirescryHostAsSent)((0, header_utils_1.getHeaderValue)(rawHeaders, 'host'), false) ??\n" +
+      "        (0, request_utils_1.wirescryHostAsSent)((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority')) ??\n" +
+      "            (0, request_utils_1.wirescryHostAsSent)((0, header_utils_1.getHeaderValue)(rawHeaders, 'host')) ??\n" +
       '            socket[socket_extensions_1.TlsMetadata]?.sniHostname ??\n' +
       '            destinationHostname ?? // Use bare IP destination if we have nothing else\n' +
       "            'localhost');\n" +
@@ -856,33 +855,21 @@ export const UTILS_EDITS = [
     // (xn--caf-1ea30a.test): a host the client never named. Read back as UTF-8 when its bytes are
     // valid UTF-8; otherwise as before, so a lone latin1 byte (Node's own client sends é as E9) still
     // means that character. (Latin1 text whose bytes happen to be UTF-8, "Ã©", is read as é: no way
-    // to tell the two apart.) A name with a character a person doesn't see, however it was sent, is
-    // no name: the URL would drop a tab or a soft hyphen, say, and connect to a name without it. Where
-    // the Host decides where to go, the request is refused; where it's only a name for an address the
-    // client connected to (a tunnel to an IP), it isn't used.
+    // to tell the two apart.) The URL then reads the name as it reads any other: one with a character
+    // IDNA drops, a soft hyphen say, goes to the name without it, and the row shows that name, as for
+    // a Host sent byte by byte (test/hidden-ordinary.test.ts).
     name: 'host-as-sent-helper',
     tag: `// ${HOST_AS_SENT_MARKER}: helper`,
     find: 'function preprocessRequest(req, options) {\n',
     replace:
       `// ${HOST_AS_SENT_MARKER}: helper. A Host or :authority value, read back as UTF-8\n` +
-      '// when its bytes are UTF-8. With a character a person does not see, refused, or with\n' +
-      '// refuse false, no value (undefined), so the next source is used.\n' +
+      '// when its bytes are UTF-8; otherwise as it came.\n' +
       "const wirescryUtf8 = new TextDecoder('utf-8', { fatal: true });\n" +
-      'function wirescryHostAsSent(value, refuse = true) {\n' +
-      "    if (typeof value !== 'string')\n" +
+      'function wirescryHostAsSent(value) {\n' +
+      "    if (typeof value !== 'string' || !/[\\x80-\\xff]/.test(value) || /[^\\x00-\\xff]/.test(value))\n" +
       '        return value;\n' +
-      '    let text = value;\n' +
-      '    if (/[\\x80-\\xff]/.test(value) && !/[^\\x00-\\xff]/.test(value)) {\n' +
-      "        try { text = wirescryUtf8.decode(Buffer.from(value, 'latin1')); }\n" +
-      '        catch { text = value; }\n' +
-      '    }\n' +
-      '    // The name only: the port is checked as it was (a space before it is allowed).\n' +
-      '    const name = (0, url_1.splitHostAndPortLeniently)(text)[0];\n' +
-      '    if (!/[\\p{Cc}\\p{Cf}\\p{Z}\\p{Default_Ignorable_Code_Point}]/u.test(name))\n' +
-      '        return text;\n' +
-      '    if (!refuse)\n' +
-      '        return undefined;\n' +
-      "    throw Object.assign(new TypeError('Invalid host: it has a hidden character'), { code: 'ERR_INVALID_URL' });\n" +
+      "    try { return wirescryUtf8.decode(Buffer.from(value, 'latin1')); }\n" +
+      '    catch { return value; }\n' +
       '}\n' +
       'exports.wirescryHostAsSent = wirescryHostAsSent;\n' +
       'function preprocessRequest(req, options) {\n',
@@ -900,15 +887,13 @@ export const UTILS_EDITS = [
       "                (0, header_utils_1.getHeaderValue)(rawHeaders, 'host') ??\n",
     replace:
       `        // ${HOST_AS_SENT_MARKER}: Host and :authority read back as UTF-8 (wirescryHostAsSent).\n` +
-      '        // Through a tunnel to an IP, the request goes there whatever the Host says: a Host with a\n' +
-      "        // hidden character isn't used for the URL, and the address is (refuse false).\n" +
       '        const urlDestination = (0, url_1.getDestination)(req.protocol, (!isTunnelToIp\n' +
       '            ? (req.socket[socket_extensions_1.LastTunnelAddress] ?? // Tunnel domain name is preferred if available\n' +
       "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority')) ??\n" +
       "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, 'host')) ??\n" +
       '                req.socket[socket_extensions_1.TlsMetadata]?.sniHostname)\n' +
-      "            : (wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority'), false) ??\n" +
-      "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, 'host'), false) ??\n",
+      "            : (wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, ':authority')) ??\n" +
+      "                wirescryHostAsSent((0, header_utils_1.getHeaderValue)(rawHeaders, 'host')) ??\n",
   },
   {
     name: 'target-path',

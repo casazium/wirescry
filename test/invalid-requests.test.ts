@@ -1253,8 +1253,7 @@ describe('requests the proxy cannot read', () => {
 
   it('replaces a tab, the one control character HTTP lets through, in the port the reason quotes', async () => {
     const answer = await rawExchange(backend.proxyPort, [
-      // A name without one: a tab in the name refuses it for that first (test/host-as-sent.test.ts).
-      'GET /tab-port HTTP/1.1\r\nHost: ab:x\ty\r\n\r\n',
+      'GET /tab-port HTTP/1.1\r\nHost: a\tb:x\ty\r\n\r\n',
     ]);
     expect(answer).toMatch(/^HTTP\/1\.1 400/);
     const row = await invalidAt('/tab-port');
@@ -1470,7 +1469,7 @@ describe('requests the proxy cannot read', () => {
   });
 
   it('replaces a lone byte 0x80 to 0x9F in a request Node parsed, where it arrives as a C1 control', async () => {
-    // Node parses this one; Mockttp refuses it and reports Node's request, one byte to a character.
+    // Node parses this one; Mockttp refuses its port and reports Node's request, one byte to a character.
     const answer = await rawExchange(backend.proxyPort, [
       Buffer.from('GET /c1-lone HTTP/1.1\r\nHost: a\x85b:x\x9fy\xe9\r\nX-C1: p\x80q\xa0r\r\n\r\n', 'latin1'),
     ]);
@@ -1478,10 +1477,8 @@ describe('requests the proxy cannot read', () => {
     const row = await invalidAt('/c1-lone');
     // The port's \u00e9 too: a port can't hold characters outside ASCII that could read as a name.
     expect(row.host).toBe('a\uFFFDb:x\uFFFDy\uFFFD');
-    // Refused for the control in its name, before its port is read (Wirescry's Mockttp patch "Host as
-    // sent in UTF-8").
     expect(row.failure!.message).toBe(
-      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid host: it has a hidden character).",
+      "Wirescry couldn't read this request, so it didn't send it on: its destination isn't valid (Invalid port: x\uFFFDy\u00e9).",
     );
     const detail = await client.send<{ requestHeaders: [string, string][] }>({
       command: 'getExchange',
