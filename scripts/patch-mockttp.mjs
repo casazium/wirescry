@@ -79,8 +79,8 @@
 // it connects or accepts itself, so this one had none, which a timer takes as 1 ms. A client that
 // sent a big message and closed right after lost it: the server's socket was destroyed while the
 // message was still being compressed (from about 25 KB) or written, and the server saw a broken
-// connection (1006). The patch gives it ws's 30 s, all told, however the client goes. Once the
-// server closes it's 1 ms, as before: Mockttp tells the client only once the server's socket has
+// connection (1006). The patch gives it ws's 30 s, all told, however the client goes. When the
+// server closes first it's 1 ms, as before: Mockttp tells the client only once the server's socket has
 // closed, so a server slow to drop its connection would hold that up.
 //
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
@@ -608,7 +608,7 @@ export const WS_EDITS = [
       '        skipUTF8Validation: true // Preserve even invalid weird stuff\n' +
       '    });\n' +
       `    // ${WS_CLOSE_MARKER}: time for what's still being sent to the server to get\n` +
-      "    // there after the client has gone. Not set, it's 1 ms, as it is again once the server closes:\n" +
+      "    // there after the client has gone. Not set, it's 1 ms, as it is when the server closes first:\n" +
       '    // the client hears of that only when this socket has closed.\n' +
       `    ws._closeTimeout = ${WS_CLOSE_TIMEOUT};\n` +
       "    ws._receiver.prependListener('conclude', () => { ws._closeTimeout = undefined; });\n" +

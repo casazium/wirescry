@@ -179,7 +179,8 @@ describe('The end of a WebSocket through Wirescry', () => {
           client.ws.pause();
           for (let i = 0; i < 24; i++) server.ws.send(Buffer.alloc(1_000_000));
         }
-        const last = text(24_000_000);
+        // A size no other message has, so another test's row can't be taken for this one's.
+        const last = text(24_000_000 + (how === 'resets' ? 1_000 : 0) + (waiting ? 2_000 : 0));
         client.ws.send(last);
         // Gone only once Wirescry has the whole message; it can't pass on what it never got.
         await expect
