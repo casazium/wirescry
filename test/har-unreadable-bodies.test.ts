@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { collectKnown, redactHarEntry } from '../src/backend/har-redact';
 import { HIDDEN_BINARY, maskBytes } from '../src/backend/mask-body';
 import { KnownValues, looksCompressed, secretInBytes } from '../src/shared/redact-body';
+import { fixedRandom } from './fixed-random';
 
 // Fake secrets, built at run time so the file itself holds nothing a secret scanner flags.
 const SECRET = 'Zq9x' + 'Tk7Lm2Pw4Rt8Vn6Yb3';
@@ -214,19 +215,12 @@ describe('WebSocket binary frames in a redacted HAR', () => {
 });
 
 describe('a redacted HAR keeps a body it can’t read but that shows nothing', () => {
-  it('random binary, almost always: a password-like run of bytes by chance doesn’t count', () => {
-    let seed = 7;
-    const random = (n: number): Uint8Array => {
-      const out = new Uint8Array(n);
-      for (let i = 0; i < n; i++) {
-        seed = (seed * 1103515245 + 12345) >>> 0;
-        out[i] = seed >>> 24;
-      }
-      return out;
-    };
-    let flagged = 0;
-    for (let i = 0; i < 20; i++) if (secretInBytes(random(1024 * 1024), new KnownValues())) flagged++;
-    expect(flagged).toBe(0);
+  it('20 MB of random binary', () => {
+    const all = fixedRandom(7)(20 * 1024 * 1024);
+    // Random to the end, not a short run of bytes repeated: its last 16 are nowhere before.
+    expect(all.indexOf(all.subarray(-16))).toBe(all.length - 16);
+    for (let at = 0; at < all.length; at += 1024 * 1024)
+      expect(secretInBytes(all.subarray(at, at + 1024 * 1024), new KnownValues()), `from ${at}`).toBe(false);
   });
 
   it('binary with no secret in it', () => {

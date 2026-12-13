@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { collectKnown, redactHarEntry } from '../src/backend/har-redact';
 import { HIDDEN_BINARY, maskBytes, maskMessages } from '../src/backend/mask-body';
 import { KnownValues, secretInBytes } from '../src/shared/redact-body';
+import { fixedRandom } from './fixed-random';
 
 // The start of a known secret at the end of bytes of which only the start was kept (a binary or
 // unreadable body or message, cut), found by the byte check: hidden in the window, left out of a
@@ -28,22 +29,6 @@ const knowing = (...values: string[]): KnownValues => {
 
 const cutCheck = (b: Uint8Array, known = knowing(SECRET), extra: { skip?: Array<[number, number]> } = {}) =>
   secretInBytes(b, known, { cut: true, ...extra });
-
-/**
- * Bytes that look random and are the same every run (mulberry32, seeded). Truly random ones now and
- * then spell something that reads as a secret, which the check rightly finds.
- */
-function fixedRandom(seed: number): (length: number) => Buffer {
-  let state = seed;
-  const byte = (): number => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return (t ^ (t >>> 14)) & 0xff;
-  };
-  return (length) => Buffer.from(Array.from({ length }, byte));
-}
 
 describe('the byte check, for bytes cut short', () => {
   it('finds 8, 12 or 20 characters of a known value at the end, after binary bytes', () => {
