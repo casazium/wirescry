@@ -290,6 +290,7 @@ export class PluginHost {
             setProxyRules: (rules) => this.setRules(plugin, rules),
             passThroughStep: (transforms) => this.options.passThroughStep(transforms),
             maxBufferedRequestBody: MOCKTTP_BUFFER_LIMIT,
+            boundedBodies: true,
             emit: (event, data) => {
               if (this.isRunning(plugin)) this.options.emit(plugin.name, event, data);
             },

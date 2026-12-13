@@ -57,6 +57,8 @@ export const EFFECTIVE_PORT_MARKER: string;
 export const FLUSH_AS_SENT_MARKER: string;
 /** The helper UTILS_EDITS adds, which sends a head early one byte to a character. */
 export const FLUSH_AS_SENT_HELPER: string;
+export const BOUNDED_BODY_MARKER: string;
+export const BOUNDED_BODY_HELPER: string;
 /** The code SERVER_EDITS inserts to keep request heads' chunks. */
 export const WHOLE_HEAD_HELPER: string;
 /** Every part's marker in TARGET: the packaging check needs them all. */

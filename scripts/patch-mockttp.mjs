@@ -163,6 +163,12 @@ export const EFFECTIVE_PORT_MARKER = 'Wirescry patch: URL ports in range';
  * (UTILS_TARGET, TARGET, EXCHANGE_TARGET, WS_TARGET).
  */
 export const FLUSH_AS_SENT_MARKER = 'Wirescry patch: early heads as latin1';
+/**
+ * Marks the parts that keep a callback from holding a body without limit: a response is read for
+ * beforeResponse only up to the callback's own limit, and beforeRequest is told when the request
+ * body was longer than the proxy holds (TARGET, UTILS_TARGET).
+ */
+export const BOUNDED_BODY_MARKER = 'Wirescry patch: bounded callback bodies';
 
 export const UPGRADE_HELPER = `
 // ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
@@ -211,6 +217,62 @@ function wirescryFlushHeadersAsSent(message) {
     message._send('', 'latin1');
 }
 exports.wirescryFlushHeadersAsSent = wirescryFlushHeadersAsSent;
+`;
+
+export const BOUNDED_BODY_HELPER = `
+// ${BOUNDED_BODY_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
+// Reads a response's body for a beforeResponse callback, but no more than \`limit\` bytes (the
+// callback's wirescryMaxBody). Without a limit, it reads it all, as Mockttp does. Resolves with
+// { body } when the whole body was read, or with { tooLarge: true, prefix } when it's longer than
+// the limit: \`prefix\` holds the chunks read so far, and the rest is left in the stream, paused.
+// A Content-Length over the limit is too large at once, as is a body that streams with no end
+// (an event stream, gRPC, or multipart/x-mixed-replace), so a broad rule can't hold it up. A
+// response that has no body (to HEAD, or 204 or 304) is read as usual, whatever it says its
+// length is.
+function wirescryReadBounded(serverRes, method, limit) {
+    const input = serverRes.body;
+    const status = serverRes.statusCode;
+    if (typeof limit !== 'number' || !(limit >= 0) || method === 'HEAD' || status === 204 ||
+        status === 304 || serverRes.endedWithHead)
+        return (0, buffer_utils_1.streamToBuffer)(input).then((body) => ({ body }));
+    const type = String(serverRes.headers['content-type'] ?? '').trim().toLowerCase();
+    if (/^(text\\/event-stream|application\\/grpc|multipart\\/x-mixed-replace)\\b/.test(type))
+        return Promise.resolve({ tooLarge: true, prefix: [] });
+    const length = serverRes.headers['content-length'];
+    if (typeof length === 'string' && /^\\s*\\d+\\s*$/.test(length) && Number(length) > limit)
+        return Promise.resolve({ tooLarge: true, prefix: [] });
+    return new Promise((resolve, reject) => {
+        if (input.readableEnded)
+            return resolve({ body: buffer_1.Buffer.alloc(0) });
+        if (input.readableAborted)
+            return setImmediate(() => reject(new Error('Aborted')));
+        const chunks = [];
+        let size = 0;
+        const stop = () => {
+            input.off('data', onData);
+            input.off('end', onEnd);
+            input.off('aborted', onAborted);
+            input.off('error', onError);
+        };
+        const onData = (chunk) => {
+            chunks.push(chunk);
+            size += chunk.length;
+            if (size > limit) {
+                stop();
+                input.pause();
+                resolve({ tooLarge: true, prefix: chunks });
+            }
+        };
+        const onEnd = () => { stop(); resolve({ body: buffer_1.Buffer.concat(chunks) }); };
+        const onAborted = () => { stop(); reject(new Error('Aborted')); };
+        const onError = (error) => { stop(); reject(error); };
+        input.on('data', onData);
+        input.once('end', onEnd);
+        input.once('aborted', onAborted);
+        input.on('error', onError);
+    });
+}
+exports.wirescryReadBounded = wirescryReadBounded;
 `;
 
 /**
@@ -289,6 +351,76 @@ export const EDITS = [
     replace:
       `                    // ${FLUSH_AS_SENT_MARKER}: the server's head as it came.\n` +
       '                    (0, request_utils_1.wirescryFlushHeadersAsSent)(clientRes);\n                    serverRes.body.pipe(clientRes);\n',
+  },
+  {
+    name: 'bounded-body-state',
+    tag: `                // ${BOUNDED_BODY_MARKER}: set when`,
+    find: '                let originalBody;\n',
+    replace:
+      '                let originalBody;\n' +
+      `                // ${BOUNDED_BODY_MARKER}: set when a response was too large to read for\n` +
+      '                // beforeResponse, to the chunks read before that. They go ahead of the rest.\n' +
+      '                let wirescryTooLarge;\n',
+  },
+  {
+    name: 'bounded-body-read',
+    tag: `                    // ${BOUNDED_BODY_MARKER}: no more than`,
+    find:
+      '                    let modifiedRes;\n' +
+      '                    originalBody = await (0, buffer_utils_1.streamToBuffer)(serverRes.body);\n',
+    replace:
+      '                    let modifiedRes;\n' +
+      `                    // ${BOUNDED_BODY_MARKER}: no more than the callback's own limit\n` +
+      "                    // (wirescryMaxBody, in bytes). A response too large for it isn't held: the callback\n" +
+      '                    // gets an empty body and wirescryBodyTooLarge, may change the status and headers,\n' +
+      '                    // and the body then streams on as it came.\n' +
+      '                    const wirescryRead = await (0, request_utils_1.wirescryReadBounded)(serverRes, method, this.beforeResponse.wirescryMaxBody);\n' +
+      '                    wirescryTooLarge = wirescryRead.tooLarge ? wirescryRead.prefix : undefined;\n' +
+      '                    originalBody = wirescryRead.tooLarge ? buffer_1.Buffer.alloc(0) : wirescryRead.body;\n',
+  },
+  {
+    name: 'bounded-body-flag',
+    tag: `                        // ${BOUNDED_BODY_MARKER}: whether the body`,
+    find: '                        body: (0, request_utils_1.buildBodyReader)(originalBody, serverHeaders)\n',
+    replace:
+      '                        body: (0, request_utils_1.buildBodyReader)(originalBody, serverHeaders),\n' +
+      `                        // ${BOUNDED_BODY_MARKER}: whether the body was too large to read.\n` +
+      '                        wirescryBodyTooLarge: wirescryTooLarge !== undefined\n',
+  },
+  {
+    name: 'bounded-body-keep',
+    tag: `                    // ${BOUNDED_BODY_MARKER}: a body too large`,
+    find:
+      '                    resBodyOverride = await (0, passthrough_handling_1.buildOverriddenBody)(modifiedRes, serverHeaders);\n' +
+      '                    if (resBodyOverride || modifiedRes?.headers) {\n',
+    replace:
+      `                    // ${BOUNDED_BODY_MARKER}: a body too large to read isn't replaced, keeps its\n` +
+      '                    // own length and framing, and streams on below.\n' +
+      '                    resBodyOverride = wirescryTooLarge ? undefined : await (0, passthrough_handling_1.buildOverriddenBody)(modifiedRes, serverHeaders);\n' +
+      '                    if (wirescryTooLarge)\n' +
+      '                        originalBody = undefined;\n' +
+      '                    if (!wirescryTooLarge && (resBodyOverride || modifiedRes?.headers)) {\n',
+  },
+  {
+    name: 'bounded-body-prefix',
+    tag: `                    // ${BOUNDED_BODY_MARKER}: what was read`,
+    find: '                    // as the upstream did, rather than with the first data:\n',
+    replace:
+      '                    // as the upstream did, rather than with the first data:\n' +
+      `                    // ${BOUNDED_BODY_MARKER}: what was read before a body turned out too large\n` +
+      '                    // goes first (writing it sends the head, one byte to a character).\n' +
+      '                    for (const chunk of wirescryTooLarge ?? [])\n' +
+      '                        clientRes.write(chunk);\n',
+  },
+  {
+    name: 'bounded-body-truncated',
+    tag: `                // ${BOUNDED_BODY_MARKER}: whether the request body`,
+    find: '                ...completedRequest,\n',
+    replace:
+      '                ...completedRequest,\n' +
+      `                // ${BOUNDED_BODY_MARKER}: whether the request body was longer than the\n` +
+      '                // proxy holds, so that it reads as empty here.\n' +
+      '                wirescryBodyTruncated: clientReq.body.isTruncated(),\n',
   },
 ];
 
@@ -986,6 +1118,13 @@ export const UTILS_EDITS = [
     replace:
       FLUSH_AS_SENT_HELPER.slice(1) + 'const writeHead = (response, status, statusMessage, headers) => {\n',
   },
+  {
+    name: 'bounded-body-helper',
+    tag: `// ${BOUNDED_BODY_MARKER} (scripts/patch-mockttp.mjs in Wirescry).`,
+    find: 'const parseBodyStream = (bodyStream, maxSize, getHeaders) => {\n',
+    replace:
+      BOUNDED_BODY_HELPER.slice(1) + 'const parseBodyStream = (bodyStream, maxSize, getHeaders) => {\n',
+  },
 ];
 
 /** Mockttp's server, where it starts listening. */
@@ -1152,6 +1291,7 @@ export const MARKERS = [
   TRAILERS_MARKER,
   UPGRADE_MARKER,
   FLUSH_AS_SENT_MARKER,
+  BOUNDED_BODY_MARKER,
 ];
 
 /** The same for SERVER_TARGET. */
@@ -1166,6 +1306,7 @@ export const UTILS_MARKERS = [
   HOST_AS_SENT_MARKER,
   TARGET_PATH_MARKER,
   FLUSH_AS_SENT_MARKER,
+  BOUNDED_BODY_MARKER,
 ];
 
 /** The same for LISTEN_TARGET. */
@@ -1262,7 +1403,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range, early heads as latin1).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range, early heads as latin1, bounded callback bodies).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

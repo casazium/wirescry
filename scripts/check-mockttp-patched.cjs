@@ -13,6 +13,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: trailers after an empty body',
     'Wirescry patch: non-WebSocket upgrade offers',
     'Wirescry patch: early heads as latin1',
+    'Wirescry patch: bounded callback bodies',
   ],
   // SERVER_MARKERS.
   'dist/server/http-combo-server.js': [
@@ -29,6 +30,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: Host as sent in UTF-8',
     'Wirescry patch: target as sent',
     'Wirescry patch: early heads as latin1',
+    'Wirescry patch: bounded callback bodies',
   ],
   // LISTEN_MARKERS.
   'dist/server/mockttp-server.js': [

@@ -65,6 +65,7 @@ import {
   EXCHANGE_EDITS,
   EXCHANGE_MARKERS,
   FLUSH_AS_SENT_MARKER,
+  BOUNDED_BODY_MARKER,
   EXCHANGE_TARGET,
   PROXY_REFUSAL_MARKER,
   WHOLE_HEAD_MARKER,
@@ -98,8 +99,15 @@ describe('the Mockttp patch script', () => {
       'flush-as-sent-trailers',
       'flush-as-sent-stream',
       'flush-as-sent-passthrough',
+      'bounded-body-state',
+      'bounded-body-read',
+      'bounded-body-flag',
+      'bounded-body-keep',
+      'bounded-body-prefix',
+      'bounded-body-truncated',
     ]);
-    for (const edit of EDITS.slice(4)) expect(edit.tag).toContain(FLUSH_AS_SENT_MARKER);
+    for (const edit of EDITS.slice(4, 7)) expect(edit.tag).toContain(FLUSH_AS_SENT_MARKER);
+    for (const edit of EDITS.slice(7)) expect(edit.tag).toContain(BOUNDED_BODY_MARKER);
     for (const edit of EDITS) expect(out).toContain(edit.replace);
     expect(out).toContain('before\n');
   });
@@ -459,6 +467,7 @@ describe('the Mockttp patch script', () => {
       TRAILERS_MARKER,
       UPGRADE_MARKER,
       FLUSH_AS_SENT_MARKER,
+      BOUNDED_BODY_MARKER,
     ]);
     expect(SERVER_MARKERS).toEqual([UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER]);
     expect(UTILS_MARKERS).toEqual([
@@ -469,6 +478,7 @@ describe('the Mockttp patch script', () => {
       HOST_AS_SENT_MARKER,
       TARGET_PATH_MARKER,
       FLUSH_AS_SENT_MARKER,
+      BOUNDED_BODY_MARKER,
     ]);
     expect(LISTEN_MARKERS).toEqual([
       LISTEN_MARKER,
@@ -868,6 +878,7 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
       'host-as-sent',
       'target-path',
       'flush-as-sent-helper',
+      'bounded-body-helper',
     ]);
     for (const edit of UTILS_EDITS.slice(0, 3)) expect(edit.tag).toContain(CONNECTION_MARKER);
     expect(UTILS_EDITS[3]!.tag).toContain(REQUEST_LINE_MARKER);
@@ -877,6 +888,7 @@ describe("the Mockttp patch script, for Mockttp's request utilities", () => {
     expect(UTILS_EDITS[7]!.tag).toContain(HOST_AS_SENT_MARKER);
     expect(UTILS_EDITS[8]!.tag).toContain(TARGET_PATH_MARKER);
     expect(UTILS_EDITS[9]!.tag).toContain(FLUSH_AS_SENT_MARKER);
+    expect(UTILS_EDITS[10]!.tag).toContain(BOUNDED_BODY_MARKER);
     // HTTP/2 heads, from rules' replies (callbacks included) and Mockttp's own error replies.
     expect(UTILS_EDITS[2]!.replace).toContain(
       'const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers)',
