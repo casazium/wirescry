@@ -2,8 +2,8 @@
  * Wirescry's Mockttp patch part "WebSocket close timeout" (scripts/patch-mockttp.mjs): Mockttp's
  * WebSocket to the server had no time to finish a close, so ws destroyed its socket 1 ms after the
  * client closed. A client's big last message was lost, and the server saw 1006. The part as text,
- * then the real backend: last messages arrive with the close, in both directions; a side that
- * vanishes is still noticed; a server that never finishes a client's close is let go after the
+ * then the real backend: last messages arrive with the close, in both directions, and a client's
+ * even when it drops its connection; a side that vanishes is still noticed; a server that never finishes a client's close is let go after the
  * timeout; and a server's own close reaches the client at once, however slow that server is.
  */
 import { createHash, randomBytes } from 'node:crypto';
@@ -27,7 +27,15 @@ import {
   WS_TARGET,
 } from '../scripts/patch-mockttp.mjs';
 import { startBackend, type RunningBackend } from '../src/backend/backend';
-import { localhostCertificate, TOKEN, tunnelThroughProxy, UI_ORIGIN } from './helpers';
+import type { WebSocketMessages } from '../src/shared/api';
+import {
+  apiClient,
+  exchangesIn,
+  localhostCertificate,
+  TOKEN,
+  tunnelThroughProxy,
+  UI_ORIGIN,
+} from './helpers';
 
 const require = createRequire(import.meta.url);
 const mockttpDir = path.dirname(path.dirname(require.resolve('mockttp')));
@@ -45,7 +53,7 @@ describe('The WebSocket close timeout part of the Mockttp patch', () => {
   });
 
   it('refuses a file where it no longer fits', () => {
-    const changed = installed().replace(part.replace, () => '    inSocket.on(x);\n');
+    const changed = installed().replace(part.replace, () => '    return x;\n');
     expect(() => patchText(changed, WS_EDITS, WS_TARGET)).toThrow(/"ws-close-timeout" part/);
   });
 });
@@ -156,6 +164,49 @@ describe('The end of a WebSocket through Wirescry', () => {
       ends[from].ws.terminate();
       await expect.poll(() => ends[to].closed, { timeout: 10_000 }).toBeDefined();
     }, 30_000);
+  }
+
+  for (const how of ['resets', 'drops'] as const) {
+    for (const waiting of [false, true]) {
+      const more = waiting ? ', with data from the server waiting' : '';
+      it(`passes on the last message of a client that ${how} its connection${more}`, async () => {
+        const { client, server } = await connect();
+        const api = await apiClient(backend.apiPort);
+        cleanups.push(() => api.close());
+        // Neither end reads, so Wirescry holds what each sent: more than the OS does.
+        server.ws.pause();
+        if (waiting) {
+          client.ws.pause();
+          for (let i = 0; i < 24; i++) server.ws.send(Buffer.alloc(1_000_000));
+        }
+        const last = text(24_000_000);
+        client.ws.send(last);
+        // Gone only once Wirescry has the whole message; it can't pass on what it never got.
+        await expect
+          .poll(
+            async () => {
+              const id = exchangesIn(api.messages).at(-1)?.id;
+              if (!id) return false;
+              const page = await api.send<WebSocketMessages>({
+                command: 'getWebSocketMessages',
+                exchangeId: id,
+              });
+              return page.messages.some((m) => m.fromClient && m.size === last.length);
+            },
+            { timeout: 20_000 },
+          )
+          .toBe(true);
+        const socket = (client.ws as unknown as { _socket: net.Socket })._socket;
+        if (how === 'resets') socket.resetAndDestroy();
+        else socket.destroy();
+        // Long after the 1 ms that was all it had.
+        await sleep(500);
+        server.ws.resume();
+        await expect.poll(() => server.messages.length, { timeout: 20_000 }).toBe(1);
+        expect(server.messages[0] === last).toBe(true);
+        await expect.poll(() => server.closed, { timeout: 10_000 }).toBeDefined();
+      }, 60_000);
+    }
   }
 
   /**

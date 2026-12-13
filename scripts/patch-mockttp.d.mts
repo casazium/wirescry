@@ -26,7 +26,7 @@ export const SOCKET_LOOP_MARKER: string;
 export const WS_LOOP_MARKER: string;
 export const WS_BACKPRESSURE_MARKER: string;
 export const WS_BACKPRESSURE_HELPER: string;
-/** Marks the part that gives a client's close time to reach the server (WS_TARGET). */
+/** Marks the part that gives what a client sent last time to reach the server (WS_TARGET). */
 export const WS_CLOSE_MARKER: string;
 /** How long that may take, in ms. */
 export const WS_CLOSE_TIMEOUT: number;

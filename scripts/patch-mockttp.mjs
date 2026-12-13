@@ -79,9 +79,9 @@
 // it connects or accepts itself, so this one had none, which a timer takes as 1 ms. A client that
 // sent a big message and closed right after lost it: the server's socket was destroyed while the
 // message was still being compressed (from about 25 KB) or written, and the server saw a broken
-// connection (1006). The patch gives a close that comes from the client up to ws's 30 s, all told.
-// One that comes from the server keeps the 1 ms: Mockttp tells the client of it only once the
-// server's socket has closed, so a server slow to drop its connection would hold that up.
+// connection (1006). The patch gives it ws's 30 s, all told, however the client goes. Once the
+// server closes it's 1 ms, as before: Mockttp tells the client only once the server's socket has
+// closed, so a server slow to drop its connection would hold that up.
 //
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
@@ -121,7 +121,7 @@ export const SOCKET_LOOP_MARKER = 'Wirescry patch: loops by both ends';
 export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 /** Marks the parts that stop reading a WebSocket while what it sent on waits to be written (WS_TARGET). */
 export const WS_BACKPRESSURE_MARKER = 'Wirescry patch: WebSocket backpressure';
-/** Marks the part that gives a client's close time to reach the server (WS_TARGET). */
+/** Marks the part that gives what a client sent last time to reach the server (WS_TARGET). */
 export const WS_CLOSE_MARKER = 'Wirescry patch: WebSocket close timeout';
 /** How long that may take, in ms: ws's own default. */
 export const WS_CLOSE_TIMEOUT = 30_000;
@@ -599,14 +599,20 @@ export const WS_EDITS = [
   },
   {
     name: 'ws-close-timeout',
-    tag: `        // ${WS_CLOSE_MARKER}`,
-    find: "    inSocket.on('close', (num, reason) => {\n        if (isValidStatusCode(num)) {\n",
+    tag: `    // ${WS_CLOSE_MARKER}`,
+    find:
+      '        skipUTF8Validation: true // Preserve even invalid weird stuff\n' +
+      '    });\n' +
+      '    return ws;\n',
     replace:
-      "    inSocket.on('close', (num, reason) => {\n" +
-      `        // ${WS_CLOSE_MARKER}: the client closed, so give what's still being sent to the\n` +
-      '        // server time to get there. Without this, ws destroys its socket after 1 ms.\n' +
-      `        outSocket._closeTimeout ??= ${WS_CLOSE_TIMEOUT};\n` +
-      '        if (isValidStatusCode(num)) {\n',
+      '        skipUTF8Validation: true // Preserve even invalid weird stuff\n' +
+      '    });\n' +
+      `    // ${WS_CLOSE_MARKER}: time for what's still being sent to the server to get\n` +
+      "    // there after the client has gone. Not set, it's 1 ms, as it is again once the server closes:\n" +
+      '    // the client hears of that only when this socket has closed.\n' +
+      `    ws._closeTimeout = ${WS_CLOSE_TIMEOUT};\n` +
+      "    ws._receiver.prependListener('conclude', () => { ws._closeTimeout = undefined; });\n" +
+      '    return ws;\n',
   },
 ];
 
