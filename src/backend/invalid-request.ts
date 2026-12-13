@@ -31,9 +31,9 @@ const MAX_HOST = 260;
 // Control characters (C0, DEL and C1), which a guess at a binary packet is full of, and the other
 // characters a person doesn't see (INVISIBLE: bidi controls, zero-width characters, soft hyphens,
 // tag characters, separators), which could make a row show something other than what was sent.
-// A request Node parsed (refused later by Mockttp) and an HTTP/2 request carry their bytes one to
-// a character, so bytes 0x80 to 0x9F arrive as C1 controls; Mockttp's own guess reads headers as
-// UTF-8, so any character can arrive.
+// Every refused request carries its bytes one to a character (Node's parser, HTTP/2, and Mockttp's
+// own guess with Wirescry's patch), so bytes 0x80 to 0x9F arrive as C1 controls. Text read back as
+// UTF-8 (asSent) can hold any character, so it's checked after that.
 const HIDDEN_SOURCE = `[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE.source}`;
 // Not global: test() on a global regex keeps where it stopped, and the next test starts there.
 const HIDDEN = new RegExp(HIDDEN_SOURCE, 'u');

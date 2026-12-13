@@ -855,6 +855,8 @@ export interface AgentMessages {
     binary?: true;
     hidden?: string;
     cut?: true;
+    /** A client's message sent after the server had closed, so the server never got it. */
+    notPassedOn?: true;
   }>;
   /** FULL_NOTE, if Wirescry's list of values seen was full. */
   note?: string;
