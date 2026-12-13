@@ -29,6 +29,22 @@ const knowing = (...values: string[]): KnownValues => {
 const cutCheck = (b: Uint8Array, known = knowing(SECRET), extra: { skip?: Array<[number, number]> } = {}) =>
   secretInBytes(b, known, { cut: true, ...extra });
 
+/**
+ * Bytes that look random and are the same every run (mulberry32, seeded). Truly random ones now and
+ * then spell something that reads as a secret, which the check rightly finds.
+ */
+function fixedRandom(seed: number): (length: number) => Buffer {
+  let state = seed;
+  const byte = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (t ^ (t >>> 14)) & 0xff;
+  };
+  return (length) => Buffer.from(Array.from({ length }, byte));
+}
+
 describe('the byte check, for bytes cut short', () => {
   it('finds 8, 12 or 20 characters of a known value at the end, after binary bytes', () => {
     for (const n of [8, 12, 20]) expect(cutCheck(bytes(JUNK, 'see ', SECRET.slice(0, n))), `${n}`).toBe(true);
@@ -89,8 +105,18 @@ describe('the byte check, for bytes cut short', () => {
   it('finds nothing with nothing known, or in random bytes with many values known', () => {
     expect(cutCheck(bytes(JUNK, 'see ', SECRET.slice(0, 12)), new KnownValues())).toBe(false);
     const many = new KnownValues();
-    for (let i = 0; i < 10_000; i++) many.add(randomBytes(12).toString('base64url'));
-    for (let i = 0; i < 20; i++) expect(cutCheck(randomBytes(64 * 1024), many)).toBe(false);
+    const next = fixedRandom(1);
+    for (let i = 0; i < 10_000; i++) many.add(next(12).toString('base64url'));
+    expect(many.size).toBe(10_000);
+    for (let i = 0; i < 20; i++) expect(cutCheck(next(64 * 1024), many), `round ${i}`).toBe(false);
+  });
+
+  it('finds what random bytes spell by chance, if it reads as a secret: a name and its value', () => {
+    // Seen in one of 38,759 random 64 KB runs; why the test above has fixed bytes.
+    const spelled = 'pw=' + 'WYsLLRt';
+    const none = new KnownValues();
+    expect(cutCheck(bytes(JUNK, spelled, JUNK), none)).toBe(true);
+    expect(cutCheck(bytes(JUNK, spelled.replace('=', '\x05'), JUNK), none)).toBe(false);
   });
 
   it('gives up within its budget on a long run of a shared start, and hides it', () => {
