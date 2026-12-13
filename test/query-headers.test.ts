@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type { ExchangeDetail, ExchangeSummary, Header } from '../src/shared/api';
 import { compileFilter } from '../src/shared/filter';
 import { compileQuery, MAX_HEADER_VALUE, MAX_QUERY_LENGTH, wildcardMatch } from '../src/shared/query';
+import { fixedRandomBelow } from './fixed-random';
 
 const summary: ExchangeSummary = {
   id: 'a',
@@ -360,15 +361,10 @@ describe('wildcardMatch', () => {
       };
       return go(0, 0);
     };
-    // Seeded, so a failure repeats.
-    let seed = 12345;
-    const random = (n: number): number => {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      return seed % n;
-    };
+    const random = fixedRandomBelow(12345);
     const pick = (alphabet: string, length: number): string =>
       Array.from({ length }, () => alphabet[random(alphabet.length)]).join('');
-    let agreed = 0;
+    const tried = new Set<string>();
     for (let i = 0; i < 4000; i++) {
       const text = pick('ab', random(90));
       // Pieces long enough to cross a 32-bit word, with ? and * mixed in.
@@ -378,9 +374,9 @@ describe('wildcardMatch', () => {
         pattern,
         result: reference(text, pattern),
       });
-      agreed++;
+      tried.add(`${text} ${pattern}`);
     }
-    expect(agreed).toBe(4000);
+    expect(tried.size).toBeGreaterThan(3_900);
   });
 
   it('a middle piece with ? must end before the last piece starts', () => {
@@ -392,11 +388,8 @@ describe('wildcardMatch', () => {
   it('agrees with the reference on long pieces with ?, where most should match', () => {
     const reference = (text: string, pattern: string): boolean =>
       new RegExp(`^${pattern.replace(/\?/g, '.').replace(/\*/g, '.*')}$`, 's').test(text);
-    let seed = 777;
-    const random = (n: number): number => {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      return seed % n;
-    };
+    const random = fixedRandomBelow(777);
+    const tried = new Set<string>();
     const pick = (alphabet: string, length: number): string =>
       Array.from({ length }, () => alphabet[random(alphabet.length)]).join('');
     for (let i = 0; i < 2000; i++) {
@@ -415,6 +408,7 @@ describe('wildcardMatch', () => {
             })()
           : instance;
       const text = `${pick('ab', random(40))}${broken}${pick('ab', random(40))}`;
+      tried.add(`${text} ${piece}`);
       for (const pattern of [`*${piece}*`, `*${piece}`, `${piece}*`, `*a*${piece}*b`]) {
         expect({ text, pattern, result: wildcardMatch(text, pattern) }).toEqual({
           text,
@@ -423,6 +417,7 @@ describe('wildcardMatch', () => {
         });
       }
     }
+    expect(tried.size).toBe(2_000);
   });
 
   it('finds a piece with ? that crosses a 32-bit word, at the very end', () => {
