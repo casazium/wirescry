@@ -1249,6 +1249,8 @@ async function startListener(
       content: message.content,
       isBinary: message.isBinary,
       time: Math.max(0, Math.round(message.eventTimestamp - message.timingEvents.startTimestamp)),
+      // Wirescry's Mockttp patch "WebSocket messages not passed on": the server's side had closed.
+      notPassedOn: (message as { wirescryNotPassedOn?: boolean }).wirescryNotPassedOn === true,
     });
     update(message.streamId, (existing) => ({
       ...existing,

@@ -56,6 +56,7 @@ import {
   WS_EDITS,
   WS_BACKPRESSURE_MARKER,
   WS_CLOSE_MARKER,
+  WS_NOT_PASSED_ON_MARKER,
   WS_LOOP_MARKER,
   WS_MARKERS,
   WS_TARGET,
@@ -453,7 +454,12 @@ describe('the Mockttp patch script', () => {
       HOST_PORT_MARKER,
       TARGET_PATH_MARKER,
     ]);
-    expect(LISTEN_MARKERS).toEqual([LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER]);
+    expect(LISTEN_MARKERS).toEqual([
+      LISTEN_MARKER,
+      H2_RESET_MARKER,
+      CLIENT_ERROR_REASON_MARKER,
+      WS_NOT_PASSED_ON_MARKER,
+    ]);
     expect(CERT_MARKERS).toEqual([TUNNEL_CERT_MARKER]);
     expect(PASSTHROUGH_MARKERS).toEqual([IPV6_TLS_MARKER]);
     expect(URL_MARKERS).toEqual([
@@ -463,7 +469,12 @@ describe('the Mockttp patch script', () => {
       EFFECTIVE_PORT_MARKER,
     ]);
     expect(SOCKET_MARKERS).toEqual([SOCKET_LOOP_MARKER]);
-    expect(WS_MARKERS).toEqual([WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER, WS_CLOSE_MARKER]);
+    expect(WS_MARKERS).toEqual([
+      WS_LOOP_MARKER,
+      WS_BACKPRESSURE_MARKER,
+      WS_CLOSE_MARKER,
+      WS_NOT_PASSED_ON_MARKER,
+    ]);
     expect(EXCHANGE_MARKERS).toEqual([PROXY_REFUSAL_MARKER]);
     expect(MOCKTTP_PATCHED_FILES).toEqual({
       [TARGET]: MARKERS,
@@ -638,6 +649,7 @@ describe('the Mockttp patch script, for the listening address', () => {
       'h2-unprocessable-reset',
       'client-error-reason-h1',
       'client-error-reason-h2',
+      'ws-not-passed-on-event',
     ]);
     const once = patchText(pristineListen, LISTEN_EDITS, LISTEN_TARGET);
     expect(once).toContain('server.listen(port, this.wirescryListenHost);');

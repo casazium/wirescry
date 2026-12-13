@@ -31,6 +31,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: listening address',
     'Wirescry patch: HTTP/2 requests it cannot read',
     'Wirescry patch: client error reasons',
+    'Wirescry patch: WebSocket messages not passed on',
   ],
   // URL_MARKERS.
   'dist/util/url.js': [
@@ -50,6 +51,7 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: WebSocket loops',
     'Wirescry patch: WebSocket backpressure',
     'Wirescry patch: WebSocket close timeout',
+    'Wirescry patch: WebSocket messages not passed on',
   ],
   // EXCHANGE_MARKERS.
   'dist/rules/upstream/h1-exchange.js': ['Wirescry patch: upstream proxy refusals'],

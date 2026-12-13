@@ -45,6 +45,24 @@ describe('WebSocketMessagesView', () => {
     ]);
   });
 
+  it("labels a client's message the server never got, and only that one", async () => {
+    const crossing = [
+      message(0, true, 'got there'),
+      message(1, false, 'bye', 20),
+      { ...message(2, true, 'too late', 30), notPassedOn: true as const },
+    ];
+    render(<WebSocketMessagesView exchangeId="ws1" messageCount={3} send={backend(crossing)} />);
+    await settle();
+    expect(rows()).toEqual(['↑got there9 B+0 ms', '↓bye3 B+20 ms', '↑Not passed ontoo late8 B+30 ms']);
+    const [first, , late] = screen.getAllByTestId('ws-message');
+    expect(late!.className).toContain('not-passed-on');
+    expect(first!.className).not.toContain('not-passed-on');
+    expect(late!.querySelector('.ws-dir')!.getAttribute('title')).toBe(
+      'Sent by the client, but not passed on: the server had already closed',
+    );
+    expect(first!.querySelector('.ws-dir')!.getAttribute('title')).toBe('Sent by the client');
+  });
+
   it('switches from milliseconds to seconds at one second', async () => {
     const edge = [message(0, true, 'a', 999), message(1, true, 'b', 1000), message(2, true, 'c', 10_000)];
     render(<WebSocketMessagesView exchangeId="ws1" messageCount={3} send={backend(edge)} />);

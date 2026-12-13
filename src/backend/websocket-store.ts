@@ -71,7 +71,14 @@ export class WebSocketStore {
 
   add(
     exchangeId: string,
-    message: { fromClient: boolean; content: Uint8Array; isBinary: boolean; time: number; cut?: boolean },
+    message: {
+      fromClient: boolean;
+      content: Uint8Array;
+      isBinary: boolean;
+      time: number;
+      cut?: boolean;
+      notPassedOn?: boolean;
+    },
   ): WebSocketMessage {
     let connection = this.connections.get(exchangeId);
     if (!connection) {
@@ -92,6 +99,7 @@ export class WebSocketStore {
       content: kept,
       // Cut here, or imported marked as cut: only its start is kept either way.
       ...(message.content.length > kept.length || message.cut === true ? { cut: true as const } : {}),
+      ...(message.fromClient && message.notPassedOn === true ? { notPassedOn: true as const } : {}),
     };
     connection.messages.push(stored);
     this.order.push({ connection, message: stored });

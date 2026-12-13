@@ -206,6 +206,11 @@ export interface WebSocketMessage {
    * (whose `size` is then the kept size). Use `messageCut` (shared/message-cut.ts) to read it.
    */
   cut?: true;
+  /**
+   * Sent by the client, but not passed on to the server: the server's side had already closed
+   * when it arrived. Only ever on a client's message.
+   */
+  notPassedOn?: true;
 }
 
 export interface WebSocketMessages {
