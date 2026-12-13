@@ -538,6 +538,7 @@ export class Reader {
           messageCut(page.messages[i], Buffer.from(page.messages[i].base64, 'base64').length))
           ? { cut: true as const }
           : {}),
+        ...(page.messages[i]?.notPassedOn === true ? { notPassedOn: true as const } : {}),
       })),
       ...(shown.messages.some((m) => m.masked && !('hidden' in m.masked) && m.masked.full)
         ? { note: FULL_NOTE }
@@ -854,6 +855,8 @@ export interface AgentMessages {
     binary?: true;
     hidden?: string;
     cut?: true;
+    /** A client's message sent after the server had closed, so the server never got it. */
+    notPassedOn?: true;
   }>;
   /** FULL_NOTE, if Wirescry's list of values seen was full. */
   note?: string;

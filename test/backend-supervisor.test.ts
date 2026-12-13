@@ -24,9 +24,11 @@ class FakeChild extends EventEmitter {
     if (message.type === 'shutdown' && this.exitAfter !== null)
       setTimeout(() => this.emit('exit', 0), this.exitAfter);
   }
+  /** A backend that doesn't go even when killed. */
+  ignoresKill = false;
   kill(): boolean {
     this.killed = true;
-    setTimeout(() => this.emit('exit', null), 10);
+    if (!this.ignoresKill) setTimeout(() => this.emit('exit', null), 10);
     return true;
   }
 }
@@ -93,9 +95,13 @@ describe('BackendSupervisor.shutdown', () => {
 
   it('asks the backend to stop, waits for it, and deletes the bodies folder', async () => {
     nextExitAfter = 20;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const s = supervisor();
     s.start();
     await s.shutdown();
+    // A backend that stops when asked: nothing to warn about.
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
     const child = forked[0]!;
     expect(child.messages).toContainEqual({ type: 'shutdown' });
     expect(child.killed).toBe(false);
@@ -104,13 +110,36 @@ describe('BackendSupervisor.shutdown', () => {
 
   it('kills a backend that does not stop in time, then deletes the bodies folder', async () => {
     nextExitAfter = null;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const s = supervisor();
     s.start();
     const started = Date.now();
     await s.shutdown();
     expect(forked[0]!.killed).toBe(true);
+    // The log says so, as a slow quit would otherwise leave no trace of why.
+    expect(warn.mock.calls.map(([text]) => text)).toEqual([
+      "[wirescry] the backend didn't stop within 3000 ms; stopping it",
+    ]);
+    warn.mockRestore();
     expect(Date.now() - started).toBeGreaterThanOrEqual(2900);
     expect(existsSync(bodies())).toBe(false);
+  }, 10_000);
+
+  it('says so when a backend is still running after being killed, and quits anyway', async () => {
+    nextExitAfter = null;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const s = supervisor();
+    s.start();
+    forked[0]!.ignoresKill = true;
+    const started = Date.now();
+    await s.shutdown();
+    expect(Date.now() - started).toBeLessThan(6000);
+    expect(warn.mock.calls.map(([text]) => text)).toEqual([
+      "[wirescry] the backend didn't stop within 3000 ms; stopping it",
+      '[wirescry] the backend was still running 1000 ms after being stopped',
+    ]);
+    expect(existsSync(bodies())).toBe(false);
+    warn.mockRestore();
   }, 10_000);
 
   it('deletes the bodies folder when no backend is running', async () => {

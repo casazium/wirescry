@@ -123,6 +123,13 @@ export const WS_LOOP_MARKER = 'Wirescry patch: WebSocket loops';
 export const WS_BACKPRESSURE_MARKER = 'Wirescry patch: WebSocket backpressure';
 /** Marks the part that gives what a client sent last time to reach the server (WS_TARGET). */
 export const WS_CLOSE_MARKER = 'Wirescry patch: WebSocket close timeout';
+/**
+ * Marks the parts that record a client's WebSocket message Mockttp didn't pass on, because the
+ * server's side had already closed (WS_TARGET, LISTEN_TARGET).
+ */
+export const WS_NOT_PASSED_ON_MARKER = 'Wirescry patch: WebSocket messages not passed on';
+/** Where both parts keep the messages not passed on: a WeakSet on globalThis, under this symbol. */
+export const WS_NOT_PASSED_ON_KEY = 'wirescry.websocket.notPassedOn';
 /** How long that may take, in ms: ws's own default. */
 export const WS_CLOSE_TIMEOUT = 30_000;
 /** Bytes waiting to be written to one side, past which the other side isn't read (WS_TARGET). */
@@ -139,6 +146,8 @@ export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors'
 export const REQUEST_LINE_MARKER = 'Wirescry patch: request line as latin1';
 /** Marks the part that keeps a refused request's URL when its Host has no valid port (UTILS_TARGET). */
 export const HOST_PORT_MARKER = 'Wirescry patch: URL despite a bad Host port';
+/** Marks the part that reads a refused request's header values one byte to a character (UTILS_TARGET). */
+export const HEADERS_LATIN1_MARKER = 'Wirescry patch: header values as latin1';
 /** Marks the part that gives a refused request's target as sent for its path (UTILS_TARGET). */
 export const TARGET_PATH_MARKER = 'Wirescry patch: target as sent';
 /** Marks the part of the patch that takes a port only when it is digits. */
@@ -614,6 +623,26 @@ export const WS_EDITS = [
       "    ws._receiver.prependListener('conclude', () => { ws._closeTimeout = undefined; });\n" +
       '    return ws;\n',
   },
+  {
+    // Marks a message dropped because the other side's socket wasn't open: the server had closed.
+    // A send that was tried and failed isn't marked: its error comes after the message's event has
+    // gone out, so "Not passed on" means dropped before sending, not every message that didn't arrive.
+    name: 'ws-not-passed-on',
+    tag: `        // ${WS_NOT_PASSED_ON_MARKER}:`,
+    find:
+      "            outSocket.send(msg, { binary: isBinary }, wirescryCounted(msg, onPipeFailed('message')));\n" +
+      '        }\n' +
+      '    });\n',
+    replace:
+      "            outSocket.send(msg, { binary: isBinary }, wirescryCounted(msg, onPipeFailed('message')));\n" +
+      '        }\n' +
+      `        // ${WS_NOT_PASSED_ON_MARKER}: the other side had closed, so this one\n` +
+      "        // is dropped. Mockttp's record of it (mockttp-server.js) is told, or it would show as passed on.\n" +
+      "        else if (typeof msg === 'object' && msg !== null) {\n" +
+      `            (globalThis[Symbol.for('${WS_NOT_PASSED_ON_KEY}')] ??= new WeakSet()).add(msg);\n` +
+      '        }\n' +
+      '    });\n',
+  },
 ];
 
 /** The part that makes pipeWebSocket stop reading while what it sent on waits (WS_TARGET). */
@@ -763,6 +792,18 @@ export const UTILS_EDITS = [
       "        const requestLine = lines[0].subarray(0, lines[0].length).toString('latin1');\n",
   },
   {
+    // Header values as UTF-8 here, but one byte to a character (latin1) when Node read the request:
+    // Wirescry reads a host's bytes back as UTF-8 (src/backend/invalid-request.ts), and a value
+    // already decoded would be decoded twice ("xÃ" and a soft hyphen came out as "xí").
+    name: 'headers-latin1',
+    tag: `                // ${HEADERS_LATIN1_MARKER}`,
+    find: "                .map((headerParts) => headerParts.map(p => p.toString('utf8').trim()));\n",
+    replace:
+      `                // ${HEADERS_LATIN1_MARKER}: one byte to a character, as Node reads\n` +
+      "                // them, so every refused request's values come the same way.\n" +
+      "                .map((headerParts) => headerParts.map(p => p.toString('latin1').trim()));\n",
+  },
+  {
     name: 'host-port-url',
     tag: `                    // ${HOST_PORT_MARKER}`,
     find:
@@ -861,6 +902,18 @@ export const LISTEN_EDITS = [
       `            // ${CLIENT_ERROR_REASON_MARKER}: HTTP/2, as for HTTP/1.\n` +
       '            errorMessage: error.message,\n',
   },
+  {
+    name: 'ws-not-passed-on-event',
+    tag: `                // ${WS_NOT_PASSED_ON_MARKER}:`,
+    find: '                isBinary,\n                eventTimestamp: now(),\n',
+    replace:
+      '                isBinary,\n' +
+      `                // ${WS_NOT_PASSED_ON_MARKER}: one pipeWebSocket\n` +
+      '                // (websocket-step-impls.js) dropped because the other side had closed. Read here, after\n' +
+      "                // every 'message' listener has run.\n" +
+      `                ...(globalThis[Symbol.for('${WS_NOT_PASSED_ON_KEY}')]?.has(content) ? { wirescryNotPassedOn: true } : {}),\n` +
+      '                eventTimestamp: now(),\n',
+  },
 ];
 
 /** Mockttp's URL helpers, where a host a client names is split into host and port. */
@@ -948,10 +1001,21 @@ export const MARKERS = [CALLBACK_MARKER, BEFORE_RESPONSE_MARKER, TRAILERS_MARKER
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
-export const UTILS_MARKERS = [CONNECTION_MARKER, REQUEST_LINE_MARKER, HOST_PORT_MARKER, TARGET_PATH_MARKER];
+export const UTILS_MARKERS = [
+  CONNECTION_MARKER,
+  REQUEST_LINE_MARKER,
+  HEADERS_LATIN1_MARKER,
+  HOST_PORT_MARKER,
+  TARGET_PATH_MARKER,
+];
 
 /** The same for LISTEN_TARGET. */
-export const LISTEN_MARKERS = [LISTEN_MARKER, H2_RESET_MARKER, CLIENT_ERROR_REASON_MARKER];
+export const LISTEN_MARKERS = [
+  LISTEN_MARKER,
+  H2_RESET_MARKER,
+  CLIENT_ERROR_REASON_MARKER,
+  WS_NOT_PASSED_ON_MARKER,
+];
 
 /** The same for URL_TARGET. */
 export const URL_MARKERS = [
@@ -971,7 +1035,7 @@ export const PASSTHROUGH_MARKERS = [IPV6_TLS_MARKER];
 export const SOCKET_MARKERS = [SOCKET_LOOP_MARKER];
 
 /** The same for WS_TARGET. */
-export const WS_MARKERS = [WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER, WS_CLOSE_MARKER];
+export const WS_MARKERS = [WS_LOOP_MARKER, WS_BACKPRESSURE_MARKER, WS_CLOSE_MARKER, WS_NOT_PASSED_ON_MARKER];
 
 /** The same for EXCHANGE_TARGET. */
 export const EXCHANGE_MARKERS = [PROXY_REFUSAL_MARKER];
@@ -1033,7 +1097,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, upstream proxy refusals, whole heads for client errors, request line as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
+      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, target as sent, ports are digits, ports in range, URL ports in range).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

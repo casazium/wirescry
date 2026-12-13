@@ -427,8 +427,14 @@ app.on('window-all-closed', () => {
 // disk, and clears HAR scratch files, so captured traffic doesn't outlast the session.
 // Installing an update quits at once, as before: the bodies are cleared when it restarts.
 let cleanedUp = false;
+// When quitting started, so the log says how long each step took. A quit that was sometimes slow
+// on macOS (8–30 s after the window closed) couldn't be caught; these lines show where the time goes.
+let quitStartedAt: number | undefined;
+const sinceQuit = (): string => `${Math.round(performance.now() - (quitStartedAt ?? performance.now()))} ms`;
 app.on('before-quit', (event) => {
   if (cleanedUp || !isFirstInstance) return;
+  quitStartedAt = performance.now();
+  console.log('Quit: started');
   if (updater.installing) {
     cleanedUp = true;
     backend.stop();
@@ -440,8 +446,18 @@ app.on('before-quit', (event) => {
   void backend
     .shutdown()
     .catch(() => undefined)
-    .then(() => clearScratch())
+    .then(() => {
+      console.log(`Quit: backend stopped after ${sinceQuit()}`);
+      return clearScratch();
+    })
     .catch(() => undefined)
-    .finally(() => app.quit());
+    .finally(() => {
+      console.log(`Quit: scratch files cleared after ${sinceQuit()}`);
+      app.quit();
+    });
 });
-app.on('will-quit', () => logger.close());
+app.on('will-quit', () => {
+  // The last line: what comes after is Electron's own shutdown.
+  if (quitStartedAt !== undefined) console.log(`Quit: handing over to Electron after ${sinceQuit()}`);
+  logger.close();
+});

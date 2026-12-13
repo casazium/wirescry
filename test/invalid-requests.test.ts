@@ -225,6 +225,40 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toMatch(/its destination isn't valid \(.*abc.*\)/);
   });
 
+  it("reads a UTF-8 Host once, not twice, in a request Wirescry can't read", async () => {
+    // Node refuses "Bad Header", so Mockttp reads the request itself; it read header values as UTF-8,
+    // and Wirescry then read them back as UTF-8 again. Now both parsers give them byte by byte.
+    const sent = (p: string, host: Buffer, extra = '') =>
+      rawExchange(backend.proxyPort, [
+        Buffer.concat([
+          Buffer.from(`GET ${p} HTTP/1.1\r\nHost: `),
+          host,
+          Buffer.from(`\r\nBad Header: x\r\n${extra}\r\n`),
+        ]),
+      ]);
+    expect(await sent('/twice-cafe', Buffer.from('café.test:abc'), 'X-Name: café ☕\r\n')).toMatch(
+      /^HTTP\/1\.1 400/,
+    );
+    const row = await invalidAt('/twice-cafe');
+    expect(row.host).toBe('xn--caf-dma.test:abc');
+    // Other headers on the row are shown as sent too.
+    const detail = await client.send<{ requestHeaders: [string, string][] }>({
+      command: 'getExchange',
+      exchangeId: row.id,
+    });
+    expect(detail.requestHeaders).toContainEqual(['X-Name', 'café ☕']);
+
+    // "xÃ", a soft hyphen and ".test" in UTF-8 (78 C3 83 C2 AD …). Read as UTF-8 twice, it came out
+    // as xí.test, a name never sent, with the hidden character gone. Read once, the soft hyphen is
+    // there, and a name with a hidden character is no host.
+    await sent('/twice-hidden', Buffer.from([0x78, 0xc3, 0x83, 0xc2, 0xad, 0x2e, 0x74, 0x65, 0x73, 0x74]));
+    await sent('/twice-after', Buffer.from('after.test'));
+    await invalidAt('/twice-after');
+    expect(
+      exchangesIn(client.messages).filter((e) => e.path === '/twice-hidden' || e.host === 'xn--x-jga.test'),
+    ).toEqual([]);
+  });
+
   it("keeps the path of a request Wirescry can't read whose Host has a port that isn't a number", async () => {
     // Before, Mockttp's guess gave no URL here, and the row's path was /.
     for (const [p, host] of [
@@ -390,19 +424,37 @@ describe('requests the proxy cannot read', () => {
 
   it('shows a request whose Host port has digits outside ASCII, which left no row', async () => {
     // Arabic-Indic ٨٠ is D9 A8 D9 A0: read as latin1, A0 is a no-break space, which made the whole
-    // Host no host to show.
+    // Host no host to show. Read back as UTF-8, each digit shows as one U+FFFD.
     const answer = await rawExchange(backend.proxyPort, [
       Buffer.from('GET /arabic-port HTTP/1.1\r\nHost: localhost:\u0668\u0660\r\n\r\n', 'utf8'),
     ]);
     expect(answer).toMatch(/^HTTP\/1\.1 400/);
     const row = await invalidAt('/arabic-port');
     expect(row).toMatchObject({
-      host: 'localhost:\uFFFD\uFFFD\uFFFD\uFFFD',
+      host: 'localhost:\uFFFD\uFFFD',
       path: '/arabic-port',
       status: 400,
     });
     expect(row.failure!.message).toContain('Invalid port');
     expect(seen.some((line) => line.includes('/arabic-port'))).toBe(false);
+  });
+
+  it('shows a refused request whose Host name is in raw UTF-8, which left no row', async () => {
+    // café is 63 61 66 C3 A9: read as latin1 it's "cafÃ©", which is no name to show, so the 400
+    // left nothing in Traffic. Read back as UTF-8, it's shown as punycode, as a name outside ASCII is.
+    const answer = await rawExchange(backend.proxyPort, [
+      Buffer.from('GET /utf8-name HTTP/1.1\r\nHost: café.test:abc\r\n\r\n', 'utf8'),
+    ]);
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    const row = await invalidAt('/utf8-name');
+    expect(row).toMatchObject({ host: 'xn--caf-dma.test:abc', path: '/utf8-name', status: 400 });
+    expect(row.failure!.message).toContain('Invalid port');
+    // A look-alike in raw UTF-8 (Cyrillic о) is shown as punycode too, never as the name it mimics.
+    await rawExchange(backend.proxyPort, [
+      Buffer.from('GET /utf8-lookalike HTTP/1.1\r\nHost: gооgle.com:abc\r\n\r\n', 'utf8'),
+    ]);
+    expect((await invalidAt('/utf8-lookalike')).host).toBe('xn--ggle-55da.com:abc');
+    expect(seen.some((line) => line.includes('/utf8-'))).toBe(false);
   });
 
   it('refuses port 0, which Node took as none and sent on to port 80, and ports over 65535', async () => {

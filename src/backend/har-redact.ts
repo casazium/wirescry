@@ -595,7 +595,13 @@ function redactWith(
       if (!isObject(message)) return;
       const opcode = num(message.opcode);
       const data = str(message.data) ?? '';
-      const kept = { type: hideOptional(str(message.type)), time: num(message.time), opcode };
+      const kept = {
+        type: hideOptional(str(message.type)),
+        time: num(message.time),
+        opcode,
+        // Not passed on to the server (harEntry): a fact, kept as true alone.
+        ...(message._wirescryNotPassedOn === true ? { _wirescryNotPassedOn: true } : {}),
+      };
       // Only its start is written (harEntry): kept as true alone, and not for one left out.
       const cutMark = (body: { leftOut?: boolean }) =>
         message._wirescryCut === true && !body.leftOut ? { _wirescryCut: true } : {};

@@ -324,13 +324,30 @@ export function WebSocketMessagesView({ exchangeId, messageCount, send }: Props)
             key={m.index}
             role="listitem"
             data-testid="ws-message"
-            className={`ws-row ${m.fromClient ? 'sent' : 'received'} ${m.index === selected ? 'selected' : ''}`}
+            className={`ws-row ${m.fromClient ? 'sent' : 'received'}${m.notPassedOn ? ' not-passed-on' : ''} ${m.index === selected ? 'selected' : ''}`}
             onClick={() => setSelected(m.index === selected ? undefined : m.index)}
           >
-            <span className="ws-dir" title={m.fromClient ? 'Sent by the client' : 'Received from the server'}>
+            <span
+              className="ws-dir"
+              title={
+                m.notPassedOn
+                  ? 'Sent by the client, but not passed on: the server had already closed'
+                  : m.fromClient
+                    ? 'Sent by the client'
+                    : 'Received from the server'
+              }
+            >
               {m.fromClient ? '↑' : '↓'}
             </span>
             <span className="ws-preview">
+              {m.notPassedOn && (
+                <span
+                  className="ws-not-passed-on"
+                  title="The server had already closed, so this didn’t reach it."
+                >
+                  Not passed on
+                </span>
+              )}
               {m.masked && 'hidden' in m.masked ? (
                 `Hidden: ${m.masked.hidden}`
               ) : heldAs(m) === 'checking' ? (

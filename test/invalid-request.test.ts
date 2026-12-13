@@ -663,6 +663,69 @@ describe('reading a client-error event', () => {
     expect(from([['Host', 'caf\u00e9.test']])).toBe('xn--caf-dma.test');
   });
 
+  it('reads a host sent in UTF-8 back as UTF-8, and shows it as punycode', () => {
+    const from = (url: string, rawHeaders: [string, string][] = []) =>
+      invalidExchange(event({ method: 'GET', url, rawHeaders }), options)?.summary.host;
+    // As Node gives a header or a request line: one byte to a character.
+    const latin1 = (text: string) => Buffer.from(text, 'utf8').toString('latin1');
+    // café arrives as "cafÃ©", which IDNA takes: it showed as xn--caf-1ea30a.test, another name.
+    expect(from('/p', [['Host', latin1('caf\u00e9.test:abc')]])).toBe('xn--caf-dma.test:abc');
+    expect(from('/p', [['Host', latin1('caf\u00e9.test')]])).toBe('xn--caf-dma.test');
+    // ā is C4 81, and 81 reads as a control, so the name was refused and the request left no row.
+    expect(from('/p', [['Host', latin1('x\u0101.test')]])).toBe('xn--x-oha.test');
+    // A look-alike in UTF-8 is shown as punycode, never as the name it mimics.
+    expect(from('/p', [['Host', latin1('g\u043e\u043egle.com')]])).toBe('xn--ggle-55da.com');
+    // The same in a URL Mockttp built from the Host header, and in an absolute URL sent so.
+    expect(from(`http://${latin1('caf\u00e9.test')}/p`, [['Host', latin1('caf\u00e9.test')]])).toBe(
+      'xn--caf-dma.test',
+    );
+    expect(from(`http://${latin1('caf\u00e9.test')}:abc/p`)).toBe('xn--caf-dma.test:abc');
+    // And in HTTP/2's :authority.
+    expect(from('/p', [[':authority', latin1('caf\u00e9.test')]])).toBe('xn--caf-dma.test');
+
+    // Read as UTF-8, a hidden character is still hidden: a zero-width space (E2 80 8B), a
+    // right-to-left override (E2 80 AE), a no-break space (C2 A0). A Host header's is cleaned to
+    // U+FFFD, as a C1 control is; a URL's makes it no host.
+    for (const hidden of ['\u200b', '\u202e']) {
+      expect(from('/p', [['Host', latin1(`a${hidden}.test`)]]), hidden).toBe('a\uFFFD.test');
+      expect(from(`http://${latin1(`a${hidden}.test`)}/p`), hidden).toBeUndefined();
+    }
+    // A no-break space is a space, which no host has, in a Host header or a URL.
+    expect(from('/p', [['Host', latin1('a\u00a0.test')]])).toBeUndefined();
+    expect(from(`http://${latin1('a\u00a0.test')}/p`)).toBeUndefined();
+    // A name IDNA would map to another is none, as before: full-width ｇｏｏｇｌｅ.com is google.com.
+    expect(from('/p', [['Host', latin1('\uff47\uff4f\uff4f\uff47\uff4c\uff45.com')]])).toBeUndefined();
+    // Read back once only: "xÃ" + a soft hyphen + ".test" in UTF-8 has a hidden character, so no host
+    // (decoded twice it was xí.test).
+    expect(from('/p', [['Host', latin1('x\u00c3\u00ad.test')]])).toBeUndefined();
+    // Bytes that aren't UTF-8 are left as they came: a lone latin1 é (E9) is é.
+    expect(from('/p', [['Host', 'caf\u00e9.test']])).toBe('xn--caf-dma.test');
+    // A C1 control that isn't part of UTF-8 is cleaned in a Host, as before.
+    expect(from('/p', [['Host', 'a\u0085.test']])).toBe('a\uFFFD.test');
+  });
+
+  it("shows a refused request's header values sent in UTF-8 as sent, and cleaned", () => {
+    const latin1 = (text: string) => Buffer.from(text, 'utf8').toString('latin1');
+    const shown = (value: string) =>
+      invalidExchange(
+        event({
+          method: 'GET',
+          url: '/p',
+          rawHeaders: [
+            ['Host', 'h.test'],
+            ['X-Name', value],
+          ],
+        }),
+        options,
+      )?.requestHeaders.find(([name]) => name === 'X-Name')?.[1];
+    expect(shown(latin1('caf\u00e9 \u2615'))).toBe('caf\u00e9 \u2615');
+    // A hidden character in it is still cleaned: a right-to-left override, in UTF-8.
+    expect(shown(latin1('a\u202eb'))).toBe('a\uFFFDb');
+    // Not UTF-8: as it came, cleaned.
+    expect(shown('caf\u00e9')).toBe('caf\u00e9');
+    expect(shown('a\u0085b')).toBe('a\uFFFDb');
+  });
+
   it("takes no host with a C1 control from a URL that doesn't parse, falling back to the cleaned Host", () => {
     const from = (url: string, rawHeaders: [string, string][] = []) =>
       invalidExchange(event({ method: 'GET', url, rawHeaders }), options)?.summary.host;
@@ -803,11 +866,12 @@ describe('reading a client-error event', () => {
     expect(at('/p', [['Host', 'a.test:\u00e9']])).toBe('a.test:\uFFFD');
     expect(at('/p', [['Host', 'x:g\u043e\u043egle.com']])).toBe('x:g\uFFFD\uFFFDgle.com');
     // A header comes as latin1: a UTF-8 digit's bytes in a port can read as a no-break space (٨٠,
-    // D9 A8 D9 A0) or a control (full-width ８, EF BC 98). Shown as U+FFFD, it's a row's host.
+    // D9 A8 D9 A0) or a control (full-width ８, EF BC 98). Read back as UTF-8, each character is
+    // shown as one U+FFFD, and it's a row's host.
     const latin1 = (text: string) => Buffer.from(text, 'utf8').toString('latin1');
-    expect(at('/p', [['Host', `x.test:${latin1('\u0668\u0660')}`]])).toBe('x.test:\uFFFD\uFFFD\uFFFD\uFFFD');
-    expect(at('/p', [['Host', `x.test:8${latin1('\u0660')}`]])).toBe('x.test:8\uFFFD\uFFFD');
-    expect(at('/p', [['Host', `x.test:${latin1('\uff18')}`]])).toBe('x.test:\uFFFD\uFFFD\uFFFD');
+    expect(at('/p', [['Host', `x.test:${latin1('\u0668\u0660')}`]])).toBe('x.test:\uFFFD\uFFFD');
+    expect(at('/p', [['Host', `x.test:8${latin1('\u0660')}`]])).toBe('x.test:8\uFFFD');
+    expect(at('/p', [['Host', `x.test:${latin1('\uff18')}`]])).toBe('x.test:\uFFFD');
     expect(at('http://x.test:abc\u00a0/p')).toBe('x.test:abc\uFFFD');
     // In a name, a space or a hidden character still means no host; in a port, an ASCII space too.
     expect(at('/p', [['Host', `x${latin1('\u0660')}.test:80`]])).toBeUndefined();

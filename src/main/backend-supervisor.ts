@@ -348,8 +348,11 @@ export class BackendSupervisor extends EventEmitter<{ state: [BackendState] }> {
         // Already gone.
       }
       if (!(await within(SHUTDOWN_TIMEOUT_MS))) {
+        console.warn(`[wirescry] the backend didn't stop within ${SHUTDOWN_TIMEOUT_MS} ms; stopping it`);
         child.kill();
-        await within(KILL_TIMEOUT_MS);
+        if (!(await within(KILL_TIMEOUT_MS))) {
+          console.warn(`[wirescry] the backend was still running ${KILL_TIMEOUT_MS} ms after being stopped`);
+        }
       }
     }
     // Windows may hold a file briefly after the process exits.

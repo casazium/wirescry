@@ -120,6 +120,9 @@ describe('the MCP server, end to end', () => {
               _webSocketMessages: [
                 { type: 'receive', time: t, opcode: 1, data: JSON.stringify({ token: ACCESS }) },
                 { type: 'receive', time: t + 1, opcode: 1, data: `again ${ACCESS}` },
+                // Sent after the server had closed: the mark goes on to an agent.
+                { type: 'send', time: t + 2, opcode: 1, data: 'too late', _wirescryNotPassedOn: true },
+                { type: 'send', time: t + 3, opcode: 1, data: 'in time' },
               ],
             },
           ],
@@ -295,6 +298,21 @@ describe('the MCP server, end to end', () => {
     const events = await call('get_sse_events', { id: ids.events });
     expect(leaked(events.text)).toEqual([]);
     expect(events.text).toContain('[redacted]');
+  });
+
+  it("marks a client's message the server never got, and no other", async () => {
+    await ready();
+    const out = await call('get_websocket_messages', { id: ids.ws });
+    // The answer's JSON follows a line that says it's captured traffic.
+    const { messages } = JSON.parse(out.text.slice(out.text.indexOf('{'))) as {
+      messages: { index: number; notPassedOn?: true }[];
+    };
+    expect(messages.map((m) => [m.index, m.notPassedOn])).toEqual([
+      [0, undefined],
+      [1, undefined],
+      [2, true],
+      [3, undefined],
+    ]);
   });
 
   it('reads a WebSocket first from partway, with what its first message taught', async () => {

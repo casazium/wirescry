@@ -955,6 +955,21 @@ input.search.small {
   color: var(--ok);
 }
 
+/* A client's message the server never got: it had closed first. */
+.ws-row .ws-not-passed-on {
+  margin-right: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--warn);
+  border-radius: 3px;
+  color: var(--warn);
+  font-family: system-ui, sans-serif;
+  font-size: 11px;
+}
+
+.ws-row.not-passed-on .ws-dir {
+  color: var(--warn);
+}
+
 .ws-detail {
   margin-top: 8px;
 }
