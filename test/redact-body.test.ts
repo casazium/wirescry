@@ -10,6 +10,7 @@ import {
   tagSpans,
   xmlElementSpans,
 } from '../src/shared/redact-body';
+import { fixedRandomBelow } from './fixed-random';
 
 // Fake tokens, built at run time so the file itself holds nothing a secret scanner flags.
 const rep = (s: string, n: number): string => s.repeat(n);
@@ -810,16 +811,13 @@ describe('fixes from the second A2 review', () => {
   });
 
   it('keeps long random base64 values as known values', () => {
-    // A seeded generator: the same values every run.
-    let seed = 42;
-    const next = (): number => (seed = (seed * 1103515245 + 12345) % 2147483648);
+    const next = fixedRandomBelow(42);
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
     const known = new KnownValues();
     for (let n = 0; n < 50; n++) {
-      // The generator's high bits: its low ones repeat every 64.
-      known.add(Array.from({ length: 2048 }, () => alphabet[(next() >> 16) % 64]).join(''));
+      known.add(Array.from({ length: 2048 }, () => alphabet[next(64)]).join(''));
     }
-    expect(known.size).toBeGreaterThanOrEqual(45);
+    expect(known.size).toBe(50);
   });
 
   it('finds known values in binary multipart parts and in part headers', () => {

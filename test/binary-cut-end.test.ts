@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { collectKnown, redactHarEntry } from '../src/backend/har-redact';
 import { HIDDEN_BINARY, maskBytes, maskMessages } from '../src/backend/mask-body';
 import { KnownValues, secretInBytes } from '../src/shared/redact-body';
+import { fixedRandom } from './fixed-random';
 
 // The start of a known secret at the end of bytes of which only the start was kept (a binary or
 // unreadable body or message, cut), found by the byte check: hidden in the window, left out of a
@@ -89,8 +90,18 @@ describe('the byte check, for bytes cut short', () => {
   it('finds nothing with nothing known, or in random bytes with many values known', () => {
     expect(cutCheck(bytes(JUNK, 'see ', SECRET.slice(0, 12)), new KnownValues())).toBe(false);
     const many = new KnownValues();
-    for (let i = 0; i < 10_000; i++) many.add(randomBytes(12).toString('base64url'));
-    for (let i = 0; i < 20; i++) expect(cutCheck(randomBytes(64 * 1024), many)).toBe(false);
+    const next = fixedRandom(1);
+    for (let i = 0; i < 10_000; i++) many.add(next(12).toString('base64url'));
+    expect(many.size).toBe(10_000);
+    for (let i = 0; i < 20; i++) expect(cutCheck(next(64 * 1024), many), `round ${i}`).toBe(false);
+  });
+
+  it('finds what random bytes spell by chance, if it reads as a secret: a name and its value', () => {
+    // Seen in one of 38,759 random 64 KB runs; why the test above has fixed bytes.
+    const spelled = 'pw=' + 'WYsLLRt';
+    const none = new KnownValues();
+    expect(cutCheck(bytes(JUNK, spelled, JUNK), none)).toBe(true);
+    expect(cutCheck(bytes(JUNK, spelled.replace('=', '\x05'), JUNK), none)).toBe(false);
   });
 
   it('gives up within its budget on a long run of a shared start, and hides it', () => {

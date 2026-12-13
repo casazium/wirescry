@@ -10,6 +10,7 @@ import { maskBytes } from '../src/backend/mask-body';
 import { KnownValues, redactBody, variedWindowEnd } from '../src/shared/redact-body';
 import { applySpans, REDACTED } from '../src/shared/redact';
 import { expectGrowthUnder, timeOnce as once } from './timing';
+import { fixedRandomBelow } from './fixed-random';
 
 // Fake secrets, built at run time so the file itself holds nothing a secret scanner flags.
 const SLASHED = 'Ab1/' + 'Cd2+Ef3=Gh4Ij5Kl6';
@@ -247,23 +248,21 @@ describe('choosing the window a long value is keyed by', () => {
     }
     return -1;
   };
-  // A small seeded generator, so a failure repeats.
-  let seed = 12345;
-  const next = (n: number): number => {
-    seed = (seed * 1103515245 + 12345) % 2147483648;
-    return seed % n;
-  };
 
   it('agrees with a plain search on random strings, from every end', () => {
+    const next = fixedRandomBelow(12345);
+    const tried = new Set<string>();
     for (let round = 0; round < 400; round++) {
       const alphabet = 'ABCDEFGH'.slice(0, 2 + next(6));
       const length = 8 + next(40);
       let value = '';
       for (let i = 0; i < length; i++) value += alphabet[next(alphabet.length)];
+      tried.add(value);
       for (let from = 0; from <= length + 1; from++) {
         expect(variedWindowEnd(value, from)).toBe(from > length ? -1 : reference(value, from));
       }
     }
+    expect(tried.size).toBe(400);
   });
 
   it.each([
