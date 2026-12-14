@@ -470,10 +470,15 @@ export interface AndroidDevice {
   strayProxy?: string;
   /** Wirescry's certificate on this device: whether a browser there trusts it, and whether it was copied over. */
   certificate?: { trusted: boolean; sent: boolean };
+  /**
+   * Only on an emulator that allows root: whether its system store, which every app trusts, has
+   * Wirescry's certificate now, an older one of Wirescry's, or none.
+   */
+  systemStore?: 'on' | 'old' | 'off';
   /** While capturing: HTTPS connections from the device that refused Wirescry's certificate. */
   refused?: RefusedConnections;
   /** What Wirescry is doing to it right now. */
-  busy?: 'capturing' | 'stopping' | 'sending';
+  busy?: 'capturing' | 'stopping' | 'sending' | 'system-store-add' | 'system-store-remove';
   /** What went wrong with the last thing Wirescry did to it, or what the user should know. */
   note?: string;
 }
@@ -728,6 +733,10 @@ export type ClientCommand =
   | { id: number; command: 'androidCheckCertificate'; deviceId: string }
   /** Opens the device's list of certificates the user installed. */
   | { id: number; command: 'androidShowCertificates'; deviceId: string }
+  /** Adds Wirescry's certificate to an emulator's system store (AndroidDevice.systemStore), until it restarts. */
+  | { id: number; command: 'androidAddToSystemStore'; deviceId: string }
+  /** Takes Wirescry's certificate out of an emulator's system store. */
+  | { id: number; command: 'androidRemoveFromSystemStore'; deviceId: string }
   | { id: number; command: 'resetCertificate' }
   | { id: number; command: 'launchTerminal'; terminalId: string }
   /**
