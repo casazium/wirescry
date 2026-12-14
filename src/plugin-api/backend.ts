@@ -23,17 +23,62 @@ export interface PluginRule extends Pick<RequestRuleData, 'matchers' | 'steps'> 
 
 /**
  * Changes a plugin's pass-through step may make, as Mockttp's PassThroughStep options
- * of the same names. Use either the transforms or the callbacks, not both.
+ * of the same names. On each side (request, response), Mockttp runs either the transform
+ * or the callback, never both.
  *
  * `beforeRequest` only sees request bodies up to maxBufferedRequestBody; a longer one
- * reads as empty, so don't replace or re-measure it (keep Content-Length as sent).
- * `beforeResponse` makes Mockttp hold the whole response in memory, with no size limit,
- * so only use it for responses a user asked to stop.
+ * reads as empty, so don't replace or re-measure it (keep Content-Length as sent). Its
+ * request has `wirescryBodyTruncated` (see WirescryCallbackRequest) where the host has
+ * `boundedBodies`.
+ *
+ * `beforeResponse` makes Mockttp read the whole response into memory first. Where the host
+ * has `boundedBodies`, give the function a limit (see BoundedBeforeResponse) and it reads no
+ * more than that. Without one, it reads the whole body, however large, so only use it
+ * for responses a user asked to stop.
  */
 export type PassThroughTransforms = Pick<
   requestSteps.PassThroughStepOptions,
   'transformRequest' | 'transformResponse' | 'beforeRequest' | 'beforeResponse'
 >;
+
+/** What `beforeRequest` gets, where the host has `boundedBodies`. */
+export interface WirescryCallbackRequest {
+  /**
+   * The body was longer than the proxy holds (maxBufferedRequestBody), so it reads as empty
+   * here and passes on as it came. False when the whole body is held.
+   */
+  wirescryBodyTruncated?: boolean;
+}
+
+/** What `beforeResponse` gets, where the host has `boundedBodies`. */
+export interface WirescryCallbackResponse {
+  /**
+   * The body was too large to read for this callback (see BoundedBeforeResponse), so it
+   * reads as empty here. The callback may still change the status and headers, but not the
+   * body: a body it returns is ignored, and the response keeps its own Content-Length or
+   * chunked framing. So keep Content-Length, Transfer-Encoding and Content-Encoding as they
+   * are (adding chunked framing to a response with a length breaks it over HTTP/1), and
+   * don't change the status to 204 or 304, which drops the body. The body then passes on
+   * as it came, beginning with the bytes read before it turned out too large.
+   */
+  wirescryBodyTooLarge?: boolean;
+}
+
+/**
+ * A `beforeResponse` callback with a limit: `wirescryMaxBody` is the most response body,
+ * in bytes, read for it, as sent (before Content-Encoding is undone). A value that isn't a
+ * number of 0 or more counts as 0. A response over it is too large (WirescryCallbackResponse):
+ * by its Content-Length at once, or once that much has arrived. So is any response that may
+ * stream with no end (`text/event-stream`, `application/grpc`, `application/grpc-web` and
+ * their `+…` forms, and `multipart/x-mixed-replace`), so a broad rule doesn't hold it up.
+ * A response that can't have a body (to HEAD, or 204 or 304) is read as usual.
+ *
+ * Any other response with no Content-Length that arrives slowly (NDJSON, a long poll) is
+ * held until the limit has arrived or it ends, so keep rules that use it specific.
+ */
+export type BoundedBeforeResponse = NonNullable<PassThroughTransforms['beforeResponse']> & {
+  wirescryMaxBody?: number;
+};
 
 /** A value read from a plugin's secure store. */
 export interface SecureValue {
@@ -193,6 +238,12 @@ export interface BackendPluginHost {
    * request would then be passed on without its body.
    */
   maxBufferedRequestBody: number;
+  /**
+   * True where `beforeResponse` reads no more than its function's `wirescryMaxBody`, and
+   * `beforeRequest` gets `wirescryBodyTruncated` (see PassThroughTransforms). Missing on an
+   * app from before these, where `beforeResponse` reads every body whole.
+   */
+  boundedBodies?: true;
   /** Sends an event to this plugin's UI. */
   emit(event: string, data: unknown): void;
   /** A recorded exchange's details (headers, timing, body sizes), or undefined once it's gone. */
