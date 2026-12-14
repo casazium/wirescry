@@ -62,6 +62,11 @@ export interface WirescryCallbackResponse {
    * as it came, beginning with the bytes read before it turned out too large.
    */
   wirescryBodyTooLarge?: boolean;
+  /**
+   * With `wirescryBodyTooLarge`: it was too large because `wirescryReserve` refused room for it,
+   * not because of `wirescryMaxBody`. False otherwise.
+   */
+  wirescryBodyOverBudget?: boolean;
 }
 
 /**
@@ -75,9 +80,23 @@ export interface WirescryCallbackResponse {
  *
  * Any other response with no Content-Length that arrives slowly (NDJSON, a long poll) is
  * held until the limit has arrived or it ends, so keep rules that use it specific.
+ *
+ * Where the host has `bodyReservations`, `wirescryReserve(bytes)` is asked before bytes are held:
+ * once for a Content-Length (within the limit), otherwise for each chunk as it arrives, past what
+ * is already reserved. Return true to allow it. Refused (or throwing), the response is too large,
+ * with `wirescryBodyOverBudget`, and passes on as it came; the chunk refused (at most one read) is
+ * still held, uncounted, until it's written on. The chunk that goes past `wirescryMaxBody` is
+ * reserved too, whatever the answer, since it's held until written on. Everything reserved for a
+ * response is given back with one `wirescryRelease(bytes)` once the response to the client is done
+ * or the client has gone, and the callback has settled; or at once if the read fails. Give both or
+ * neither (one alone is ignored). They're called as plain functions (no `this`), on the proxy's
+ * thread, and must be quick. Not asked for a response read without a limit (no `wirescryMaxBody`)
+ * or one with no body.
  */
 export type BoundedBeforeResponse = NonNullable<PassThroughTransforms['beforeResponse']> & {
   wirescryMaxBody?: number;
+  wirescryReserve?: (bytes: number) => boolean;
+  wirescryRelease?: (bytes: number) => void;
 };
 
 /** A value read from a plugin's secure store. */
@@ -244,6 +263,12 @@ export interface BackendPluginHost {
    * app from before these, where `beforeResponse` reads every body whole.
    */
   boundedBodies?: true;
+  /**
+   * True where a bounded `beforeResponse` may also carry `wirescryReserve` and `wirescryRelease`
+   * (see BoundedBeforeResponse), so a plugin can cap how much all its reads hold at once. Missing
+   * on an app from before these, where they're ignored.
+   */
+  bodyReservations?: true;
   /** Sends an event to this plugin's UI. */
   emit(event: string, data: unknown): void;
   /** A recorded exchange's details (headers, timing, body sizes), or undefined once it's gone. */

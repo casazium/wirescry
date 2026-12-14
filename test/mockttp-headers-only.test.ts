@@ -101,6 +101,8 @@ describe('the Mockttp patch script', () => {
       'flush-as-sent-passthrough',
       'bounded-body-state',
       'bounded-body-read',
+      'bounded-body-hold',
+      'bounded-body-hold-end',
       'bounded-body-flag',
       'bounded-body-keep',
       'bounded-body-prefix',

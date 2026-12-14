@@ -231,25 +231,56 @@ export const BOUNDED_BODY_HELPER = `
 // it up. A Content-Length that isn't one plain number ("5, 5") is left to the byte count. A
 // response that has no body (to HEAD, or 204 or 304) is read as usual, whatever it says its
 // length is.
-function wirescryReadBounded(serverRes, method, limit) {
+// With \`budget\` (the callback's wirescryReserve and wirescryRelease), the bytes read are reserved
+// first: a Content-Length at once, otherwise each chunk as it comes. When a reservation is refused,
+// the body is too large in the same way, with { overBudget: true }. The result's \`reserved\` is what
+// is still held, to release when the response is done (see wirescryReleaseWhenDone); a read that
+// fails releases its own.
+function wirescryReadBounded(serverRes, method, limit, budget) {
     const input = serverRes.body;
     const status = serverRes.statusCode;
     if (limit === undefined || method === 'HEAD' || status === 204 || status === 304 ||
         serverRes.endedWithHead)
-        return (0, buffer_utils_1.streamToBuffer)(input).then((body) => ({ body }));
+        return (0, buffer_utils_1.streamToBuffer)(input).then((body) => ({ body, reserved: 0 }));
     if (typeof limit !== 'number' || !(limit >= 0))
         limit = 0;
     const type = String(serverRes.headers['content-type'] ?? '').trim().toLowerCase();
     if (/^(text\\/event-stream|application\\/grpc(-web(-text)?)?(\\+[a-z0-9.+-]+)?|multipart\\/x-mixed-replace)\\s*(;|$)/.test(type))
-        return Promise.resolve({ tooLarge: true, prefix: [] });
+        return Promise.resolve({ tooLarge: true, prefix: [], reserved: 0 });
     const length = serverRes.headers['content-length'];
-    if (typeof length === 'string' && /^\\s*\\d+\\s*$/.test(length) && Number(length) > limit)
-        return Promise.resolve({ tooLarge: true, prefix: [] });
+    const known = typeof length === 'string' && /^\\s*\\d+\\s*$/.test(length) ? Number(length) : undefined;
+    if (known !== undefined && known > limit)
+        return Promise.resolve({ tooLarge: true, prefix: [], reserved: 0 });
+    // Both hooks or neither: reserving with nothing to give it back would only fill the budget.
+    const hooks = typeof budget?.reserve === 'function' && typeof budget?.release === 'function';
+    const reserve = hooks ? budget.reserve : undefined;
+    const release = hooks ? budget.release : undefined;
+    let reserved = 0;
+    // Asks for \`bytes\` more; false if refused. A throwing hook counts as refused.
+    const take = (bytes) => {
+        if (!reserve || bytes <= 0)
+            return true;
+        let ok = false;
+        try { ok = reserve(bytes) === true; } catch { ok = false; }
+        if (ok)
+            reserved += bytes;
+        return ok;
+    };
+    const giveBack = () => {
+        if (release && reserved > 0) {
+            const bytes = reserved;
+            reserved = 0;
+            try { release(bytes); } catch { }
+        }
+    };
+    if (known !== undefined && known > 0 && !take(known))
+        return Promise.resolve({ tooLarge: true, overBudget: true, prefix: [], reserved: 0 });
     return new Promise((resolve, reject) => {
+        const fail = (error) => { giveBack(); reject(error); };
         if (input.readableEnded)
-            return resolve({ body: buffer_1.Buffer.alloc(0) });
+            return resolve({ body: buffer_1.Buffer.alloc(0), reserved });
         if (input.readableAborted)
-            return setImmediate(() => reject(new Error('Aborted')));
+            return setImmediate(() => fail(new Error('Aborted')));
         const chunks = [];
         let size = 0;
         const stop = () => {
@@ -262,14 +293,25 @@ function wirescryReadBounded(serverRes, method, limit) {
             chunks.push(chunk);
             size += chunk.length;
             if (size > limit) {
+                // Held until written on, so counted too, refused or not: over the limit is the
+                // reason.
+                if (size > reserved)
+                    take(size - reserved);
                 stop();
                 input.pause();
-                resolve({ tooLarge: true, prefix: chunks });
+                resolve({ tooLarge: true, prefix: chunks, reserved });
+            }
+            else if (size > reserved && !take(size - reserved)) {
+                // Past what's reserved (no Content-Length, or more than it said), and refused. The
+                // chunk refused is still held, uncounted, until written on.
+                stop();
+                input.pause();
+                resolve({ tooLarge: true, overBudget: true, prefix: chunks, reserved });
             }
         };
-        const onEnd = () => { stop(); resolve({ body: buffer_1.Buffer.concat(chunks) }); };
-        const onAborted = () => { stop(); reject(new Error('Aborted')); };
-        const onError = (error) => { stop(); reject(error); };
+        const onEnd = () => { stop(); resolve({ body: buffer_1.Buffer.concat(chunks), reserved }); };
+        const onAborted = () => { stop(); fail(new Error('Aborted')); };
+        const onError = (error) => { stop(); fail(error); };
         input.on('data', onData);
         input.once('end', onEnd);
         input.once('aborted', onAborted);
@@ -277,6 +319,42 @@ function wirescryReadBounded(serverRes, method, limit) {
     });
 }
 exports.wirescryReadBounded = wirescryReadBounded;
+// Calls \`release(bytes)\` once both the response to the client is done or the client has gone (its
+// 'close', or already) and the callback given the body has settled (see wirescryCallHolding): a
+// client that gives up, or has gone, while the callback holds the body doesn't free what it holds.
+// Returns the state for wirescryCallHolding.
+function wirescryReleaseWhenDone(clientRes, release, bytes) {
+    const state = { holding: false, closed: false, settle: () => { } };
+    if (typeof release !== 'function' || !(bytes > 0))
+        return state;
+    state.holding = true;
+    let done = false;
+    state.settle = () => {
+        if (done || !state.closed || state.holding)
+            return;
+        done = true;
+        try { release(bytes); } catch { }
+    };
+    const onClose = () => { state.closed = true; state.settle(); };
+    if (clientRes.closed || clientRes.destroyed || clientRes.stream?.closed)
+        onClose();
+    else
+        clientRes.once('close', onClose);
+    return state;
+}
+exports.wirescryReleaseWhenDone = wirescryReleaseWhenDone;
+// Runs \`call\` (the callback, its arguments included), then lets the release in \`state\` go ahead,
+// however it ends.
+async function wirescryCallHolding(state, call) {
+    try {
+        return await call();
+    }
+    finally {
+        state.holding = false;
+        state.settle();
+    }
+}
+exports.wirescryCallHolding = wirescryCallHolding;
 `;
 
 /**
@@ -364,7 +442,9 @@ export const EDITS = [
       '                let originalBody;\n' +
       `                // ${BOUNDED_BODY_MARKER}: set when a response was too large to read for\n` +
       '                // beforeResponse, to the chunks read before that. They go ahead of the rest.\n' +
-      '                let wirescryTooLarge;\n',
+      '                let wirescryTooLarge;\n' +
+      '                // And whether that was because its reservation was refused.\n' +
+      '                let wirescryOverBudget = false;\n',
   },
   {
     name: 'bounded-body-read',
@@ -378,9 +458,31 @@ export const EDITS = [
       "                    // (wirescryMaxBody, in bytes). A response too large for it isn't held: the callback\n" +
       '                    // gets an empty body and wirescryBodyTooLarge, may change the status and headers,\n' +
       '                    // and the body then streams on as it came.\n' +
-      '                    const wirescryRead = await (0, request_utils_1.wirescryReadBounded)(serverRes, method, this.beforeResponse.wirescryMaxBody);\n' +
+      '                    // With wirescryReserve and wirescryRelease, what is read is reserved first, and\n' +
+      "                    // released when the client's response is done.\n" +
+      '                    const wirescryBudget = { reserve: this.beforeResponse.wirescryReserve, release: this.beforeResponse.wirescryRelease };\n' +
+      '                    const wirescryRead = await (0, request_utils_1.wirescryReadBounded)(serverRes, method, this.beforeResponse.wirescryMaxBody, wirescryBudget);\n' +
+      '                    const wirescryHold = (0, request_utils_1.wirescryReleaseWhenDone)(clientRes, wirescryBudget.release, wirescryRead.reserved);\n' +
+      '                    wirescryOverBudget = wirescryRead.overBudget === true;\n' +
       '                    wirescryTooLarge = wirescryRead.tooLarge ? wirescryRead.prefix : undefined;\n' +
       '                    originalBody = wirescryRead.tooLarge ? buffer_1.Buffer.alloc(0) : wirescryRead.body;\n',
+  },
+  {
+    name: 'bounded-body-hold',
+    tag: `                    // ${BOUNDED_BODY_MARKER}: the callback holds`,
+    find: '                    modifiedRes = await this.beforeResponse({\n',
+    replace:
+      `                    // ${BOUNDED_BODY_MARKER}: the callback holds the body, so what's reserved\n` +
+      '                    // for it waits for the callback, arguments and all, to settle.\n' +
+      '                    modifiedRes = await (0, request_utils_1.wirescryCallHolding)(wirescryHold, async () => this.beforeResponse({\n',
+  },
+  {
+    name: 'bounded-body-hold-end',
+    tag: `                    })); // ${BOUNDED_BODY_MARKER}: end of the held call.`,
+    find: "                    });\n                    if (modifiedRes === 'close' || modifiedRes === 'reset') {\n",
+    replace:
+      `                    })); // ${BOUNDED_BODY_MARKER}: end of the held call.\n` +
+      "                    if (modifiedRes === 'close' || modifiedRes === 'reset') {\n",
   },
   {
     name: 'bounded-body-flag',
@@ -389,7 +491,9 @@ export const EDITS = [
     replace:
       '                        body: (0, request_utils_1.buildBodyReader)(originalBody, serverHeaders),\n' +
       `                        // ${BOUNDED_BODY_MARKER}: whether the body was too large to read.\n` +
-      '                        wirescryBodyTooLarge: wirescryTooLarge !== undefined\n',
+      '                        wirescryBodyTooLarge: wirescryTooLarge !== undefined,\n' +
+      '                        // And whether it was because the reservation for it was refused.\n' +
+      '                        wirescryBodyOverBudget: wirescryOverBudget\n',
   },
   {
     name: 'bounded-body-keep',
