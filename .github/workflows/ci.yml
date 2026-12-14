@@ -22,8 +22,9 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # Windows also pulls a Windows container image for test/docker-windows.test.ts.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 15 }}
+    # Windows also pulls a Windows container image for test/docker-windows.test.ts. macOS runners
+    # are slower: the suite took 12½ to 13½ minutes there in December 2026, and then ran past 15.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || matrix.os == 'macos-latest' && 25 || 15 }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
