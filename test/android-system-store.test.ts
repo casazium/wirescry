@@ -294,7 +294,8 @@ describe('The system store through Android setup', () => {
     await android.addToSystemStore(id);
     emulator.systemStore!.mounted = false;
     await expect.poll(() => emulator.systemStore!.mounted).toBe(true);
-    expect(device()!.systemStore).toBe('on');
+    // Shown once it has read the store back after adding.
+    await expect.poll(() => device()?.systemStore).toBe('on');
   });
 
   it('says why when adding fails, and stays off', async () => {
