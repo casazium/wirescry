@@ -14,6 +14,7 @@ import {
 import { ensureAdbServer, findAdb, noAdb, shownError, type RunFile } from './adb-server';
 import { CaptureRecords, DeviceCapture, MANUAL_FIX, type CaptureTarget } from './capture';
 import { DeviceCertificates } from './certificates';
+import { SystemStore, type SystemStoreState } from './system-store';
 import { Refusals } from '../refusals';
 import { devicesFrom, infoKey, readDeviceInfo, type DeviceInfo } from './devices';
 
@@ -48,6 +49,8 @@ export interface AndroidSetupOptions {
     pollMs?: number;
     /** How long a capturing device may be gone (a reconnect, a re-read) before the user is told. */
     graceMs?: number;
+    /** How long after a failed system store read it's tried again. */
+    systemRetryMs?: number;
     /**
      * Wirescry's certificate now (PEM, and its SPKI fingerprint), and where to remember which
      * devices trust it. Without them, certificates aren't offered.
@@ -68,6 +71,11 @@ const POLL_MS = 5000;
 const GRACE_MS = 5000;
 /** Refusals can come many a second: the device list is sent again at most this often for them. */
 const REFUSALS_PUBLISH_MS = 250;
+/** How often a system store read that failed is tried, and how long apart, before the user is told. */
+const SYSTEM_READ_TRIES = 5;
+const SYSTEM_RETRY_MS = 3000;
+/** How many times longer it waits between tries once the user has been told. */
+const SYSTEM_SLOW_RETRY = 20;
 /** Starts a note about a check that failed, so a later good check can clear it. */
 const CHECK_FAILED = 'Wirescry couldn’t check this device’s tunnel:';
 
@@ -95,6 +103,28 @@ export class AndroidSetup {
   private endpoint: AdbEndpoint | undefined;
   private readonly capture: DeviceCapture | undefined;
   private readonly certificates: DeviceCertificates | undefined;
+  /** Wirescry's certificate in emulators' system stores (system-store.ts). */
+  private readonly systemStore: SystemStore | undefined;
+  /** What each connected emulator's system store has, by device id; 'no' when it can't be changed. */
+  private readonly systemStates = new Map<string, SystemStoreState | 'no'>();
+  /** Emulators whose system store is being read now, and those to read once more after. */
+  private readonly systemReading = new Set<string>();
+  private readonly systemReadAgain = new Set<string>();
+  /**
+   * Emulators that should have Wirescry's current certificate in their system store: asked for
+   * this run, or found with one of Wirescry's. A restart of the emulator removes it, so it's added
+   * again when the emulator comes back, and the new one after a certificate reset.
+   */
+  private readonly systemWanted = new Set<string>();
+  /** Emulators the user took it out of this run: finding one of Wirescry's there doesn't make it wanted. */
+  private readonly systemRemoved = new Set<string>();
+  /** How often the user asked to take it out of each emulator: an add that began before doesn't count it wanted. */
+  private readonly systemRemoves = new Map<string, number>();
+  /** Reads that failed in a row, by device, the timer to try again, and the note shown for it. */
+  private readonly systemFailures = new Map<
+    string,
+    { count: number; timer?: NodeJS.Timeout; note?: string }
+  >();
   /** Devices Wirescry copied its current certificate to, by id. */
   private readonly sent = new Set<string>();
   /** Every certificate copied to a device this run (a reset makes a new one): what removal may delete. */
@@ -152,6 +182,12 @@ export class AndroidSetup {
           },
           trustFile,
         });
+        this.systemStore = new SystemStore({
+          io: {
+            shell: (serial, command, input) =>
+              adbShell(io().endpoint, serial, command, { ...io().options, input }),
+          },
+        });
       }
       // A capturing device's listener can move (certificate reset): its tunnel must follow.
       options.capture.listeners.onPortChange((source, port) => {
@@ -201,6 +237,8 @@ export class AndroidSetup {
     clearInterval(this.pollTimer);
     clearTimeout(this.refusalsTimer);
     this.refusalsTimer = undefined;
+    for (const failed of this.systemFailures.values()) clearTimeout(failed.timer);
+    this.systemFailures.clear();
     for (const away of this.away.values()) clearTimeout(away.timer);
     this.away.clear();
   }
@@ -215,7 +253,111 @@ export class AndroidSetup {
   private set(status: AndroidStatus): void {
     this.current = this.withNotConnected(status);
     this.watchPresence();
+    this.watchSystemStores();
     this.options.onStatusChange?.();
+  }
+
+  /**
+   * Reads the system store of each emulator that's newly ready. One that's gone is read again
+   * when it's back: it may have restarted, which empties it.
+   */
+  private watchSystemStores(): void {
+    if (!this.systemStore || this.stopped) return;
+    const ready = this.current.state === 'ready' ? this.current.devices : [];
+    const here = new Set(ready.flatMap((d) => (d.state === 'ready' && d.id && d.emulator ? [d.id] : [])));
+    for (const id of [...this.systemStates.keys()]) if (!here.has(id)) this.systemStates.delete(id);
+    for (const [id, failed] of [...this.systemFailures]) {
+      if (here.has(id)) continue;
+      clearTimeout(failed.timer);
+      this.systemFailures.delete(id);
+    }
+    // One waiting to be tried again has its timer.
+    for (const id of here) {
+      if (!this.systemStates.has(id) && !this.systemFailures.get(id)?.timer) this.readSystemStore(id);
+    }
+  }
+
+  /**
+   * Reads an emulator's system store, one at a time with adding, removing, Capture and Stop, and
+   * adds Wirescry's current certificate if it should have it and doesn't (the emulator restarted,
+   * or the certificate was reset). A read asked for while one runs runs again after it.
+   */
+  private readSystemStore(id: string): void {
+    const store = this.systemStore;
+    if (!store || this.stopped || this.quitting) return;
+    if (this.systemReading.has(id)) {
+      this.systemReadAgain.add(id);
+      return;
+    }
+    const device = this.current.devices.find((d) => d.id === id && d.state === 'ready');
+    if (!device) return;
+    this.systemReading.add(id);
+    const serial = device.serial;
+    void this.capture!.exclusive(id, async () => {
+      const { cert } = this.options.capture!.certificate!();
+      const known = this.systemStates.get(id);
+      const state: SystemStoreState | 'no' =
+        known === 'no' || (known === undefined && !(await store.available(serial)))
+          ? 'no'
+          : await store.state(serial, cert);
+      // Gone, or another serial now (read under the old one): read again when it's back.
+      if (this.current.devices.find((d) => d.id === id && d.state === 'ready')?.serial !== serial)
+        return false;
+      this.systemStates.set(id, state);
+      const failed = this.systemFailures.get(id);
+      if (failed) {
+        clearTimeout(failed.timer);
+        this.systemFailures.delete(id);
+        if (failed.note !== undefined && this.notes.get(id) === failed.note) this.notes.delete(id);
+      }
+      if ((state === 'on' || state === 'old') && !this.systemRemoved.has(id)) this.systemWanted.add(id);
+      this.publishDevices();
+      return (state === 'off' || state === 'old') && this.systemWanted.has(id);
+    })
+      .then(
+        // After the read lets go: adding waits its turn too.
+        (addAgain) => (addAgain ? this.addToSystemStore(id, true) : undefined),
+        (error: unknown) => this.systemReadFailed(id, serial, error),
+      )
+      // Adding again found the device gone or changed: the next read sees to it.
+      .catch((error: unknown) =>
+        this.options.log?.(
+          `couldn't add the certificate to ${serial}'s system store again: ${String(error)}`,
+        ),
+      )
+      .finally(() => {
+        this.systemReading.delete(id);
+        if (this.systemReadAgain.delete(id)) this.readSystemStore(id);
+      });
+  }
+
+  /**
+   * A read failed (an emulator still booting, say): tried again, the user told only once it has
+   * failed a few times in a row, so a passing failure doesn't replace what the device's note says.
+   * Then tried again less often, until it reads or the device goes.
+   */
+  private systemReadFailed(id: string, serial: string, error: unknown): void {
+    if (this.stopped) return;
+    this.options.log?.(`couldn't read ${serial}'s system store: ${String(error)}`);
+    const failed = this.systemFailures.get(id) ?? { count: 0 };
+    failed.count += 1;
+    clearTimeout(failed.timer);
+    this.systemFailures.set(id, failed);
+    const wait = this.options.capture?.systemRetryMs ?? SYSTEM_RETRY_MS;
+    failed.timer = setTimeout(
+      () => {
+        failed.timer = undefined;
+        this.readSystemStore(id);
+      },
+      failed.count >= SYSTEM_READ_TRIES ? wait * SYSTEM_SLOW_RETRY : wait,
+    );
+    failed.timer.unref?.();
+    // After the timer's set: the device list this publishes doesn't read it again meanwhile.
+    if (failed.count >= SYSTEM_READ_TRIES) {
+      failed.note = (error as Error).message;
+      this.notes.set(id, failed.note);
+      this.publishDevices();
+    }
   }
 
   /** Ids of the devices connected and ready now. */
@@ -324,6 +466,7 @@ export class AndroidSetup {
           if (failedBefore) this.notes.delete(id);
           if (stopped) this.notes.set(id, stopped);
           if (stopped || changed || failedBefore) this.publishDevices();
+          if (this.systemWanted.has(id)) this.readSystemStore(id);
         },
         (error: unknown) => {
           const note = `${CHECK_FAILED} ${(error as Error).message}`;
@@ -459,6 +602,9 @@ export class AndroidSetup {
               sent: this.sent.has(id),
             },
           }
+        : {}),
+      ...(this.systemStates.has(id) && this.systemStates.get(id) !== 'no'
+        ? { systemStore: this.systemStates.get(id) as SystemStoreState }
         : {}),
       ...(record && this.refusals.of(id) ? { refused: this.refusals.of(id) } : {}),
       ...(this.busy.has(id) ? { busy: this.busy.get(id)!.at(-1) } : {}),
@@ -643,7 +789,86 @@ export class AndroidSetup {
   certificateChanged(): void {
     this.sent.clear();
     this.refusals.clearAll();
+    // Emulators with the old one in their system store get the new one.
+    for (const id of this.systemWanted)
+      if (this.systemStates.get(id) === 'on') this.systemStates.set(id, 'old');
     this.publishDevices();
+    // A read running now compared with the old one: it reads again after.
+    for (const id of new Set([...this.systemWanted, ...this.systemReading])) this.readSystemStore(id);
+  }
+
+  /**
+   * Adds Wirescry's certificate to an emulator's system store, so apps that trust only system
+   * certificates trust it too. Until the emulator restarts: Wirescry then adds it again while
+   * running. `again`: Wirescry is adding it back by itself, unless the user has taken it out since.
+   */
+  async addToSystemStore(id: string, again = false): Promise<void> {
+    const store = this.systemStoreOn(id);
+    const target = this.target(id, 'capture');
+    const removes = this.systemRemoves.get(id) ?? 0;
+    let added = false;
+    await this.act(id, 'system-store-add', () =>
+      this.capture!.exclusive(id, async () => {
+        if (again && (!this.systemWanted.has(id) || this.quitting || this.stopped)) return;
+        await store.add(target.serial, this.options.capture!.certificate!().cert);
+        added = true;
+        // Unless Remove was asked for meanwhile (it runs next, and it stays out).
+        if ((this.systemRemoves.get(id) ?? 0) === removes) {
+          this.systemRemoved.delete(id);
+          this.systemWanted.add(id);
+        }
+        // Read back against the certificate now: it may have been reset meanwhile.
+        const state = await store.state(target.serial, this.options.capture!.certificate!().cert);
+        this.systemStates.set(id, state);
+        // Refusals from before it was there aren't news any more.
+        if (state === 'on') this.refusals.clear(id);
+      }),
+    ).catch((error: unknown) => {
+      if (!again) throw error;
+      this.options.log?.(
+        `couldn't add the certificate to ${target.serial}'s system store again: ${String(error)}`,
+      );
+    });
+    // Reset while it went in: the new one next. Not after a failure, which would only fail again.
+    if (added && this.systemStates.get(id) === 'old' && this.systemWanted.has(id)) this.readSystemStore(id);
+  }
+
+  /**
+   * Takes Wirescry's certificate out of an emulator's system store. Apps already running keep
+   * trusting it until they restart; restarting the emulator clears it everywhere.
+   */
+  async removeFromSystemStore(id: string): Promise<void> {
+    const store = this.systemStoreOn(id);
+    const target = this.target(id, 'stop');
+    this.systemWanted.delete(id);
+    this.systemRemoved.add(id);
+    this.systemRemoves.set(id, (this.systemRemoves.get(id) ?? 0) + 1);
+    await this.act(id, 'system-store-remove', () =>
+      this.capture!.exclusive(id, async () => {
+        try {
+          await store.remove(target.serial);
+        } finally {
+          // What's there now, whether or not it all came out.
+          this.systemStates.set(
+            id,
+            await store
+              .state(target.serial, this.options.capture!.certificate!().cert)
+              .catch(() => this.systemStates.get(id)!),
+          );
+        }
+      }),
+    );
+  }
+
+  private systemStoreOn(id: string): SystemStore {
+    const state = this.systemStates.get(id);
+    if (!this.systemStore || state === undefined)
+      throw new Error('Wirescry hasn’t read this device’s system store yet.');
+    if (state === 'no')
+      throw new Error(
+        'Only an emulator that allows root (a Google APIs or AOSP image) has a system store Wirescry can change.',
+      );
+    return this.systemStore;
   }
 
   private certificatesOn(): DeviceCertificates {

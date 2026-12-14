@@ -1,7 +1,8 @@
 name: Android emulator
 
-# Capture end to end on real Android emulators (test/android-emulator.test.ts), through the
-# runner's own ADB server. Nightly, by hand, and on pull requests that touch Android code. Not a
+# Capture end to end on real Android emulators (test/android-emulator.test.ts), and Wirescry's
+# certificate in their system store (test/android-system-store-device.test.ts; Google APIs images
+# allow root), through the runner's own ADB server. Nightly, by hand, and on pull requests that touch Android code. Not a
 # required check: emulators take minutes to boot and can be flaky.
 on:
   schedule:
@@ -56,4 +57,4 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
-          script: WIRESCRY_ANDROID_DEVICE=emulator-5554 npx vitest run test/android-emulator.test.ts
+          script: WIRESCRY_ANDROID_DEVICE=emulator-5554 npx vitest run test/android-emulator.test.ts test/android-system-store-device.test.ts

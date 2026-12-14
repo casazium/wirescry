@@ -23,10 +23,13 @@ const connections = (n: number): string => (n === 1 ? '1 connection' : `${n} con
 function RefusedSummary({
   refused,
   trusted,
+  systemStore,
 }: {
   refused: RefusedConnections | undefined;
   /** Whether a browser on the device was seen to trust the certificate; undefined when unknown. */
   trusted: boolean | undefined;
+  /** Whether the certificate is in the emulator's system store (AndroidDevice.systemStore). */
+  systemStore?: AndroidDevice['systemStore'];
 }): React.JSX.Element | null {
   const hosts = refused?.hosts ?? [];
   const apps = hosts.filter((h) => !isAndroidSystemHost(h.host));
@@ -46,16 +49,19 @@ function RefusedSummary({
         <p>
           {connections(appCount)} refused Wirescry’s certificate
           {named.length > 0 ? `: ${named.join(', ')}${more > 0 ? `, and ${more} more` : ''}` : ''}.{' '}
-          {trusted === false
-            ? 'Install the certificate first (the steps above). Apps that still refuse it after that don’t trust certificates you install.'
-            : 'The apps making them don’t trust certificates you install.'}{' '}
+          {systemStore === 'on'
+            ? 'The apps making them refuse even the system store’s certificates, for example because they pin their own.'
+            : trusted === false
+              ? 'Install the certificate first (the steps above). Apps that still refuse it after that don’t trust certificates you install.'
+              : 'The apps making them don’t trust certificates you install.'}{' '}
           For your own app, see “Your own app” above.
         </p>
       )}
       {system > 0 && (
         <p className="muted">
-          {connections(system)} from Android’s own services refused it too. They never trust certificates you
-          install, so those services may not work while capturing.
+          {connections(system)} from Android’s own services refused it too
+          {systemStore === 'on' ? '' : '. They never trust certificates you install'}, so those services may
+          not work while capturing.
         </p>
       )}
     </div>
@@ -276,6 +282,84 @@ function CertificateSteps({
   );
 }
 
+/**
+ * An emulator that allows root: Wirescry's certificate in its system store, which apps trust
+ * without opting in (system-store.ts). Measured on Google APIs emulators, API 33, 36 and 37: an
+ * app targeting API 35 or 37 with no network security config, and Chrome, trusted it.
+ */
+function SystemStoreSteps({
+  device,
+  disabled,
+  run,
+}: {
+  device: AndroidDevice;
+  disabled: boolean;
+  run: (command: Command) => void;
+}): React.JSX.Element | null {
+  const id = device.id;
+  const state = device.systemStore;
+  if (!id || !state) return null;
+  const adding = device.busy === 'system-store-add';
+  const removing = device.busy === 'system-store-remove';
+  if (state === 'off') {
+    if (!device.capture) return null;
+    return (
+      <div className="device-system-store">
+        <div className="step-row">
+          <button
+            type="button"
+            className="secondary"
+            disabled={disabled}
+            onClick={() => run({ command: 'androidAddToSystemStore', deviceId: id })}
+          >
+            {adding ? 'Adding…' : 'Trust in all apps'}
+          </button>
+          <span className="muted">
+            This emulator allows root, so Wirescry can add its certificate to the system store, which all apps
+            trust, not just your own. Nothing to do on the emulator. It lasts until the emulator restarts, and
+            Wirescry adds it again when the emulator is back.
+          </span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="device-system-store">
+      <p role="status">
+        {state === 'on'
+          ? 'Wirescry’s certificate is in this emulator’s system store, so apps trust it without opting in. Apps that pin their own certificates still refuse it.'
+          : adding
+            ? 'Wirescry’s certificate has changed. Putting the new one in this emulator’s system store…'
+            : 'An older certificate of Wirescry’s is in this emulator’s system store.'}
+      </p>
+      <div className="step-row">
+        {state === 'old' && (
+          <button
+            type="button"
+            className="secondary"
+            disabled={disabled}
+            onClick={() => run({ command: 'androidAddToSystemStore', deviceId: id })}
+          >
+            Add the new one
+          </button>
+        )}
+        <button
+          type="button"
+          className="secondary"
+          disabled={disabled}
+          onClick={() => run({ command: 'androidRemoveFromSystemStore', deviceId: id })}
+        >
+          {removing ? 'Removing…' : 'Remove from system store'}
+        </button>
+        <span className="muted">
+          Apps already open keep trusting it until they restart. Restarting the emulator removes it
+          everywhere.
+        </span>
+      </div>
+    </div>
+  );
+}
+
 /** What to do about a device that isn't ready, in plain words. */
 function stateNote(device: AndroidDevice): string | undefined {
   switch (device.state) {
@@ -417,6 +501,7 @@ function DeviceActions({
             />{' '}
             {LOCAL_ACCESS}
           </label>
+          <SystemStoreSteps device={device} disabled={disabled} run={run} />
           <CertificateSteps
             device={device}
             certificate={certificate}
@@ -424,7 +509,11 @@ function DeviceActions({
             run={run}
             CopyButton={CopyButton}
           />
-          <RefusedSummary refused={device.refused} trusted={device.certificate?.trusted} />
+          <RefusedSummary
+            refused={device.refused}
+            trusted={device.certificate?.trusted}
+            systemStore={device.systemStore}
+          />
         </>
       ) : device.unsupported ? null : confirmWireless ? (
         <div className="callout warn" role="alert">
@@ -462,6 +551,7 @@ function DeviceActions({
           <span className="muted">Other apps on the device may stop working until you stop capturing.</span>
         </div>
       )}
+      {!device.capture && <SystemStoreSteps device={device} disabled={disabled} run={run} />}
       {(error ?? device.note) && (
         <p className={error ? 'note error' : 'muted'} role={error ? 'alert' : undefined}>
           {error ?? device.note}

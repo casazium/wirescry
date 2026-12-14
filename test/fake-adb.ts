@@ -197,6 +197,74 @@ export interface FakeDeviceState {
   stdinPackets?: number[];
   /** Called with each shell command as it arrives, before it's answered. */
   onCommand?: (command: string) => void;
+  /**
+   * An emulator that allows root (a Google APIs image): `su 0 sh` runs the script on its stdin.
+   * The fake tells Wirescry's scripts (system-store.ts) apart by what they do, and keeps what the
+   * system store shows. Without it, there's no su (exit 127), as on Google Play images.
+   */
+  systemStore?: FakeSystemStore;
+}
+
+export interface FakeSystemStore {
+  /** Whether Wirescry's folder is mounted over the store (zygote shows it). */
+  mounted: boolean;
+  /** The certificate in Wirescry's folder. */
+  cert?: string;
+  /** Adding fails with this as its error line. */
+  failAdd?: string;
+  /** The next this many reads of its state fail (exit 1). */
+  failStates?: number;
+  /** Awaited before each script is answered, with the script's kind: to hold one partway. */
+  before?: (kind: string) => Promise<void> | void;
+  /** Scripts run, in order: 'root', 'state', 'add' or 'remove'. */
+  runs: string[];
+}
+
+export const fakeSystemStore = (): FakeSystemStore => ({ mounted: false, runs: [] });
+
+/** Which of Wirescry's scripts this is. */
+function scriptKind(script: string): string {
+  if (script === 'id -u\n') return 'root';
+  if (script.includes('WIRESCRY_CERTIFICATE_END') && script.includes('mount --bind')) return 'add';
+  if (script.includes('umount $C')) return 'remove';
+  if (script.includes('echo "mounted yes"')) return 'state';
+  return 'unknown';
+}
+
+/** Answers `su 0 sh` with its script, as a Google APIs emulator does (measured, system-store.ts). */
+function suScript(device: FakeDeviceState, script: string): Buffer {
+  const store = device.systemStore;
+  if (!store) return shellPackets('', 127, '/system/bin/sh: su: inaccessible or not found\n');
+  if (script === 'id -u\n') {
+    store.runs.push('root');
+    return shellPackets('0\n');
+  }
+  const pem = /<<'WIRESCRY_CERTIFICATE_END'\n([\s\S]*?)\nWIRESCRY_CERTIFICATE_END\n/.exec(script);
+  if (pem && script.includes('mount --bind')) {
+    store.runs.push('add');
+    if (store.failAdd) return shellPackets(`error: ${store.failAdd}\n`);
+    const already = store.mounted;
+    store.mounted = true;
+    store.cert = `${pem[1]}\n`;
+    return shellPackets(`done mounted=${already ? 0 : 64} already=${already ? 64 : 0} failed=0\n`);
+  }
+  if (script.includes('umount $C')) {
+    store.runs.push('remove');
+    const was = store.mounted;
+    store.mounted = false;
+    return shellPackets(`done unmounted=${was ? 64 : 0} failed=0\n`);
+  }
+  if (script.includes('echo "mounted yes"')) {
+    store.runs.push('state');
+    if (store.failStates) {
+      store.failStates -= 1;
+      return shellPackets('', 1, 'su: busy\n');
+    }
+    return shellPackets(
+      `mounted ${store.mounted ? 'yes' : 'no'}\n${store.cert === undefined ? '' : `certificate\n${store.cert}`}`,
+    );
+  }
+  return shellPackets('', 2, 'sh: unknown script\n');
 }
 
 export function fakeDeviceState(serial = 'R58', props: Record<string, string> = {}): FakeDeviceState {
@@ -346,7 +414,15 @@ export async function startDeviceServer(
         const cat = /^cat (\S+)$/.exec(command);
         const rm = /^rm -f (\S+)$/.exec(command);
         const am = /^am start (.+)$/.exec(command);
-        if (tee) {
+        if (command === 'su 0 sh') {
+          socket.write('OKAY');
+          readStdin(socket, (input) => {
+            const script = input.toString('utf8');
+            void Promise.resolve(device.systemStore?.before?.(scriptKind(script))).then(() =>
+              socket.end(suScript(device, script).subarray(4)),
+            );
+          });
+        } else if (tee) {
           socket.write('OKAY');
           readStdin(socket, (input, packets) => {
             device.stdinPackets = packets;

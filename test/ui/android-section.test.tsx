@@ -871,3 +871,154 @@ describe('Android section: layout', () => {
     expect(details?.open).toBe(false);
   });
 });
+
+describe('Android section: the system store', () => {
+  const id = 'c'.repeat(32);
+  const certificate = {
+    commonName: 'Wirescry CA (1234abcd)',
+    spkiFingerprint: 'x',
+    sha256: 'AB:CD:EF',
+    validTo: '2030-01-01',
+    path: '/data/ca.pem',
+  };
+  const emulator = (extra: Partial<AndroidDevice> = {}): ProxyStatus => ({
+    ...withAndroid({
+      state: 'ready',
+      devices: [
+        {
+          serial: 'emulator-5554',
+          state: 'ready',
+          label: 'Root API 36',
+          emulator: true,
+          apiLevel: 36,
+          id,
+          certificate: { trusted: false, sent: false },
+          ...extra,
+        },
+      ],
+    }),
+    certificate,
+  });
+  const capture = { devicePort: 40000, hostPort: 8001, localAccess: false };
+  const add = () => screen.queryByRole('button', { name: 'Trust in all apps' });
+  const remove = () => screen.queryByRole('button', { name: 'Remove from system store' });
+
+  it('offers to trust it in all apps on an emulator that allows root, while capturing', async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    render(<AndroidSection status={emulator({ capture, systemStore: 'off' })} send={send} />);
+    expect(add()?.className).toBe('secondary');
+    expect(add()!.closest('.step-row')?.textContent).toMatch(/all apps trust.*until the emulator restarts/s);
+    fireEvent.click(add()!);
+    expect(send).toHaveBeenCalledWith({ command: 'androidAddToSystemStore', deviceId: id });
+    // Above the steps for installing it as a user certificate.
+    const steps = document.querySelector('.device-https')!;
+    expect(add()!.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('offers nothing where it can’t be changed, or before capturing', () => {
+    const { rerender } = render(<AndroidSection status={emulator({ capture })} send={vi.fn()} />);
+    expect(add()).toBeNull();
+    expect(document.querySelector('.device-system-store')).toBeNull();
+    rerender(<AndroidSection status={emulator({ systemStore: 'off' })} send={vi.fn()} />);
+    expect(add()).toBeNull();
+    expect(remove()).toBeNull();
+  });
+
+  it('says when it’s there, and offers to take it out, capturing or not', async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <AndroidSection status={emulator({ capture, systemStore: 'on' })} send={send} />,
+    );
+    expect(screen.getByText(/is in this emulator’s system store/).getAttribute('role')).toBe('status');
+    expect(add()).toBeNull();
+    expect(remove()!.closest('.step-row')?.textContent).toMatch(/keep trusting it until they restart/);
+    fireEvent.click(remove()!);
+    expect(send).toHaveBeenCalledWith({ command: 'androidRemoveFromSystemStore', deviceId: id });
+    rerender(<AndroidSection status={emulator({ systemStore: 'on' })} send={send} />);
+    expect(remove()).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
+  });
+
+  it('says when an older certificate is there, and offers the new one', () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <AndroidSection status={emulator({ capture, systemStore: 'old' })} send={send} />,
+    );
+    expect(screen.getByText(/An older certificate of Wirescry’s/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Add the new one' }));
+    expect(send).toHaveBeenCalledWith({ command: 'androidAddToSystemStore', deviceId: id });
+    rerender(
+      <AndroidSection
+        status={emulator({ capture, systemStore: 'old', busy: 'system-store-add' })}
+        send={send}
+      />,
+    );
+    expect(screen.getByText(/Putting the new one in/)).toBeTruthy();
+    // Adding, not removing: Remove keeps its name.
+    expect(screen.getByRole('button', { name: 'Remove from system store' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Removing…' })).toBeNull();
+  });
+
+  it('shows Adding… and can’t act while busy or disconnected', () => {
+    const { rerender } = render(
+      <AndroidSection
+        status={emulator({ capture, systemStore: 'off', busy: 'system-store-add' })}
+        send={vi.fn()}
+      />,
+    );
+    const adding = screen.getByRole('button', { name: 'Adding…' }) as HTMLButtonElement;
+    expect(adding.disabled).toBe(true);
+    rerender(
+      <AndroidSection status={emulator({ capture, systemStore: 'on' })} send={vi.fn()} connected={false} />,
+    );
+    expect((remove() as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows Removing… while it takes out an older certificate, not that it’s putting one in', () => {
+    render(
+      <AndroidSection
+        status={emulator({ capture, systemStore: 'old', busy: 'system-store-remove' })}
+        send={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Removing…' })).toBeTruthy();
+    expect(screen.queryByText(/Putting the new one in/)).toBeNull();
+    expect(screen.getByText(/An older certificate of Wirescry’s/)).toBeTruthy();
+  });
+
+  it('shows why adding failed', async () => {
+    const send = vi
+      .fn()
+      .mockRejectedValue(new Error('Couldn’t add the certificate to the system store: no nsenter.'));
+    render(<AndroidSection status={emulator({ capture, systemStore: 'off' })} send={send} />);
+    fireEvent.click(add()!);
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'Couldn’t add the certificate to the system store: no nsenter.',
+    );
+  });
+
+  it('words refusals for a certificate in the system store', () => {
+    render(
+      <AndroidSection
+        status={emulator({
+          capture,
+          systemStore: 'on',
+          certificate: { trusted: false, sent: false },
+          refused: {
+            count: 3,
+            hosts: [
+              { host: 'api.example.com', count: 2 },
+              { host: 'play.googleapis.com', count: 1 },
+            ],
+          },
+        })}
+        send={vi.fn()}
+      />,
+    );
+    const text = document.querySelector('.device-refused')!.textContent!;
+    expect(text).toContain('refuse even the system store’s certificates');
+    expect(text).not.toContain('Install the certificate first');
+    expect(text).toContain('from Android’s own services refused it too, so those services may not work');
+    expect(text).not.toContain('never trust certificates you install');
+  });
+});

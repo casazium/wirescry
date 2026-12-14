@@ -1923,6 +1923,14 @@ export async function startBackend(options: BackendOptions): Promise<RunningBack
         if (!android) throw new Error('Android setup is off.');
         await android.showInstalledCertificates(String(command.deviceId));
         return undefined;
+      case 'androidAddToSystemStore':
+        if (!android) throw new Error('Android setup is off.');
+        await android.addToSystemStore(String(command.deviceId));
+        return undefined;
+      case 'androidRemoveFromSystemStore':
+        if (!android) throw new Error('Android setup is off.');
+        await android.removeFromSystemStore(String(command.deviceId));
+        return undefined;
       case 'androidForget':
         if (!android) throw new Error('Android setup is off.');
         await android.forgetDevice(String(command.deviceId));
