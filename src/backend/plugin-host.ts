@@ -291,6 +291,7 @@ export class PluginHost {
             passThroughStep: (transforms) => this.options.passThroughStep(transforms),
             maxBufferedRequestBody: MOCKTTP_BUFFER_LIMIT,
             boundedBodies: true,
+            bodyReservations: true,
             emit: (event, data) => {
               if (this.isRunning(plugin)) this.options.emit(plugin.name, event, data);
             },

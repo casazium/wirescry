@@ -8,6 +8,7 @@
  * with a plugin, over HTTP/1.1 and HTTP/2.
  */
 import { createHash, randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
@@ -43,8 +44,15 @@ import { localhostCertificate, TOKEN, tunnelThroughProxy, UI_ORIGIN } from './he
 const require = createRequire(import.meta.url);
 const mockttpDir = path.dirname(path.dirname(require.resolve('mockttp')));
 
-type Bounded = { body: Buffer } | { tooLarge: true; prefix: Buffer[] };
-const { wirescryReadBounded } = require(path.join(mockttpDir, 'dist/util/request-utils.js')) as {
+type Bounded = { reserved: number } & (
+  { body: Buffer } | { tooLarge: true; overBudget?: true; prefix: Buffer[] }
+);
+type Budget = { reserve?: unknown; release?: unknown };
+const { wirescryReadBounded, wirescryReleaseWhenDone, wirescryCallHolding } = require(
+  path.join(mockttpDir, 'dist/util/request-utils.js'),
+) as {
+  wirescryReleaseWhenDone: (clientRes: unknown, release: unknown, bytes: number) => unknown;
+  wirescryCallHolding: <T>(state: unknown, call: () => T | Promise<T>) => Promise<T>;
   wirescryReadBounded: (
     serverRes: {
       body: PassThrough;
@@ -54,6 +62,7 @@ const { wirescryReadBounded } = require(path.join(mockttpDir, 'dist/util/request
     },
     method: string,
     limit: number | undefined,
+    budget?: Budget,
   ) => Promise<Bounded>;
 };
 
@@ -66,6 +75,8 @@ describe('The bounded callback bodies parts of the Mockttp patch', () => {
     ...[
       'bounded-body-state',
       'bounded-body-read',
+      'bounded-body-hold',
+      'bounded-body-hold-end',
       'bounded-body-flag',
       'bounded-body-keep',
       'bounded-body-prefix',
@@ -96,7 +107,9 @@ describe('The bounded callback bodies parts of the Mockttp patch', () => {
   it('leaves no unbounded read before beforeResponse', () => {
     const text = readFileSync(path.join(mockttpDir, TARGET), 'utf8');
     const callback = text.slice(text.indexOf('else if (this.beforeResponse) {'));
-    expect(callback.slice(0, callback.indexOf('this.beforeResponse({'))).not.toContain('streamToBuffer');
+    const call = callback.indexOf('async () => this.beforeResponse({');
+    expect(call).toBeGreaterThan(0);
+    expect(callback.slice(0, call)).not.toContain('streamToBuffer');
   });
 });
 
@@ -112,7 +125,7 @@ describe('wirescryReadBounded', () => {
     const read = wirescryReadBounded(res, 'GET', 10);
     res.body.write('01234');
     res.body.end('56789');
-    expect(await read).toEqual({ body: Buffer.from('0123456789') });
+    expect(await read).toEqual({ body: Buffer.from('0123456789'), reserved: 0 });
   });
 
   it('reads a whole body without a limit, however long', async () => {
@@ -125,7 +138,7 @@ describe('wirescryReadBounded', () => {
   it('is too large at once when Content-Length is over the limit, reading nothing', async () => {
     const res = response({ 'content-length': '11' });
     res.body.write('x');
-    expect(await wirescryReadBounded(res, 'GET', 10)).toEqual({ tooLarge: true, prefix: [] });
+    expect(await wirescryReadBounded(res, 'GET', 10)).toEqual({ tooLarge: true, prefix: [], reserved: 0 });
     // Nothing was taken from the stream.
     expect(res.body.read()?.toString()).toBe('x');
   });
@@ -153,6 +166,7 @@ describe('wirescryReadBounded', () => {
       expect(await wirescryReadBounded(response({ 'content-type': type }), 'GET', 1_000_000)).toEqual({
         tooLarge: true,
         prefix: [],
+        reserved: 0,
       });
     }
   });
@@ -162,7 +176,7 @@ describe('wirescryReadBounded', () => {
       const res = response({ 'content-type': type });
       const read = wirescryReadBounded(res, 'GET', 10);
       res.body.end('short');
-      expect(await read).toEqual({ body: Buffer.from('short') });
+      expect(await read).toEqual({ body: Buffer.from('short'), reserved: 0 });
     }
   });
 
@@ -175,6 +189,7 @@ describe('wirescryReadBounded', () => {
       expect(await wirescryReadBounded(response({ 'content-type': type }), 'GET', 1_000_000)).toEqual({
         tooLarge: true,
         prefix: [],
+        reserved: 0,
       });
     }
   });
@@ -184,11 +199,11 @@ describe('wirescryReadBounded', () => {
       const res = response();
       const read = wirescryReadBounded(res, 'GET', limit);
       res.body.write('x');
-      expect(await read).toEqual({ tooLarge: true, prefix: [Buffer.from('x')] });
+      expect(await read).toEqual({ tooLarge: true, prefix: [Buffer.from('x')], reserved: 0 });
       const empty = response();
       const none = wirescryReadBounded(empty, 'GET', limit);
       empty.body.end();
-      expect(await none).toEqual({ body: Buffer.alloc(0) });
+      expect(await none).toEqual({ body: Buffer.alloc(0), reserved: 0 });
     }
   });
 
@@ -197,7 +212,7 @@ describe('wirescryReadBounded', () => {
     ended.body.end();
     ended.body.resume();
     await new Promise((resolve) => ended.body.once('end', resolve));
-    expect(await wirescryReadBounded(ended, 'GET', 10)).toEqual({ body: Buffer.alloc(0) });
+    expect(await wirescryReadBounded(ended, 'GET', 10)).toEqual({ body: Buffer.alloc(0), reserved: 0 });
     const aborted = response();
     aborted.body.destroy();
     await new Promise((resolve) => setImmediate(resolve));
@@ -214,7 +229,7 @@ describe('wirescryReadBounded', () => {
       const res = response({ 'content-length': '5000000000' }, status);
       const read = wirescryReadBounded(res, method, 10);
       res.body.end();
-      expect(await read).toEqual({ body: Buffer.alloc(0) });
+      expect(await read).toEqual({ body: Buffer.alloc(0), reserved: 0 });
     }
   });
 
@@ -222,7 +237,7 @@ describe('wirescryReadBounded', () => {
     const res = response({ 'content-type': 'application/json', 'content-length': ' 4 ' });
     const read = wirescryReadBounded(res, 'GET', 4);
     res.body.end('{"a"');
-    expect(await read).toEqual({ body: Buffer.from('{"a"') });
+    expect(await read).toEqual({ body: Buffer.from('{"a"'), reserved: 0 });
   });
 
   it('rejects when the body fails before the limit', async () => {
@@ -230,6 +245,219 @@ describe('wirescryReadBounded', () => {
     const read = wirescryReadBounded(res, 'GET', 10);
     res.body.destroy(new Error('gone'));
     await expect(read).rejects.toThrow('gone');
+  });
+});
+
+describe('wirescryReadBounded with reservations', () => {
+  const response = (headers: Record<string, string> = {}, statusCode = 200) => ({
+    body: new PassThrough(),
+    statusCode,
+    headers,
+  });
+  /** A budget of `room` bytes, recording each call. */
+  const budget = (room: number) => {
+    const calls: string[] = [];
+    let held = 0;
+    return {
+      calls,
+      held: () => held,
+      reserve: (bytes: number) => {
+        calls.push(`reserve ${bytes}`);
+        if (held + bytes > room) return false;
+        held += bytes;
+        return true;
+      },
+      release: (bytes: number) => {
+        calls.push(`release ${bytes}`);
+        held -= bytes;
+      },
+    };
+  };
+
+  it('reserves a Content-Length once, before reading, and reports it held', async () => {
+    const b = budget(100);
+    const res = response({ 'content-length': '10' });
+    const read = wirescryReadBounded(res, 'GET', 10, b);
+    expect(b.calls).toEqual(['reserve 10']);
+    res.body.write('01234');
+    res.body.end('56789');
+    expect(await read).toEqual({ body: Buffer.from('0123456789'), reserved: 10 });
+    expect(b.calls).toEqual(['reserve 10']);
+  });
+
+  it('is too large, over budget, when a Content-Length is refused, reading nothing', async () => {
+    const b = budget(9);
+    const res = response({ 'content-length': '10' });
+    res.body.write('x');
+    expect(await wirescryReadBounded(res, 'GET', 10, b)).toEqual({
+      tooLarge: true,
+      overBudget: true,
+      prefix: [],
+      reserved: 0,
+    });
+    expect(res.body.read()?.toString()).toBe('x');
+    expect(b.held()).toBe(0);
+  });
+
+  it('reserves each chunk without a length, and stops when one is refused', async () => {
+    const b = budget(8);
+    const res = response();
+    const read = wirescryReadBounded(res, 'GET', 100, b);
+    res.body.write('0123');
+    await new Promise((resolve) => setImmediate(resolve));
+    res.body.write('4567');
+    await new Promise((resolve) => setImmediate(resolve));
+    res.body.write('89');
+    const result = await read;
+    expect(result).toEqual({
+      tooLarge: true,
+      overBudget: true,
+      prefix: [Buffer.from('0123'), Buffer.from('4567'), Buffer.from('89')],
+      reserved: 8,
+    });
+    expect(b.calls).toEqual(['reserve 4', 'reserve 4', 'reserve 2']);
+    expect(res.body.isPaused()).toBe(true);
+    expect(res.body.listenerCount('data')).toBe(0);
+  });
+
+  it('reserves only past a Content-Length when more arrives than it said', async () => {
+    const b = budget(100);
+    const res = response({ 'content-length': '4' });
+    const read = wirescryReadBounded(res, 'GET', 100, b);
+    res.body.end('012345');
+    expect(await read).toEqual({ body: Buffer.from('012345'), reserved: 6 });
+    expect(b.calls).toEqual(['reserve 4', 'reserve 2']);
+  });
+
+  it('counts a reserve that throws, or answers other than true, as refused', async () => {
+    for (const reserve of [
+      () => {
+        throw new Error('no');
+      },
+      () => 1,
+    ]) {
+      const res = response({ 'content-length': '3' });
+      expect(await wirescryReadBounded(res, 'GET', 10, { reserve, release: () => undefined })).toMatchObject({
+        overBudget: true,
+        reserved: 0,
+      });
+    }
+  });
+
+  it('uses the hooks only as a pair', async () => {
+    const b = budget(0);
+    for (const half of [{ reserve: b.reserve }, { release: b.release }]) {
+      const res = response({ 'content-length': '3' });
+      const read = wirescryReadBounded(res, 'GET', 10, half);
+      res.body.end('abc');
+      expect(await read).toEqual({ body: Buffer.from('abc'), reserved: 0 });
+    }
+    expect(b.calls).toEqual([]);
+  });
+
+  it('reserves the chunk that goes past the limit, refused or not, since it’s held', async () => {
+    for (const roomFor of [100, 3000]) {
+      const b = budget(roomFor);
+      const res = response();
+      const read = wirescryReadBounded(res, 'GET', 4096, b);
+      res.body.write(Buffer.alloc(3000));
+      await new Promise((resolve) => setImmediate(resolve));
+      res.body.write(Buffer.alloc(3000));
+      const result = await read;
+      expect(result).toMatchObject({ tooLarge: true });
+      expect('overBudget' in result).toBe(roomFor === 100);
+      expect(b.calls).toEqual(roomFor === 100 ? ['reserve 3000'] : ['reserve 3000', 'reserve 3000']);
+    }
+  });
+
+  it('gives back what it reserved when the read fails', async () => {
+    const b = budget(100);
+    const res = response({ 'content-length': '10' });
+    const read = wirescryReadBounded(res, 'GET', 10, b);
+    res.body.destroy(new Error('gone'));
+    await expect(read).rejects.toThrow('gone');
+    expect(b.calls).toEqual(['reserve 10', 'release 10']);
+    expect(b.held()).toBe(0);
+  });
+
+  it('asks nothing for a read with no limit, no body, a stream, or a length over the limit', async () => {
+    const b = budget(1_000_000);
+    const reads = [
+      [response({ 'content-length': '5' }), 'GET', undefined],
+      [response({ 'content-length': '5' }), 'HEAD', 10],
+      [response({ 'content-length': '5' }, 204), 'GET', 10],
+      [response({ 'content-type': 'text/event-stream' }), 'GET', 10],
+      [response({ 'content-length': '11' }), 'GET', 10],
+      [response({ 'content-length': '0' }), 'GET', 10],
+    ] as const;
+    for (const [res, method, limit] of reads) {
+      const read = wirescryReadBounded(res, method, limit, b);
+      res.body.end(method === 'GET' && limit === undefined ? '01234' : undefined);
+      expect((await read).reserved).toBe(0);
+    }
+    expect(b.calls).toEqual([]);
+  });
+
+  it('waits for the callback holding the body to settle, even after the client has gone', async () => {
+    const calls: number[] = [];
+    const client = Object.assign(new EventEmitter(), { closed: false });
+    const hold = wirescryReleaseWhenDone(client, (bytes: number) => calls.push(bytes), 9);
+    let finish!: (value: string) => void;
+    const call = wirescryCallHolding(hold, () => new Promise<string>((resolve) => (finish = resolve)));
+    client.emit('close');
+    expect(calls).toEqual([]);
+    finish('ok');
+    expect(await call).toBe('ok');
+    expect(calls).toEqual([9]);
+  });
+
+  it('waits for the callback when the client had gone before it was called', async () => {
+    const calls: number[] = [];
+    const hold = wirescryReleaseWhenDone({ closed: true }, (bytes: number) => calls.push(bytes), 5);
+    expect(calls).toEqual([]);
+    await wirescryCallHolding(hold, async () => {
+      expect(calls).toEqual([]);
+    });
+    expect(calls).toEqual([5]);
+  });
+
+  it('settles when the call fails, its arguments included, and releases at the close after', async () => {
+    const calls: number[] = [];
+    const later = Object.assign(new EventEmitter(), { closed: false });
+    const hold = wirescryReleaseWhenDone(later, (bytes: number) => calls.push(bytes), 4);
+    await expect(
+      wirescryCallHolding(hold, () => {
+        throw new Error('arguments failed');
+      }),
+    ).rejects.toThrow('arguments failed');
+    expect(calls).toEqual([]);
+    later.emit('close');
+    expect(calls).toEqual([4]);
+  });
+
+  it('releases once, after the callback, when the client’s response closes or already has', async () => {
+    const calls: number[] = [];
+    const release = (bytes: number) => calls.push(bytes);
+    const done = (hold: unknown) => wirescryCallHolding(hold, async () => undefined);
+    const open = Object.assign(new EventEmitter(), { closed: false });
+    const hold = wirescryReleaseWhenDone(open, release, 7);
+    await done(hold);
+    expect(calls).toEqual([]);
+    open.emit('close');
+    open.emit('close');
+    await done(hold);
+    expect(calls).toEqual([7]);
+    await done(wirescryReleaseWhenDone({ closed: true }, release, 3));
+    await done(wirescryReleaseWhenDone({ destroyed: true }, release, 1));
+    await done(
+      wirescryReleaseWhenDone({ closed: false, destroyed: false, stream: { closed: true } }, release, 2),
+    );
+    expect(calls).toEqual([7, 3, 1, 2]);
+    const unused = Object.assign(new EventEmitter(), { closed: false });
+    await done(wirescryReleaseWhenDone(unused, release, 0));
+    await done(wirescryReleaseWhenDone(unused, undefined, 5));
+    expect(unused.listenerCount('close')).toBe(0);
+    expect(calls).toEqual([7, 3, 1, 2]);
   });
 });
 
@@ -308,14 +536,22 @@ interface Seen {
 function boundedPlugin(options: {
   limit?: number;
   respond?: (res: mockttp.requestSteps.PassThroughResponse) => unknown;
+  budget?: { reserve: (bytes: number) => boolean; release: (bytes: number) => void };
 }) {
   const seen: Seen[] = [];
   const truncated: Array<{ path: string; truncated: boolean | undefined; bodySize: number }> = [];
-  const plugin: BackendPlugin & { host?: BackendPluginHost; seen: Seen[]; truncated: typeof truncated } = {
+  const overBudget: Array<boolean | undefined> = [];
+  const plugin: BackendPlugin & {
+    host?: BackendPluginHost;
+    seen: Seen[];
+    truncated: typeof truncated;
+    overBudget: typeof overBudget;
+  } = {
     name: 'bounded',
     apiVersion: PLUGIN_API_VERSION,
     seen,
     truncated,
+    overBudget,
     async start(host) {
       plugin.host = host;
       const beforeResponse = Object.assign(
@@ -324,9 +560,13 @@ function boundedPlugin(options: {
           req: mockttp.CompletedRequest,
         ) => {
           seen.push({ path: req.path, tooLarge: res.wirescryBodyTooLarge, bodySize: res.body.buffer.length });
+          overBudget.push(res.wirescryBodyOverBudget);
           return options.respond?.(res) as never;
         },
         options.limit === undefined ? {} : { wirescryMaxBody: options.limit },
+        options.budget
+          ? { wirescryReserve: options.budget.reserve, wirescryRelease: options.budget.release }
+          : {},
       ) satisfies BoundedBeforeResponse;
       await host.setProxyRules([
         {
@@ -448,10 +688,118 @@ describe('Bounded callback bodies through the backend', () => {
   };
   const url = (pathname: string) => `http://127.0.0.1:${upstreamPort}${pathname}`;
 
-  it('tells a plugin its host has bounded bodies', async () => {
+  it('tells a plugin its host has bounded bodies, with reservations', async () => {
     const plugin = boundedPlugin({ limit: LIMIT });
     await start(plugin);
     expect(plugin.host?.boundedBodies).toBe(true);
+    expect(plugin.host?.bodyReservations).toBe(true);
+  });
+
+  /** A budget of `room` bytes that records what it gave out. */
+  const room = (bytes: number) => {
+    const state = { held: 0, most: 0, asked: 0 };
+    return {
+      state,
+      reserve: (n: number) => {
+        state.asked += n;
+        if (state.held + n > bytes) return false;
+        state.held += n;
+        state.most = Math.max(state.most, state.held);
+        return true;
+      },
+      release: (n: number) => {
+        state.held -= n;
+      },
+    };
+  };
+
+  it('reserves what it reads for a callback, and gives it all back when the response is done', async () => {
+    const budget = room(1_000_000);
+    const plugin = boundedPlugin({ limit: 10_000, budget, respond: () => ({ body: 'REPLACED' }) });
+    const b = await start(plugin);
+    for (const pathname of ['/big-length', '/big-chunked']) {
+      const got = await viaProxy(b.proxyPort, url(pathname));
+      expect(got.body.toString()).toBe('REPLACED');
+      expect(budget.state.most).toBe(BIG.length);
+      await expect.poll(() => budget.state.held).toBe(0);
+      budget.state.most = 0;
+    }
+    expect(plugin.overBudget).toEqual([false, false]);
+  });
+
+  it('passes on a body whose reservation is refused as it came, telling the callback why', async () => {
+    const budget = room(BIG.length - 1);
+    const plugin = boundedPlugin({
+      limit: 10_000,
+      budget,
+      respond: (res) => ({ headers: { ...res.headers, 'x-edited': 'yes' }, body: 'REPLACED' }),
+    });
+    const b = await start(plugin);
+    for (const pathname of ['/big-length', '/big-chunked']) {
+      const got = await viaProxy(b.proxyPort, url(pathname));
+      expect(got.headers['x-edited']).toBe('yes');
+      expect(sha(got.body)).toBe(sha(BIG));
+      await expect.poll(() => budget.state.held).toBe(0);
+    }
+    expect(plugin.seen.map((s) => s.tooLarge)).toEqual([true, true]);
+    expect(plugin.overBudget).toEqual([true, true]);
+    // A body that fits is read, reserving its length.
+    budget.state.asked = 0;
+    const small = await viaProxy(b.proxyPort, url('/small'));
+    expect(small.body.toString()).toBe('REPLACED');
+    expect(budget.state.asked).toBe(11);
+  });
+
+  it('keeps a reservation while the callback holds the body, though the client has gone', async () => {
+    const budget = room(1_000_000);
+    let resume!: () => void;
+    let started!: () => void;
+    const begun = new Promise<void>((resolve) => (started = resolve));
+    const plugin = boundedPlugin({
+      limit: 10_000,
+      budget,
+      respond: () => {
+        started();
+        return new Promise<undefined>((resolve) => (resume = () => resolve(undefined)));
+      },
+    });
+    const b = await start(plugin);
+    const req = http.get({
+      host: '127.0.0.1',
+      port: b.proxyPort,
+      path: url('/big-length'),
+      headers: { host: `127.0.0.1:${upstreamPort}` },
+    });
+    req.on('error', () => undefined);
+    await begun;
+    req.destroy();
+    // Long enough for the proxy to see the client go.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(budget.state.held).toBe(BIG.length);
+    resume();
+    await expect.poll(() => budget.state.held).toBe(0);
+  });
+
+  it('gives back what it reserved when the client goes before the response is done', async () => {
+    const budget = room(1_000_000);
+    const plugin = boundedPlugin({ limit: 10_000, budget });
+    const b = await start(plugin);
+    await new Promise<void>((resolve, reject) => {
+      const req = http.get(url('/big-chunked'), {
+        host: '127.0.0.1',
+        port: b.proxyPort,
+        path: url('/big-chunked'),
+        headers: { host: `127.0.0.1:${upstreamPort}` },
+      });
+      req.on('response', (res) => {
+        res.once('data', () => {
+          req.destroy();
+          resolve();
+        });
+      });
+      req.on('error', (error) => (error.message.includes('socket hang up') ? resolve() : reject(error)));
+    });
+    await expect.poll(() => budget.state.held).toBe(0);
   });
 
   it('gives a callback a body within its limit whole, and lets it replace it', async () => {
@@ -627,5 +975,34 @@ describe('Bounded callback bodies through the backend', () => {
     }
     await expect.poll(() => plugin.seen.length, SLOW_CI).toBe(2);
     expect(plugin.seen.every((s) => s.tooLarge === true && s.bodySize === 0)).toBe(true);
+  });
+
+  it('gives back an HTTP/2 response’s reservation when its stream is done', async () => {
+    const budget = room(1_000_000);
+    const plugin = boundedPlugin({ limit: 10_000, budget, respond: () => ({ body: 'REPLACED' }) });
+    const b = await start(plugin);
+    const ca = await readFile(b.caCertPath, 'utf8');
+    const socket = await tunnelThroughProxy(b.proxyPort, `localhost:${tlsPort}`);
+    const secure = tls.connect({ socket, servername: 'localhost', ca, ALPNProtocols: ['h2'] });
+    socket.on('error', () => undefined);
+    secure.on('error', () => undefined);
+    const session = http2.connect(`https://localhost:${tlsPort}`, { createConnection: () => secure });
+    session.on('error', () => undefined);
+    try {
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = session.request({ ':path': '/big-chunked' });
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => resolve(Buffer.concat(chunks).toString()));
+        req.on('error', reject);
+        req.end();
+      });
+      expect(body).toBe('REPLACED');
+      expect(budget.state.most).toBe(BIG.length);
+      // Released while the session is still open: by the stream, not the connection.
+      await expect.poll(() => budget.state.held, SLOW_CI).toBe(0);
+    } finally {
+      session.close();
+    }
   });
 });
