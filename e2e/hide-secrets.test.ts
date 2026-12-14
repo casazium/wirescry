@@ -320,11 +320,16 @@ it('hides secrets in the real window, copies what it shows, and keeps the switch
   await checkEveryView('/events');
   await shot('2-on-events');
 
-  // Copy URL copies the masked URL; Copy as curl, the real request.
+  // Copy URL and Copy as curl copy what's shown; Copy as curl (with secrets), the real request.
   await open('/login?');
   await page.getByRole('button', { name: 'Copy URL' }).click();
   await expect.poll(clipboardText).toBe(`http://127.0.0.1:${upstreamPort}/login?access_token=[redacted]`);
-  await page.getByRole('button', { name: 'Copy as curl' }).click();
+  await page.getByRole('button', { name: 'Copy as curl', exact: true }).click();
+  await expect.poll(clipboardText).toContain('Bearer [redacted]');
+  expect(await clipboardText()).toContain('access_token=[redacted]');
+  expect(await clipboardText()).not.toContain(BEARER);
+  expect(await clipboardText()).not.toContain(ACCESS);
+  await page.getByRole('button', { name: 'Copy as curl (with secrets)' }).click();
   await expect.poll(clipboardText).toContain(BEARER);
   expect(await clipboardText()).toContain(ACCESS);
 
