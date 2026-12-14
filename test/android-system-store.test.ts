@@ -5,9 +5,11 @@
  * APIs emulators were measured to (system-store.ts). The scripts themselves run on real emulators
  * in android-system-store-device.test.ts.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { generateCACertificate, generateSPKIFingerprint } from 'mockttp';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ShellResult } from '../src/backend/android/adb-client';
@@ -39,6 +41,8 @@ function oneAnswer(result: ShellResult) {
   };
   return { store: new SystemStore({ io }), sent };
 }
+
+const run = promisify(execFile);
 
 describe('SystemStore', () => {
   it('can change the store only when su makes the shell user root', async () => {
@@ -145,6 +149,63 @@ function fakeListeners(): DeviceListeners {
     onPortChange: () => () => undefined,
   };
 }
+
+describe('Which mount is on top at the store (the script’s top(), run by this computer’s sh)', () => {
+  const C = '/system/etc/security/cacerts';
+  const line = (id: number, parent: number, root: string, at = C) =>
+    `${id} ${parent} 252:0 ${root} ${at} rw,relatime master:1 - ext4 /dev/block/dm-0 rw`;
+  const base = line(10, 1, '/', '/');
+  let dir: string;
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-top-'));
+  });
+  afterEach(async () => {
+    await rm(path.join(dir, 'mountinfo'), { force: true });
+  });
+  /** Runs top() on a namespace whose mount table has these lines (or none at all). */
+  const top = async (lines: string[] | undefined): Promise<string> => {
+    if (lines) await writeFile(path.join(dir, 'mountinfo'), `${[base, ...lines].join('\n')}\n`);
+    const script = `set -u\nC=${C}\n${scripts.top}if top ${dir}; then echo ours; else echo not; fi\necho went-on\n`;
+    const { stdout, stderr } = await run('/bin/sh', ['-c', script]);
+    expect(stdout).toMatch(/went-on\n$/);
+    // Nothing for a removal's error message to pick up.
+    expect(stderr).toBe('');
+    return stdout.split('\n')[0]!;
+  };
+  const ours = line(20, 10, '/local/tmp/wirescry-cacerts');
+  const other = (id: number, parent: number) => line(id, parent, '/local/tmp/other-cacerts');
+
+  it.skipIf(process.platform === 'win32')('is Wirescry’s alone, or on top of another tool’s', async () => {
+    expect(await top([ours])).toBe('ours');
+    expect(await top([line(20, 10, '/local/tmp/wirescry-cacerts//deleted')])).toBe('ours');
+    expect(await top([other(20, 10), line(30, 20, '/local/tmp/wirescry-cacerts')])).toBe('ours');
+    // Listed in any order.
+    expect(await top([line(30, 20, '/local/tmp/wirescry-cacerts'), other(20, 10)])).toBe('ours');
+    // Mounts elsewhere don't count.
+    expect(await top([ours, line(40, 10, '/local/tmp/other-cacerts', '/system/fonts')])).toBe('ours');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'isn’t when another tool’s is on top, in any order, or on top too',
+    async () => {
+      expect(await top([ours, other(30, 20)])).toBe('not');
+      expect(await top([other(30, 20), ours])).toBe('not');
+      // Android 9: a mount stacked on a spread one shows twice, so two have nothing on them.
+      const twice = [ours, line(21, 10, '/local/tmp/wirescry-cacerts'), other(30, 20)];
+      expect(await top(twice)).toBe('not');
+      expect(await top([...twice].reverse())).toBe('not');
+      expect(await top([other(20, 10)])).toBe('not');
+      expect(await top([])).toBe('not');
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'isn’t for a process that’s gone, and the script goes on',
+    async () => {
+      expect(await top(undefined)).toBe('not');
+    },
+  );
+});
 
 describe('The system store through Android setup', () => {
   let dir: string;

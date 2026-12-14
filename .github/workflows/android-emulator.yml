@@ -57,4 +57,5 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
-          script: WIRESCRY_ANDROID_DEVICE=emulator-5554 npx vitest run test/android-emulator.test.ts test/android-system-store-device.test.ts
+          # One file at a time: both use the one emulator, and the first reconnects it.
+          script: WIRESCRY_ANDROID_DEVICE=emulator-5554 npx vitest run --no-file-parallelism test/android-emulator.test.ts test/android-system-store-device.test.ts

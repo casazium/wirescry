@@ -12,7 +12,9 @@
  * Measured on Google APIs emulators, API 33, 36 and 37 (android-system-store-design.md):
  * - AOSP's su lets the shell user run `su 0 …` on these images, so adbd isn't restarted (adb root
  *   would, dropping the capture tunnel). Google Play images have no su: not offered there.
- * - toybox has nsenter, chcon (without --reference) and awk; the store's label is read with ls -Z.
+ * - toybox has chcon (without --reference); the store's label is read with ls -Z. nsenter only
+ *   from Android 10 or so (API 28 has none), and API 28's awk crashes on arrays and regexes: the
+ *   scripts use sed, grep and the shell's own read instead.
  * - On 36 and 37 each namespace needs its own mount; on 33 one in zygote's reaches the apps.
  * - An app already running sees the change at once. After removal it keeps trusting the
  *   certificate (cached) until it restarts.
@@ -46,6 +48,32 @@ const HASH = /^[0-9a-f]{8}$/;
 const END = 'WIRESCRY_CERTIFICATE_END';
 
 /**
+ * Whether the mounts on top at the store, in a namespace (a /proc/<pid> folder), are Wirescry's: of
+ * the mounts there, those nothing is mounted on (mountinfo's second field is the mount a mount is
+ * on). Line order isn't enough: on Android 13 mounts that spread from another namespace can be
+ * listed in any order, and on Android 9 one stacked on a spread mount shows twice. All of them
+ * must be Wirescry's. A process gone meanwhile has none.
+ */
+const TOP = `top() {
+  m=$(cat "$1/mountinfo" 2>/dev/null) || return 1
+  mounts=" "; under=" "; w=0; o=0
+  while read -r id parent dev root at rest; do
+    [ "$at" = "$C" ] || continue
+    mounts="$mounts$id:$root "; under="$under$parent "
+  done <<WIRESCRY_MOUNTS_END
+$m
+WIRESCRY_MOUNTS_END
+  set -f
+  for e in $mounts; do
+    case "$under" in *" \${e%%:*} "*) continue;; esac
+    case "\${e#*:}" in */wirescry-cacerts|*/wirescry-cacerts//deleted) w=1;; *) o=1;; esac
+  done
+  set +f
+  [ $w = 1 ] && [ $o = 0 ]
+}
+`;
+
+/**
  * Shared by every script: which store this Android reads, and whether a namespace (a
  * /proc/<pid> folder) shows Wirescry's folder there. A mount of a deleted folder counts, so
  * removal can take it away.
@@ -53,15 +81,11 @@ const END = 'WIRESCRY_CERTIFICATE_END';
 const COMMON = `set -u
 if [ -d /apex/com.android.conscrypt/cacerts ]; then C=/apex/com.android.conscrypt/cacerts; else C=/system/etc/security/cacerts; fi
 ours() { grep -q -E "^[0-9]+ [0-9]+ [0-9:]+ [^ ]*/wirescry-cacerts(//deleted)? $C " "$1/mountinfo" 2>/dev/null; }
-# Whether the mount on top there is Wirescry's: of the mounts there, the one no other is mounted
-# on (mountinfo's second field is the mount it's on). Line order isn't enough: on Android 13
-# mounts that spread from another namespace can be listed in any order.
-top() { awk -v c="$C" '$5 == c { root[$1] = $4; under[$2] = 1 } END { for (m in root) if (!(m in under)) print root[m] }' "$1/mountinfo" 2>/dev/null | grep -q -x -E '[^ ]*/wirescry-cacerts(//deleted)?'; }
-# A certificate's file name in the store, and nothing else (no path): what Wirescry reads back.
+${TOP}# A certificate's file name in the store, and nothing else (no path): what Wirescry reads back.
 named() { echo "$1" | grep -q -x -E '[0-9a-f]{8}[.][0-9]+'; }
-# One process in each mount namespace, init's first, as /proc/N:mnt:[id]. One ls for all of them:
-# a readlink each would take seconds on a busy emulator.
-spaces() { ls -l /proc/[0-9]*/ns/mnt 2>/dev/null | awk '$NF ~ /^mnt:/ && !s[$NF]++ { p = $(NF-2); sub("/ns/mnt$", "", p); print p ":" $NF }'; }
+# Every process with its mount namespace, init's first, as /proc/N:mnt:[id]. One ls for all of
+# them: a readlink each would take seconds on a busy emulator. The loops skip namespaces seen.
+spaces() { ls -l /proc/[0-9]*/ns/mnt 2>/dev/null | sed -n 's|^.* \\(/proc/[0-9]*\\)/ns/mnt -> \\(mnt:\\[[0-9]*\\]\\)$|\\1:\\2|p'; }
 I=$(readlink /proc/1/ns/mnt)
 Z=$(pidof zygote64 zygote | cut -d' ' -f1)
 [ -n "$Z" ] || { echo "error: no zygote"; exit 0; }
@@ -78,11 +102,12 @@ exit 0
 `;
 
 /**
- * Mounts over the store, in every namespace but init's that doesn't show it yet; in init's too
- * when zygote shares it (then the mount reaches the apps by itself).
+ * Mounts over the store in init's namespace first: where apps follow init's mounts (Android 9,
+ * and 13), that alone reaches them. Then in every namespace that doesn't show it yet, with nsenter
+ * (Android 14+ needs one in each).
  */
-const MOUNT = `m=0; a=0; f=0
-# Init's namespace first (on Android 13 zygote's follows it). A second pass for namespaces new
+const MOUNT = `m=0; a=0; f=0; n=0
+# Init's namespace first: zygote's and the apps' may follow it. A second pass for namespaces new
 # since: an app zygote forked during the first, before zygote had the mount, gets it then.
 seen=" "
 for pass in 1 2; do for e in $(spaces); do
@@ -91,14 +116,16 @@ for pass in 1 2; do for e in $(spaces); do
   seen="$seen$ns "
   if ours $d; then a=$((a+1)); continue; fi
   if [ "$ns" = "$I" ]; then
-    [ "$(readlink /proc/$Z/ns/mnt)" = "$I" ] || continue
     mount --bind ${FOLDER} $C 2>/dev/null && m=$((m+1)) || f=$((f+1))
-  else
-    command -v nsenter >/dev/null || { echo "error: no nsenter"; exit 0; }
+  elif command -v nsenter >/dev/null; then
     nsenter --mount=$d/ns/mnt -- mount --bind ${FOLDER} $C 2>/dev/null && m=$((m+1)) || f=$((f+1))
+  else
+    n=$((n+1))
   fi
 done; done
-if ours /proc/$Z; then echo "done mounted=$m already=$a failed=$f"; else echo "error: zygote doesn't show it (mounted $m, failed $f)"; fi
+if ours /proc/$Z; then echo "done mounted=$m already=$a failed=$f unreached=$n"
+elif [ $n -gt 0 ]; then echo "error: this Android has no nsenter, and its apps don't follow init's mounts"
+else echo "error: zygote doesn't show it (mounted $m, failed $f)"; fi
 `;
 
 /** Adds `pem`, named `hash`.N, replacing the certificate Wirescry added before, then mounts. */
@@ -152,7 +179,7 @@ for pass in 1 2; do for e in $(spaces); do
   while ours $d && [ $k -lt 8 ]; do
     k=$((k+1))
     top $d || { b=$((b+1)); break; }
-    if [ "$ns" = "$I" ]; then umount $C 2>/dev/null; else nsenter --mount=$d/ns/mnt -- umount $C 2>/dev/null; fi && u=$((u+1)) || { f=$((f+1)); break; }
+    if [ "$ns" = "$I" ]; then umount $C 2>/dev/null; elif command -v nsenter >/dev/null; then nsenter --mount=$d/ns/mnt -- umount $C 2>/dev/null; else false; fi && u=$((u+1)) || { f=$((f+1)); break; }
   done
 done; done
 if ! ours /proc/$Z; then echo "done unmounted=$u failed=$f"
@@ -219,4 +246,4 @@ export class SystemStore {
 }
 
 /** The scripts, for tests that run them in a real shell. */
-export const scripts = { state: STATE, remove: REMOVE, add: addScript };
+export const scripts = { state: STATE, remove: REMOVE, add: addScript, top: TOP };

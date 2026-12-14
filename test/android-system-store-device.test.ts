@@ -34,6 +34,27 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
   let storePath: string;
   let first: string;
   let second: string;
+  /** The store's SELinux label: system_security_cacerts_file from Android 10 or so, system_file before. */
+  let label: string;
+  /** Runs a command in zygote's mount namespace: with nsenter, or in init's where there's none (Android 9). */
+  const inZygote = async (z: string, command: string): Promise<string> =>
+    root(
+      `if command -v nsenter >/dev/null; then nsenter --mount=/proc/${z}/ns/mnt -- ${command}; else ${command}; fi\n`,
+    );
+  /** Another tool's own store over the store, in zygote's namespace, as a Magisk module might. */
+  const mountOther = async (z: string): Promise<void> => {
+    await root(
+      `mkdir -p /data/local/tmp/other-cacerts && cp ${storePath}/* /data/local/tmp/other-cacerts/ && touch /data/local/tmp/other-cacerts/other-marker && chcon -R ${label} /data/local/tmp/other-cacerts\n`,
+    );
+    await inZygote(z, `mount --bind /data/local/tmp/other-cacerts ${storePath}`);
+  };
+  /** Takes the other tool's store away again, every copy of it. */
+  const unmountOther = async (z: string): Promise<void> => {
+    for (let i = 0; i < 4; i++) {
+      if ((await root(`grep -c other-cacerts /proc/${z}/mountinfo || true\n`)) === '0') return;
+      await inZygote(z, `umount ${storePath}`);
+    }
+  };
 
   /** Whether a process's own view of the store has this file (/proc/<pid>/root is its namespace's /). */
   const seenBy = async (pid: string, file: string): Promise<boolean> =>
@@ -58,6 +79,8 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
       (await root('[ -d /apex/com.android.conscrypt/cacerts ] && echo yes || echo no\n')) === 'yes'
         ? '/apex/com.android.conscrypt/cacerts'
         : '/system/etc/security/cacerts';
+    label = (await root(`ls -dZ ${storePath}\n`)).split(' ')[0]!;
+    expect(label).toMatch(/^u:object_r:(system_security_cacerts_file|system_file):s0$/);
     first = (await generateCACertificate({ subject: { commonName: 'Wirescry test A' } })).cert;
     second = (await generateCACertificate({ subject: { commonName: 'Wirescry test B' } })).cert;
     await store.remove(SERIAL!);
@@ -87,7 +110,7 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
       // The store's own certificates are all still there, with the right owner, mode and label.
       expect(Number(await root(`ls /proc/${fresh}/root${storePath} | wc -l\n`))).toBe(original + 1);
       expect(await root(`ls -lZ /proc/${fresh}/root${storePath}/${file}\n`)).toMatch(
-        /^-rw-r--r-- \d+ root root u:object_r:system_security_cacerts_file:s0 /,
+        new RegExp(`^-rw-r--r-- \\d+ root root ${label} `),
       );
 
       await store.remove(SERIAL!);
@@ -136,14 +159,12 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
   it('leaves another tool’s mount over the store alone', { timeout: 60_000 }, async () => {
     // Another folder mounted over the store in zygote's namespace, as a Magisk module might.
     const z = await zygote();
-    await root(
-      `mkdir -p /data/local/tmp/other-cacerts && cp ${storePath}/* /data/local/tmp/other-cacerts/ && chcon -R u:object_r:system_security_cacerts_file:s0 /data/local/tmp/other-cacerts && nsenter --mount=/proc/${z}/ns/mnt -- mount --bind /data/local/tmp/other-cacerts ${storePath}\n`,
-    );
+    await mountOther(z);
     try {
       await store.remove(SERIAL!);
       expect(await root(`grep -c "other-cacerts" /proc/${z}/mountinfo\n`)).toBe('1');
     } finally {
-      await root(`nsenter --mount=/proc/${z}/ns/mnt -- umount ${storePath}\n`);
+      await unmountOther(z);
     }
   });
   it(
@@ -170,9 +191,7 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
     async () => {
       await store.add(SERIAL!, first);
       const z = await zygote();
-      await root(
-        `mkdir -p /data/local/tmp/other-cacerts && cp ${storePath}/* /data/local/tmp/other-cacerts/ && chcon -R u:object_r:system_security_cacerts_file:s0 /data/local/tmp/other-cacerts && nsenter --mount=/proc/${z}/ns/mnt -- mount --bind /data/local/tmp/other-cacerts ${storePath}\n`,
-      );
+      await mountOther(z);
       try {
         // On 36 and 37 Wirescry's stays under it, and Remove says why. On 33 zygote follows init's
         // namespace, so Wirescry's goes from under it there, and the other stays on its own.
@@ -183,14 +202,16 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
             return false;
           },
         );
-        expect(await root(`grep -c "other-cacerts" /proc/${z}/mountinfo\n`)).toBe('1');
-        expect(await root(`grep -c "wirescry-cacerts" /proc/${z}/mountinfo || true\n`)).toBe(
-          removed ? '0' : '1',
-        );
+        // Counted, not exact: on Android 9 a mount stacked on a propagated one shows twice.
+        const count = async (name: string) =>
+          Number(await root(`grep -c "${name}" /proc/${z}/mountinfo || true\n`));
+        expect(await count('other-cacerts')).toBeGreaterThan(0);
+        if (removed) expect(await count('wirescry-cacerts')).toBe(0);
+        else expect(await count('wirescry-cacerts')).toBeGreaterThan(0);
         // The other tool's store is what zygote, and so new apps, see.
-        expect(Number(await root(`ls /proc/${z}/root${storePath} | wc -l\n`))).toBeGreaterThan(50);
+        expect(await root(`ls /proc/${z}/root${storePath}/other-marker\n`)).toMatch(/other-marker$/);
       } finally {
-        await root(`nsenter --mount=/proc/${z}/ns/mnt -- umount ${storePath}\n`);
+        await unmountOther(z);
       }
       await store.remove(SERIAL!);
       expect(await store.state(SERIAL!, first)).toBe('off');
