@@ -119,7 +119,7 @@ export function maskUrl(url: string, known: readonly KnownValues[]): string {
 }
 
 /** A short field no rule reads (a host, a method): known values only. */
-function maskField(text: string, known: readonly KnownValues[]): string {
+export function maskField(text: string, known: readonly KnownValues[]): string {
   try {
     return applySpans(text, anywhereSpans(text, known));
   } catch {

@@ -407,7 +407,16 @@ export function App(): React.JSX.Element {
             enabled: false,
           }
         : { id: 'copy-url', label: 'Copy URL' },
-      ...(exchange.websocket || stale ? [] : [{ id: 'copy-curl', label: 'Copy as curl' }]),
+      ...(exchange.websocket || stale
+        ? []
+        : hideSecrets
+          ? [
+              unchecked
+                ? { id: 'copy-curl', label: 'Copy as curl (checking for secrets…)', enabled: false }
+                : { id: 'copy-curl', label: 'Copy as curl' },
+              { id: 'copy-curl-real', label: 'Copy as curl (with secrets)' },
+            ]
+          : [{ id: 'copy-curl', label: 'Copy as curl' }]),
       ...(actions.length > 0 ? [{ separator: true as const }] : []),
       // Within what a menu accepts: short labels, and at most 40 items.
       ...actions.slice(0, 30).map((a) => ({ id: a.key, label: a.label.slice(0, 100) })),
@@ -420,11 +429,16 @@ export function App(): React.JSX.Element {
       return;
     }
     try {
-      // What's shown: masked while Hide Secrets is on. Copy as curl repeats the real request.
+      // What's shown: masked while Hide Secrets is on, except Copy as curl (with secrets), which
+      // copies the real request.
       if (chosen === 'copy-url' && !unchecked)
         await navigator.clipboard.writeText(hideSecrets ? maskSummary(exchange, masking).url : exchange.url);
-      else if (chosen === 'copy-curl')
-        await navigator.clipboard.writeText(await fetchCurlCommand(exchange, send));
+      else if (chosen === 'copy-curl' && !unchecked)
+        await navigator.clipboard.writeText(
+          (await fetchCurlCommand(exchange, send, hideSecrets ? masking : undefined)).command,
+        );
+      else if (chosen === 'copy-curl-real')
+        await navigator.clipboard.writeText((await fetchCurlCommand(exchange, send)).command);
       else actions.find((a) => a.key === chosen)?.run();
     } catch (error) {
       setMessage(`Couldn't copy: ${(error as Error).message}`);
@@ -1078,7 +1092,7 @@ export function App(): React.JSX.Element {
               selectedId={selectedId}
               onSelect={setSelectedId}
               onKeyDown={onListKey}
-              // The row as captured, not as shown: its actions and Copy as curl use real values.
+              // The row as captured, not as shown: its actions use real values.
               onContextMenu={(exchange) => void showRowMenu(exchange)}
               empty={
                 !connected ? null : allExchanges.length === 0 ? (

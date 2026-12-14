@@ -214,7 +214,7 @@ export function DetailPane({
   // Its own values first, built once per detail: hidden even when the session's set is full.
   const own = useMemo(() => (hideSecrets && detail ? ownValues(detail) : undefined), [hideSecrets, detail]);
   const known = useMemo(() => (own ? [own, masking.known] : [masking.known]), [own, masking]);
-  // What's shown: masked while Hide Secrets is on. Copy as curl and actions use the real summary.
+  // What's shown: masked while Hide Secrets is on. Actions use the real summary.
   const shown = useMemo(
     () => (!hideSecrets ? summary : stale ? staleSummary(summary) : maskSummaryWith(summary, masking, own)),
     [hideSecrets, stale, summary, masking, own],
@@ -312,11 +312,17 @@ export function DetailPane({
     setTimeout(() => setCopied(undefined), 1500);
   };
 
-  // Real values, whatever's shown: it repeats the request. Fetched afresh, as the body shown may be masked.
-  const copyCurl = async (): Promise<void> => {
+  /** Copy as curl: secrets hidden while Hide Secrets is on, unless `real`. */
+  const copyCurl = async (real = false): Promise<void> => {
     if (!detail) return;
+    // Fetched afresh, as the body shown may be masked. Masked only while it can be checked (the
+    // button is disabled until then).
+    const masked = hideSecrets && !real;
     try {
-      await copy('curl', await fetchCurlCommand(summary, send));
+      const curl = await fetchCurlCommand(summary, send, masked ? masking : undefined);
+      const label =
+        real && hideSecrets ? 'curl with secrets' : curl.bodyLeftOut ? 'curl (body hidden)' : 'curl';
+      await copy(label, curl.command);
     } catch {
       setCopied('Copy failed');
       setTimeout(() => setCopied(undefined), 1500);
@@ -456,8 +462,38 @@ export function DetailPane({
           Copy URL
         </button>
         {!summary.websocket && (
-          <button type="button" className="secondary" onClick={() => void copyCurl()} disabled={!detail}>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => void copyCurl()}
+            // A row from before a restart: the new proxy doesn't have its request.
+            disabled={!detail || stale || (hideSecrets && withheld !== undefined)}
+            title={
+              stale
+                ? 'The proxy restarted: its request is gone'
+                : !hideSecrets
+                  ? undefined
+                  : withheld === STALE
+                    ? 'Can’t be checked for secrets: the proxy restarted'
+                    : withheld
+                      ? `${CHECKING_LABEL}…`
+                      : 'Secrets hidden, as shown'
+            }
+          >
             Copy as curl
+          </button>
+        )}
+        {!summary.websocket && hideSecrets && (
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => void copyCurl(true)}
+            disabled={!detail || stale}
+            title={
+              stale ? 'The proxy restarted: its request is gone' : 'The request as sent, secrets and all'
+            }
+          >
+            Copy as curl (with secrets)
           </button>
         )}
         {actions.map((action) => (

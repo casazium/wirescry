@@ -518,7 +518,7 @@ describe('Hide Secrets: the window shows none', () => {
     expect(screen.getByText('failed: password=[redacted]')).toBeTruthy();
   });
 
-  it('copies what’s shown: the URL and a body masked; Copy as curl real', async () => {
+  it('copies what’s shown: the URL, a body and curl masked; curl with secrets real', async () => {
     await started();
     await toggle();
     await select(0);
@@ -529,23 +529,115 @@ describe('Hide Secrets: the window shows none', () => {
       await act(async () => void fireEvent.click(button));
       expect(leaked(copied())).toEqual([]);
     }
+    commands.length = 0;
+    await click('Copy as curl');
+    await settle();
+    expect(leaked(copied())).toEqual([]);
+    expect(copied()).toBe(
+      [
+        'curl',
+        `'https://api.test/login?access_token=[redacted]'`,
+        `-H 'authorization: Bearer [redacted]'`,
+        `-H 'cookie: sid=[redacted]'`,
+        `-H 'content-type: application/json'`,
+        `--data-raw '{"password":"[redacted]"}'`,
+      ].join(' \\\n  '),
+    );
+    expect(screen.getByText('Copied curl')).toBeTruthy();
+    // The body as the backend masks it.
+    expect(commands).toContainEqual(
+      expect.objectContaining({ command: 'getBody', side: 'request', mask: true }),
+    );
+    commands.length = 0;
+    await click('Copy as curl (with secrets)');
+    await settle();
+    expect(copied()).toContain(BEARER);
+    expect(copied()).toContain(PASSWORD);
+    expect(copied()).toContain(ACCESS);
+    expect(copied()).toContain(COOKIE);
+    expect(screen.getByText('Copied curl with secrets')).toBeTruthy();
+    expect(commands.filter((c) => c.command === 'getBody')).toEqual([
+      expect.not.objectContaining({ mask: true }),
+    ]);
+  });
+
+  it('offers only one Copy as curl, the real request, while it’s off', async () => {
+    await started();
+    await select(0);
+    await settle();
+    expect(screen.queryByRole('button', { name: 'Copy as curl (with secrets)' })).toBeNull();
+    commands.length = 0;
     await click('Copy as curl');
     await settle();
     expect(copied()).toContain(BEARER);
     expect(copied()).toContain(PASSWORD);
     expect(copied()).toContain(ACCESS);
-  });
-
-  it('copies the masked URL from a row’s menu, and real curl', async () => {
-    await started();
-    await toggle();
-    bridge.showMenu.mockResolvedValueOnce('copy-url');
-    await act(async () => void fireEvent.contextMenu(rows()[0]!));
-    expect(copied()).toBe('https://api.test/login?access_token=[redacted]');
+    expect(commands.filter((c) => c.command === 'getBody')).toEqual([
+      expect.not.objectContaining({ mask: true }),
+    ]);
     bridge.showMenu.mockResolvedValueOnce('copy-curl');
     await act(async () => void fireEvent.contextMenu(rows()[0]!));
     await settle();
+    // Before the rules' actions: Copy URL and the one Copy as curl.
+    expect(bridge.showMenu.mock.calls.at(-1)![0].slice(0, 3)).toEqual([
+      { id: 'copy-url', label: 'Copy URL' },
+      { id: 'copy-curl', label: 'Copy as curl' },
+      { separator: true },
+    ]);
     expect(copied()).toContain(ACCESS);
+  });
+
+  it('copies the masked URL and curl from a row’s menu, and curl with secrets', async () => {
+    await started();
+    await toggle();
+    await settle();
+    bridge.showMenu.mockResolvedValueOnce('copy-url');
+    await act(async () => void fireEvent.contextMenu(rows()[0]!));
+    expect(copied()).toBe('https://api.test/login?access_token=[redacted]');
+    expect(bridge.showMenu.mock.calls.at(-1)![0].slice(0, 3)).toEqual([
+      { id: 'copy-url', label: 'Copy URL' },
+      { id: 'copy-curl', label: 'Copy as curl' },
+      { id: 'copy-curl-real', label: 'Copy as curl (with secrets)' },
+    ]);
+    bridge.showMenu.mockResolvedValueOnce('copy-curl');
+    await act(async () => void fireEvent.contextMenu(rows()[0]!));
+    await settle();
+    expect(leaked(copied())).toEqual([]);
+    expect(copied()).toContain(`--data-raw '{"password":"[redacted]"}'`);
+    bridge.showMenu.mockResolvedValueOnce('copy-curl-real');
+    await act(async () => void fireEvent.contextMenu(rows()[0]!));
+    await settle();
+    expect(copied()).toContain(ACCESS);
+    expect(copied()).toContain(BEARER);
+    expect(copied()).toContain(PASSWORD);
+  });
+
+  it('copies curl with the body hidden when the backend hid it, or didn’t mask it', async () => {
+    const answer = fake.answer!;
+    let reply: (command: Record<string, unknown>) => unknown = () => ({
+      base64: '',
+      size: 30,
+      contentType: 'application/json',
+      truncated: false,
+      masked: { hidden: 'Couldn’t check this body for secrets.' },
+    });
+    fake.answer = (command) =>
+      command.command === 'getBody' && command.side === 'request' ? reply(command) : answer(command);
+    await started();
+    await toggle();
+    await select(0);
+    await settle();
+    await click('Copy as curl');
+    await settle();
+    expect(leaked(copied())).toEqual([]);
+    expect(copied()).toMatch(/--data-raw '\[redacted\]'$/);
+    expect(screen.getByText('Copied curl (body hidden)')).toBeTruthy();
+    // An answer with no masking is taken as one that wasn't checked.
+    reply = (command) => realBody(command.side as string);
+    await click('Copy as curl');
+    await settle();
+    expect(leaked(copied())).toEqual([]);
+    expect(copied()).toMatch(/--data-raw '\[redacted\]'$/);
   });
 
   it('names a saved body from the masked URL', async () => {
@@ -744,7 +836,26 @@ describe('Hide Secrets: values known from elsewhere', () => {
       label: 'Copy URL (checking for secrets…)',
       enabled: false,
     });
+    // And Copy as curl the same way; the real request can still be copied.
+    expect(bridge.showMenu.mock.calls.at(-1)![0].slice(1, 3)).toEqual([
+      { id: 'copy-curl', label: 'Copy as curl (checking for secrets…)', enabled: false },
+      { id: 'copy-curl-real', label: 'Copy as curl (with secrets)' },
+    ]);
+    bridge.showMenu.mockResolvedValueOnce('copy-curl');
+    await act(async () => void fireEvent.contextMenu(rows()[0]!));
+    await settle();
     expect(clipboard).not.toHaveBeenCalled();
+    // The menu selected the row, so its detail is open.
+    const curl = screen.getByRole('button', { name: 'Copy as curl' }) as HTMLButtonElement;
+    expect(curl.disabled).toBe(true);
+    expect(curl.title).toBe('Checking for secrets…');
+    await act(async () => void fireEvent.click(curl));
+    await settle();
+    expect(clipboard).not.toHaveBeenCalled();
+    await click('Copy as curl (with secrets)');
+    await settle();
+    expect(copied()).toContain(LEARNED);
+    clipboard.mockClear();
     await act(async () => release());
     await settle();
     expect(pathCells()[0]).toContain('/u/[redacted]/profile');
@@ -878,5 +989,12 @@ describe('Hide Secrets: values known from elsewhere', () => {
     await act(async () => void fireEvent.contextMenu(rows()[0]!));
     expect(bridge.showMenu.mock.calls.at(-1)![0][0]).toMatchObject({ id: 'copy-url', enabled: false });
     expect(clipboard).not.toHaveBeenCalled();
+    // Nothing to fetch a request from: no curl at all.
+    expect(bridge.showMenu.mock.calls.at(-1)![0].map((c: { id?: string }) => c.id)).not.toContain(
+      'copy-curl',
+    );
+    expect(bridge.showMenu.mock.calls.at(-1)![0].map((c: { id?: string }) => c.id)).not.toContain(
+      'copy-curl-real',
+    );
   });
 });

@@ -83,6 +83,7 @@ Launched as 0.1.1 on November 1, 2026.
 - Redaction of secrets (free). **Shipped** in 0.1.39:
   - Export HAR redacts secrets by default (headers, cookies, URLs, and bodies best effort), with a notice of what was redacted; Export HAR Without Redaction writes everything
   - View → Hide Secrets masks the list, details, bodies (Hex too), WebSocket messages and Server-Sent Events on screen; Copy copies what's shown
+  - while it's on, Copy as curl hides secrets too, and Copy as curl (with secrets) copies the request as sent (unreleased)
   - one set of rules, plus values seen in any request's URL or headers, for export, the screen and MCP
 
 ### AI agents

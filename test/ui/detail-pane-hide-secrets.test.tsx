@@ -268,3 +268,28 @@ describe('DetailPane with known values', () => {
     expect(document.querySelector('.decoded')?.textContent).toContain('00 01 02');
   });
 });
+
+describe('Copy as curl for a row from before a restart', () => {
+  const plain = summary('c', { path: '/c', url: 'https://api.test/c', responseSize: undefined });
+  const send = vi.fn(async (command: { command: string }) =>
+    command.command === 'getExchange' ? { ...detail(plain, 'c'), requestBody: undefined } : null,
+  );
+  const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+
+  for (const hidden of [false, true]) {
+    it(`is disabled once the proxy restarted, though its details were loaded (switch ${hidden ? 'on' : 'off'})`, async () => {
+      const view = render(pane(hidden, { summary: plain, send }));
+      await settle();
+      expect(button('Copy as curl').disabled).toBe(false);
+      if (hidden) expect(button('Copy as curl (with secrets)').disabled).toBe(false);
+      view.rerender(pane(hidden, { summary: plain, send, stale: true }));
+      await settle();
+      expect(button('Copy as curl').disabled).toBe(true);
+      expect(button('Copy as curl').title).toBe('The proxy restarted: its request is gone');
+      if (hidden) {
+        expect(button('Copy as curl (with secrets)').disabled).toBe(true);
+        expect(button('Copy as curl (with secrets)').title).toBe('The proxy restarted: its request is gone');
+      } else expect(screen.queryByRole('button', { name: 'Copy as curl (with secrets)' })).toBeNull();
+    });
+  }
+});
