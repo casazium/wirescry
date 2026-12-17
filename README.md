@@ -2,7 +2,9 @@
 
 A desktop tool for seeing, debugging and rewriting HTTP traffic. Built with Electron, TypeScript and React, with [Mockttp](https://github.com/httptoolkit/mockttp) as the proxy engine.
 
-For using Wirescry, see the [documentation](https://docs.casazium.com/docs/wirescry/intro). This README is for building and working on it. [FEATURES.md](FEATURES.md) has the plan.
+**To use Wirescry,** [download it](https://github.com/casazium/wirescry-releases/releases/latest) for macOS, Windows or Linux (free, no account), and see the [documentation](https://docs.casazium.com/docs/wirescry/intro) to get started. [casazium.com/wirescry](https://casazium.com/wirescry) has an overview and Wirescry Pro.
+
+The rest of this README is for building and working on it. [FEATURES.md](FEATURES.md) has the plan.
 
 ## Requirements
 
