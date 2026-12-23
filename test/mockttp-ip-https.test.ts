@@ -412,8 +412,13 @@ describe("Mockttp's certificates, as patched", () => {
     expect(await altNames('::1')).toBe('IP Address:0:0:0:0:0:0:0:1');
   });
 
-  it('leaves an IPv6 address with a dotted tail as a DNS name, which the library would encode wrong', async () => {
-    expect(await altNames('::ffff:127.0.0.1')).toBe('DNS:::ffff:127.0.0.1');
+  it('puts an IPv6 address with a dotted tail in right, which the library alone encodes wrong', async () => {
+    expect(await altNames('::ffff:127.0.0.1')).toBe('IP Address:0:0:0:0:0:FFFF:7F00:1');
+    // As a strict client checks it.
+    const { X509Certificate } = await import('node:crypto');
+    const cert = new X509Certificate((await authority.generateCertificate('::ffff:127.0.0.1')).cert);
+    expect(cert.checkIP('::ffff:127.0.0.1')).toBeTruthy();
+    expect(cert.checkIP('::ffff:127.0.0.2')).toBeUndefined();
   });
 
   it('puts a host name in as a DNS name, as before', async () => {

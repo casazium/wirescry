@@ -48,7 +48,6 @@ const { wirescryFlushHeadersAsSent } = require(path.join(mockttpDir, 'dist/util/
 describe('The early heads as latin1 parts of the Mockttp patch', () => {
   const parts = [
     { target: UTILS_TARGET, edits: UTILS_EDITS, name: 'flush-as-sent-helper' },
-    { target: TARGET, edits: EDITS, name: 'flush-as-sent-trailers' },
     { target: TARGET, edits: EDITS, name: 'flush-as-sent-stream' },
     { target: TARGET, edits: EDITS, name: 'flush-as-sent-passthrough' },
     { target: EXCHANGE_TARGET, edits: EXCHANGE_EDITS, name: 'flush-as-sent-upstream' },

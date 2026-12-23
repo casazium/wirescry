@@ -58,3 +58,64 @@ describe("the path Mockttp gives with a refused request's URL", () => {
     expect(empty).toMatchObject({ url: 'http://x.test/', path: '' });
   });
 });
+
+// Before Mockttp 4.8.0, a refused WebSocket request's socket had no error listener while Mockttp
+// wrote its 400, so a client that reset the connection then was an uncaught error (EPIPE or
+// ECONNRESET), which stops Wirescry's backend. Vitest fails this file on an uncaught error.
+describe('a WebSocket request Mockttp refuses, whose client resets the connection', () => {
+  let server: Mockttp;
+
+  beforeAll(async () => {
+    server = getLocal();
+    await startUpstreamOnPickedPort(server);
+    await server.forAnyWebSocket().thenEcho();
+    await server.forAnyRequest().thenReply(200, 'still here');
+  });
+
+  afterAll(async () => {
+    await server?.stop();
+  });
+
+  const upgrade = (host: string) =>
+    `GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+    'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
+
+  const connect = async (): Promise<net.Socket> => {
+    const socket = net.connect(server.port, '127.0.0.1');
+    socket.on('error', () => undefined);
+    await new Promise((resolve) => socket.once('connect', resolve));
+    return socket;
+  };
+
+  it('is not an uncaught error, whenever the reset comes', async () => {
+    let refused = 0;
+    await server.on('client-error', () => void refused++);
+    for (let i = 0; i < 40; i++) {
+      const socket = await connect();
+      const closed = new Promise((resolve) => socket.once('close', resolve));
+      socket.write(upgrade('x.test:abc'));
+      if (i % 4 > 0) await new Promise((resolve) => setTimeout(resolve, (i % 4) - 1));
+      socket.resetAndDestroy();
+      await closed;
+    }
+    // Some were read and refused, not all reset before Mockttp saw them.
+    await expect.poll(() => refused).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await (await fetch(`http://127.0.0.1:${server.port}/`)).text()).toBe('still here');
+  });
+
+  it('still gets its 400 when the client waits for it, and a good one is still accepted', async () => {
+    const answer = async (host: string): Promise<string> => {
+      const socket = await connect();
+      try {
+        const first = new Promise<string>((resolve) => socket.once('data', (d) => resolve(String(d))));
+        socket.write(upgrade(host));
+        return await first;
+      } finally {
+        socket.destroy();
+      }
+    };
+    expect(await answer('x.test:abc')).toMatch(/^HTTP\/1\.1 400 /);
+    expect(await answer('x.test')).toMatch(/^HTTP\/1\.1 101 /);
+  });
+});

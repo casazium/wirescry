@@ -1,16 +1,7 @@
 #!/usr/bin/env node
 // Patches Mockttp after install, until the fix is in a Mockttp release.
 //
-// The bug: when a reply over HTTP/2 has no body, Mockttp can still end it with a separate, empty
-// DATA frame after its headers, instead of marking the headers as the end of the stream. That means
-// the same thing in HTTP, but gRPC sends most errors exactly this way ("Trailers-Only"), and gRPC
-// clients (Go, Node, Java) then ignore the status and report INTERNAL instead. Two places still do
-// it in Mockttp 4.7.0: a rule's callback reply (plugins' rules, a breakpoint's reply) with an empty
-// rawBody, and a server's reply passed on through a rule with beforeResponse (a plugin's rule), whose
-// body is read into an empty Buffer. The patch ends both with no body, so the headers end the stream,
-// except when trailers follow an empty body: those must still be sent.
-//
-// A second bug: Node marks a request with an Upgrade header and "upgrade" in Connection as an
+// The first bug: Node marks a request with an Upgrade header and "upgrade" in Connection as an
 // upgrade, and Mockttp handles all of those as WebSockets. A plain-http request may offer another protocol, though:
 // Apache HttpClient 5.6 sends "Upgrade: TLS/1.2" on every one, curl --http2 "Upgrade: h2c". A
 // server that ignores the offer answers as usual, and Mockttp passed that answer on with its
@@ -19,35 +10,35 @@
 // shouldUpgradeCallback, from Node 24.9), so the rest are ordinary requests, recorded as sent;
 // and it doesn't pass their offer on, as a proxy shouldn't (it's for one connection only).
 //
-// A third bug: over HTTP/2 a rule's reply (a mock, a file, a plugin's or a breakpoint's reply) with
-// a header that applies to one connection only, such as Transfer-Encoding or Keep-Alive, never
-// finished. HTTP/2 forbids those (RFC 9113, section 8.2.2). Node takes them as they're set but
-// refuses them as it sends the head, and keeps them, so Mockttp's own error reply failed the same
-// way; in trailers, Node's refusal was an uncaught error, which stopped Wirescry's backend. The
-// patch leaves them out of HTTP/2 heads and trailers.
-//
-// A fourth: Node 24.23 and 26.14 refuse a TLS host name that is an IP address Mockttp doesn't
+// A second: Node 24.23 and 26.14 refuse a TLS host name that is an IP address Mockttp doesn't
 // count as one (::ffff:127.0.0.1, or one with a zone id, fe80::1%en0), and Mockttp sent those as
 // names. So HTTPS to such an address through the proxy failed. The patch sends no name for any IP
 // address, so Node checks the certificate against the address.
 //
-// Two more for Mockttp 4.7.0. Node's own HTTP/2 client sends an IPv6 address's :authority with no
-// brackets, "::1:54561", and 4.7.0 takes that for one address with no port: the request's URL was
-// wrong, or for a port of five digits not a URL, and the request refused. The patch reads it as
-// 4.6.5 did, as ::1 and port 54561. And a request Mockttp refuses (a URL it can't make, a bad port,
-// an unknown scheme) was never answered over HTTP/2, so the client waited forever: the patch
-// answers 400 with the reason, as HTTP/1.1 gets, or resets the stream if it can't. And when an
-// upstream proxy refuses a CONNECT, 4.7.0 answers the client 502 with its own error, losing the
-// proxy's answer; Wirescry's device egress guard says why it blocked a request in that answer
-// (403 "Blocked"). The patch passes it on as the response, as 4.6.5 did.
+// A third, from Mockttp 4.7.0 on, as are the next two. Node's own HTTP/2 client sends an IPv6
+// address's :authority with no brackets, "::1:54561", and Mockttp takes that for one address with
+// no port: the request's URL is wrong, or for a port of five digits not a URL, and the request
+// refused. The patch reads it as 4.6.5 did, as ::1 and port 54561. (Fixed in Node itself,
+// nodejs/node#68147, but clients on older Nodes still send it.) A fourth: a request Mockttp refuses
+// over HTTP/2 (a URL it can't make, a bad port, an unknown scheme) gets a bare 400 from 4.8.0: the
+// patch says the reason in it. A fifth: when an upstream proxy refuses a CONNECT, Mockttp answers
+// the client 502 with its own error, losing the proxy's answer; Wirescry's device egress guard says
+// why it blocked a request in that answer (403 "Blocked"). The patch passes it on as the response,
+// as 4.6.5 did.
 //
-// A fifth: Mockttp makes a certificate for the host a client names in TLS (SNI), and clients name
-// none for an IP address, so HTTPS to https://127.0.0.1 or https://[::1] got Mockttp's default
-// certificate, for "localhost", and strict clients (curl, Node, Python, Java) refused it. The patch
-// makes one for the host the client asked the proxy for (CONNECT or SOCKS) when the client names
-// none, with an IP address as an IP address, not a DNS name.
+// A sixth: clients name no host in TLS (SNI) for an IP address, and some name none at all. Mockttp
+// 4.8.0 makes the certificate for the address the client asked the proxy for (CONNECT or SOCKS), but
+// for a host name asked for it uses its default one, for "localhost", which strict clients refuse.
+// The patch makes one for that host too. And Mockttp encodes an IPv6 address with a dotted tail
+// (::ffff:127.0.0.1) wrong in the certificate: the patch gives it in hex.
 //
-// A sixth: Mockttp refuses a request as a loop when it comes from the same address and port as one
+// A seventh: over HTTP/2 a rule's reply can't have a header that applies to one connection only, such
+// as Transfer-Encoding or Keep-Alive (RFC 9113, section 8.2.2). Mockttp 4.8.0 leaves them out, but not
+// one whose name has a space around it ("Keep-Alive "), as a person may type it. Node trims the name
+// and then refuses it: the reply never finishes, and in trailers it's an uncaught error, which
+// stops Wirescry's backend. The patch trims the name too.
+//
+// An eighth: Mockttp refuses a request as a loop when it comes from the same address and port as one
 // of its own connections to a server. On Linux one local port can serve connections to different
 // places at once, so a client's connection to the proxy and Mockttp's own to a server on the same
 // computer can share one, and the client's call failed ("Passthrough loop detected"). The patch
@@ -57,7 +48,7 @@
 // own connection to a server back to the proxy changes where it arrives, so the ends differ.
 // Wirescry sets up no such rule.
 //
-// A seventh: Mockttp checks for a loop only in its HTTP pass-through, not its WebSocket one, so a
+// A ninth: Mockttp checks for a loop only in its HTTP pass-through, not its WebSocket one, so a
 // WebSocket sent to the proxy's own port was passed to itself without end (thousands a second,
 // until local ports ran out). The patch keeps Mockttp's own WebSocket connections to servers in one
 // set, and refuses an incoming WebSocket that is one of them coming back, with the same error as
@@ -67,21 +58,21 @@
 // one). So a WebSocket one of Wirescry's proxies passes straight to another's port (the main proxy
 // to a device listener) is refused there too, with the loop error.
 //
-// An eighth: when Node refuses an HTTP/1 request before its head is complete (headers over 16 KB,
+// A tenth: when Node refuses an HTTP/1 request before its head is complete (headers over 16 KB,
 // a bad header), Mockttp guesses what the request was from the chunk Node was reading when it gave
 // up, not the earlier ones. A head that arrives in more than one read (most 16 KB heads over a real
 // network) was reported with no method or host, so Wirescry showed no row for it, or a method made
 // of header text. The patch keeps each head's chunks on Node's HTTP/1 server until the head is
 // complete, and gives Mockttp all of them when Node refuses it. Bodies are never kept.
 //
-// A ninth: Mockttp 4.7.0 makes its WebSocket to the server without ws's closeTimeout, how long ws
-// waits for a close to finish before it destroys the socket. ws fills in its 30 s only for sockets
-// it connects or accepts itself, so this one had none, which a timer takes as 1 ms. A client that
-// sent a big message and closed right after lost it: the server's socket was destroyed while the
-// message was still being compressed (from about 25 KB) or written, and the server saw a broken
-// connection (1006). The patch gives it ws's 30 s, all told, however the client goes. When the
-// server closes first it's 1 ms, as before: Mockttp tells the client only once the server's socket has
-// closed, so a server slow to drop its connection would hold that up.
+// An eleventh: Mockttp (from 4.7.0) makes its WebSocket to the server without ws's closeTimeout,
+// how long ws waits for a close to finish before it destroys the socket. ws fills in its 30 s only
+// for sockets it connects or accepts itself, so this one had none, which a timer takes as 1 ms. A
+// client that sent a big message and closed right after lost it: the server's socket was destroyed
+// while the message was still being compressed (from about 25 KB) or written, and the server saw a
+// broken connection (1006). The patch gives it ws's 30 s, all told, however the client goes. When
+// the server closes first it's 1 ms, as before: Mockttp tells the client only once the server's
+// socket has closed, so a server slow to drop its connection would hold that up.
 //
 // Run by `postinstall`. Safe to run again. Fails the install if Mockttp's code has changed so the
 // patch no longer fits: check whether the new Mockttp already has the fix, and remove this script
@@ -93,20 +84,14 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** Marks the part for callback replies. */
-export const CALLBACK_MARKER = 'Wirescry patch: headers-only HTTP/2 callback replies';
-/** Marks the part for a server's reply passed on through a rule with beforeResponse. */
-export const BEFORE_RESPONSE_MARKER = 'Wirescry patch: headers-only HTTP/2 replies after beforeResponse';
-/** Marks that the part above keeps trailers that follow an empty body (0.1.51's part didn't). */
-export const TRAILERS_MARKER = 'Wirescry patch: trailers after an empty body';
 /** Marks the parts for requests offering an upgrade other than WebSocket, in both files. */
 export const UPGRADE_MARKER = 'Wirescry patch: non-WebSocket upgrade offers';
-/** Marks the parts that leave out per-connection headers over HTTP/2, in TARGET and UTILS_TARGET. */
+/** Marks the part that leaves out per-connection headers over HTTP/2 however they're typed (HEADERS_TARGET). */
 export const CONNECTION_MARKER = 'Wirescry patch: HTTP/2 per-connection headers';
 /** Marks the part that lets Wirescry choose the proxy's listening address (LISTEN_TARGET). */
 export const LISTEN_MARKER = 'Wirescry patch: listening address';
-/** Marks the part that resets an HTTP/2 request Mockttp can't read, rather than leave it waiting (LISTEN_TARGET). */
-export const H2_RESET_MARKER = 'Wirescry patch: HTTP/2 requests it cannot read';
+/** Marks the part that gives the reason when an HTTP/2 request can't be read (LISTEN_TARGET). */
+export const H2_REASON_MARKER = 'Wirescry patch: HTTP/2 refusal reasons';
 /** Marks the parts that pass on why a request couldn't be read, with its client error (LISTEN_TARGET). */
 export const CLIENT_ERROR_REASON_MARKER = 'Wirescry patch: client error reasons';
 /** Marks the part that reads an IPv6 authority without brackets, with a port, as Node's HTTP/2 client sends it (URL_TARGET). */
@@ -138,7 +123,7 @@ export const WS_HIGH = 1024 * 1024;
 export const WS_LOW = 256 * 1024;
 /** What each message, ping or pong waiting to be written counts for besides its bytes: ws's record of it. */
 export const WS_OVERHEAD = 256;
-/** Marks the part that passes on an upstream proxy's refusal. */
+/** Marks the part that passes on an upstream proxy's refusal (CONNECT_TARGET). */
 export const PROXY_REFUSAL_MARKER = 'Wirescry patch: upstream proxy refusals';
 /** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
 export const WHOLE_HEAD_MARKER = 'Wirescry patch: whole heads for client errors';
@@ -363,34 +348,6 @@ exports.wirescryCallHolding = wirescryCallHolding;
  */
 export const EDITS = [
   {
-    name: 'callback',
-    tag: `    // ${CALLBACK_MARKER}:`,
-    find: '    response.end(result.rawBody);\n}\n',
-    replace:
-      '    // ' +
-      CALLBACK_MARKER +
-      ': an empty body is no body, so that over HTTP/2\n' +
-      '    // the headers end the stream, as for FixedResponseStepImpl (end("") would send a DATA frame).\n' +
-      '    response.end(result.rawBody?.length ? result.rawBody : undefined);\n}\n',
-  },
-  {
-    name: 'before-response-end',
-    tag: `                    // ${BEFORE_RESPONSE_MARKER}:`,
-    find: '                    clientRes.end(originalBody);\n',
-    replace:
-      '                    // ' +
-      BEFORE_RESPONSE_MARKER +
-      ': an empty body is sent as no body, so\n' +
-      '                    // that over HTTP/2 the headers end the stream, as for a server that sent headers\n' +
-      '                    // alone (a gRPC error). ' +
-      TRAILERS_MARKER +
-      ': not when the server sent trailers\n' +
-      '                    // after it (a gRPC call that ends with no messages). Mockttp has already added them,\n' +
-      '                    // and Node, ending with no body, would end the stream at the headers and drop them.\n' +
-      '                    // Ending with the empty body sends the headers, then the trailers.\n' +
-      '                    clientRes.end(originalBody.length || serverRes.getRawTrailers().length ? originalBody : undefined);\n',
-  },
-  {
     name: 'upgrade-helper',
     tag: `// ${UPGRADE_MARKER} (scripts/patch-mockttp.mjs in Wirescry).`,
     find: 'function isSerializedBuffer(obj) {\n',
@@ -409,14 +366,6 @@ export const EDITS = [
       '        // breakpoint added.\n' +
       '        rawHeaders = wirescryDropUpgradeOffer(rawHeaders);\n' +
       '        const clientReqBody = clientReq.body.asStream();\n',
-  },
-  {
-    name: 'flush-as-sent-trailers',
-    tag: `        // ${FLUSH_AS_SENT_MARKER}: before trailers`,
-    find: '        response.flushHeaders();\n        response.addTrailers(result.trailers);\n',
-    replace:
-      `        // ${FLUSH_AS_SENT_MARKER}: before trailers, as Node sends any other head.\n` +
-      '        (0, request_utils_1.wirescryFlushHeadersAsSent)(response);\n        response.addTrailers(result.trailers);\n',
   },
   {
     name: 'flush-as-sent-stream',
@@ -500,14 +449,15 @@ export const EDITS = [
     tag: `                    // ${BOUNDED_BODY_MARKER}: a body too large`,
     find:
       '                    resBodyOverride = await (0, passthrough_handling_1.buildOverriddenBody)(modifiedRes, serverHeaders);\n' +
-      '                    if (resBodyOverride || modifiedRes?.headers) {\n',
+      '                    if (resBodyOverride || modifiedRes?.headers || modifiedRes?.statusCode) {\n',
     replace:
       `                    // ${BOUNDED_BODY_MARKER}: a body too large to read isn't replaced, keeps its\n` +
-      '                    // own length and framing, and streams on below.\n' +
+      '                    // own length and framing, and streams on below. With no body known, only a status that\n' +
+      '                    // allows no length (204) changes that.\n' +
       '                    resBodyOverride = wirescryTooLarge ? undefined : await (0, passthrough_handling_1.buildOverriddenBody)(modifiedRes, serverHeaders);\n' +
       '                    if (wirescryTooLarge)\n' +
       '                        originalBody = undefined;\n' +
-      '                    if (!wirescryTooLarge && (resBodyOverride || modifiedRes?.headers)) {\n',
+      '                    if (resBodyOverride || modifiedRes?.headers || modifiedRes?.statusCode) {\n',
   },
   {
     name: 'bounded-body-prefix',
@@ -669,58 +619,27 @@ export const SERVER_EDITS = [
       "            shouldUpgradeCallback: (req) => String(req.headers.upgrade ?? '').trim().toLowerCase() === 'websocket'\n",
   },
   {
-    name: 'tunnel-cert-expose',
-    tag: `        // ${TUNNEL_CERT_MARKER}: the dispatcher`,
-    find: "        tlsServer.on('secureConnection', (socket) => {\n            tlsDispatcher.emit('secureConnection', socket);\n",
+    name: 'tunnel-cert-name',
+    tag: `            // ${TUNNEL_CERT_MARKER}: a host name`,
+    find: '            return net.isIP(hostname) ? hostname : undefined;\n',
     replace:
-      `        // ${TUNNEL_CERT_MARKER}: the dispatcher below makes a certificate for a tunnel's\n` +
-      "        // host through this server's own cache, as SNICallback does for a host the client names.\n" +
-      '        tlsServer.wirescryContextFor = getSecureContext;\n' +
-      "        tlsServer.on('secureConnection', (socket) => {\n" +
-      "            tlsDispatcher.emit('secureConnection', socket);\n",
+      `            // ${TUNNEL_CERT_MARKER}: a host name tunneled to as well as an IP address.\n` +
+      '            return net.isIP(hostname) || VALID_SNI_HOSTNAME.test(hostname) ? hostname : undefined;\n',
   },
   {
-    name: 'tunnel-cert-use',
-    tag: `        // ${TUNNEL_CERT_MARKER}: a certificate`,
-    find: "        const passedThrough = await analyzeTls(socket);\n        if (!passedThrough)\n            caTlsServer.emit('connection', socket);\n",
+    name: 'tunnel-cert-fallback',
+    tag: `            // ${TUNNEL_CERT_MARKER}: the default one`,
+    find: '            const tlsServer = await getTlsServer(getCertificateName(socket));\n',
     replace:
-      '        const passedThrough = await analyzeTls(socket);\n' +
-      '        if (passedThrough)\n' +
-      '            return;\n' +
-      `        // ${TUNNEL_CERT_MARKER}: a certificate for the tunnel's host (getDestination gives an\n` +
-      '        // IPv6 address without brackets), not the default one, when the client names no host, as\n' +
-      "        // for an IP address. One it names picks the certificate in SNICallback. Node's TLS server\n" +
-      "        // gives each new socket its _sharedCreds as it makes it, synchronously in its 'connection'\n" +
-      '        // listener, so swapping them around that one emit reaches that socket only. If the\n' +
-      "        // certificate can't be made, or Node has no _sharedCreds, it's the default one as before\n" +
-      "        // (if Node kept the field but stopped reading it there, the default one silently; Wirescry's\n" +
-      '        // tests would show it). The swapped context has the certificate alone, no tlsServerOptions\n' +
-      '        // (Wirescry sets none); a requestCert would need a sessionIdContext.\n' +
-      '        const wirescryTunnel = socket[socket_extensions_1.LastTunnelAddress];\n' +
-      '        let wirescryContext;\n' +
-      '        if (wirescryTunnel && !socket[socket_extensions_1.TlsMetadata]?.sniHostname &&\n' +
-      "            caTlsServer.wirescryContextFor && '_sharedCreds' in caTlsServer) {\n" +
-      '            let wirescryHost;\n' +
-      '            try {\n' +
-      "                wirescryHost = (0, url_1.getDestination)('https', wirescryTunnel).hostname;\n" +
-      '                wirescryContext = await caTlsServer.wirescryContextFor(wirescryHost);\n' +
-      '            }\n' +
-      '            catch (e) {\n' +
-      "                console.warn(`Couldn't make a certificate for ${wirescryHost ?? wirescryTunnel}: ${e?.message ?? e}`);\n" +
-      '            }\n' +
-      '        }\n' +
-      '        if (wirescryContext) {\n' +
-      '            const shared = caTlsServer._sharedCreds;\n' +
-      '            caTlsServer._sharedCreds = wirescryContext;\n' +
-      '            try {\n' +
-      "                caTlsServer.emit('connection', socket);\n" +
-      '            }\n' +
-      '            finally {\n' +
-      '                caTlsServer._sharedCreds = shared;\n' +
-      '            }\n' +
-      '            return;\n' +
-      '        }\n' +
-      "        caTlsServer.emit('connection', socket);\n",
+      '            const wirescryName = getCertificateName(socket);\n' +
+      `            // ${TUNNEL_CERT_MARKER}: the default one if none can be made for a tunnel's host\n` +
+      '            // the client did not name (one with an underscore and no dot), rather than no connection.\n' +
+      '            const tlsServer = await getTlsServer(wirescryName).catch((e) => {\n' +
+      '                if (wirescryName === undefined || socket[socket_extensions_1.TlsMetadata]?.sniHostname)\n' +
+      '                    throw e;\n' +
+      "                console.warn(`Couldn't make a certificate for ${wirescryName}: ${e?.message ?? e}`);\n" +
+      '                return getTlsServer(undefined);\n' +
+      '            });\n',
   },
   {
     name: 'whole-head-helper',
@@ -743,44 +662,26 @@ export const SERVER_EDITS = [
 /** Mockttp's certificate authority, where it makes a host's certificate. */
 export const CERT_TARGET = 'dist/util/certificates.js';
 
-/** The edits to CERT_TARGET: an IP address goes in the certificate as an IP address. */
+/** The edits to CERT_TARGET: an IPv6 address with a dotted tail goes in the certificate right. */
 export const CERT_EDITS = [
   {
-    name: 'ip-alt-name',
-    tag: `        // ${TUNNEL_CERT_MARKER}: an IP address`,
-    find: '        extensions.push(new x509.SubjectAlternativeNameExtension([{ type: "dns", value: domain }], false));\n',
+    name: 'dotted-ipv6-alt-name',
+    tag: `        // ${TUNNEL_CERT_MARKER}: an IPv6 address`,
+    find: '        extensions.push(new x509.SubjectAlternativeNameExtension([{ type: net.isIP(domain) ? "ip" : "dns", value: domain }], false));\n',
     replace:
-      `        // ${TUNNEL_CERT_MARKER}: an IP address as an IP address, which clients check an\n` +
-      "        // address against; a DNS name of digits isn't one.\n" +
-      "        // An IPv6 address written with a dotted IPv4 tail (::ffff:127.0.0.1) isn't encoded right,\n" +
-      '        // so it stays a DNS name, as before.\n' +
-      '        extensions.push(new x509.SubjectAlternativeNameExtension([{ type: require("net").isIPv4(domain) || (require("net").isIPv6(domain) && !domain.includes(".")) ? "ip" : "dns", value: domain }], false));\n',
+      `        // ${TUNNEL_CERT_MARKER}: an IPv6 address written with a dotted IPv4 tail\n` +
+      "        // (::ffff:127.0.0.1) isn't encoded right, so it's given in hex, as a URL has it.\n" +
+      '        const wirescryDotted = net.isIPv6(domain) && domain.includes(".") && URL.canParse(`http://[${domain}]`);\n' +
+      '        const wirescryAltName = wirescryDotted ? new URL(`http://[${domain}]`).hostname.slice(1, -1) : domain;\n' +
+      '        extensions.push(new x509.SubjectAlternativeNameExtension([{ type: net.isIP(domain) ? "ip" : "dns", value: wirescryAltName }], false));\n',
   },
 ];
 
 /** Mockttp's HTTP/1.1 upstream exchange, where a request through an upstream proxy is sent. */
 export const EXCHANGE_TARGET = 'dist/rules/upstream/h1-exchange.js';
 
-/**
- * The edits to EXCHANGE_TARGET. When an upstream proxy refuses a CONNECT (Wirescry's device egress
- * guard answers 403 to a private address), Mockttp 4.7.0 ends the request with its own error, so
- * the client gets a 502 and the proxy's answer is lost. 4.6.5 passed that answer on as the response.
- */
+/** The edits to EXCHANGE_TARGET. */
 export const EXCHANGE_EDITS = [
-  {
-    name: 'proxy-refusal',
-    tag: `    // ${PROXY_REFUSAL_MARKER}:`,
-    find:
-      "    request.once('proxyConnect', (connect) => {\n" +
-      '        if (connect.statusCode === 200)\n' +
-      '            return;\n' +
-      "        request.destroy(new util_1.CustomError(`Upstream proxy refused to connect: ${connect.statusCode} ${connect.statusText}`, { code: 'E_PROXY_CONNECT_REFUSED' }));\n" +
-      '    });\n',
-    replace:
-      `    // ${PROXY_REFUSAL_MARKER}: the proxy's answer to a refused CONNECT is the\n` +
-      '    // response, as in Mockttp 4.6.5. https-proxy-agent replays it, and the request never reaches\n' +
-      '    // the proxy (it gets a socket that only reads). Mockttp 4.7.0 replaced it with an error here.\n',
-  },
   {
     name: 'flush-as-sent-upstream',
     tag: `    // ${FLUSH_AS_SENT_MARKER}: the client's head as it came`,
@@ -789,6 +690,30 @@ export const EXCHANGE_EDITS = [
       '    request.setNoDelay(true);\n' +
       `    // ${FLUSH_AS_SENT_MARKER}: the client's head as it came.\n` +
       "    require('../../util/request-utils').wirescryFlushHeadersAsSent(request);\n",
+  },
+];
+
+/** Mockttp's agent for an upstream HTTP proxy, where a refused CONNECT is turned into an error. */
+export const CONNECT_TARGET = 'dist/rules/connect-proxy-agent.js';
+
+/**
+ * The edits to CONNECT_TARGET. When an upstream proxy refuses a CONNECT (Wirescry's device egress
+ * guard answers 403 to a private address), Mockttp 4.7.0 and later end the request with their own
+ * error, so the client gets a 502 and the proxy's answer is lost. 4.6.5 passed that answer on.
+ * https-proxy-agent replays the answer, and the request never reaches the proxy (it gets a socket
+ * that only reads). With no answer from the proxy at all, Mockttp's error stands.
+ */
+export const CONNECT_EDITS = [
+  {
+    name: 'proxy-refusal',
+    tag: `            // ${PROXY_REFUSAL_MARKER}:`,
+    find: '            if (response?.statusCode !== 200) {\n',
+    replace:
+      `            // ${PROXY_REFUSAL_MARKER}: the proxy's answer to a refused CONNECT is\n` +
+      '            // the response, as in Mockttp 4.6.5. This socket only replays it.\n' +
+      '            if (response && response.statusCode !== 200)\n' +
+      '                return socket;\n' +
+      '            if (response?.statusCode !== 200) {\n',
   },
 ];
 
@@ -1056,67 +981,27 @@ export const PASSTHROUGH_EDITS = [
   },
 ];
 
-export const CONNECTION_HELPER = `
-// ${CONNECTION_MARKER} (scripts/patch-mockttp.mjs in Wirescry).
-// The headers (an object) without those HTTP/2 forbids, as applying to one connection only (RFC 9113,
-// section 8.2.2). Node refuses them only as it sends the head (or trailers), too late for Mockttp
-// to report it, and keeps them, so Mockttp's own error reply fails too. Names are matched as Node
-// stores them, trimmed and in any case. TE is kept only as Node allows it: one TE header, which is
-// "trailers". Anything else is passed on as it was; with nothing to leave out, the same object.
-function wirescryDropConnectionHeaders(headers) {
-    const perConnection = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'http2-settings'];
-    const key = (name) => String(name).trim().toLowerCase();
-    const te = Object.entries(headers).filter(([name, value]) => key(name) === 'te' && value !== undefined);
-    const keepTe = te.length === 0 || (te.length === 1 && [te[0][1]].flat().length === 1 && [te[0][1]].flat()[0] === 'trailers');
-    const dropped = (name) => perConnection.includes(key(name)) || (key(name) === 'te' && !keepTe);
-    if (!Object.keys(headers).some(dropped))
-        return headers;
-    return Object.fromEntries(Object.entries(headers).filter(([name]) => !dropped(name)));
-}
-exports.wirescryDropConnectionHeaders = wirescryDropConnectionHeaders;
-`;
+/** Mockttp's header helpers, where the headers HTTP/2 forbids are left out. */
+export const HEADERS_TARGET = 'dist/util/header-utils.js';
+
+/** The edits to HEADERS_TARGET. */
+export const HEADERS_EDITS = [
+  {
+    name: 'connection-trim',
+    tag: `        // ${CONNECTION_MARKER}:`,
+    find: "    return rawHeaders.flatMap(([name, value]) => {\n        const lowerName = name.toLowerCase();\n        if (lowerName === 'te') {\n",
+    replace:
+      '    return rawHeaders.flatMap(([name, value]) => {\n' +
+      `        // ${CONNECTION_MARKER}: matched as Node stores them, trimmed.\n` +
+      "        const lowerName = name.trim().toLowerCase();\n        if (lowerName === 'te') {\n",
+  },
+];
 
 /** Mockttp's request utilities: where it writes and records the head of each response. */
 export const UTILS_TARGET = 'dist/util/request-utils.js';
 
-/**
- * The edits to UTILS_TARGET: they leave out per-connection headers and trailers over HTTP/2, and
- * read a refused request's first line one byte to a character.
- * (Mockttp 4.7.0 has its own fix for recorded response headers, httptoolkit/mockttp#232, which
- * this patch used to carry.)
- */
+/** The edits to UTILS_TARGET. */
 export const UTILS_EDITS = [
-  {
-    name: 'connection-helper',
-    tag: `// ${CONNECTION_MARKER} (scripts/patch-mockttp.mjs in Wirescry).`,
-    find: 'exports.writeHead = writeHead;\n',
-    replace: 'exports.writeHead = writeHead;\n' + CONNECTION_HELPER,
-  },
-  {
-    name: 'connection-trailers',
-    tag: `        // ${CONNECTION_MARKER}: trailers`,
-    find: '        const trailersArg = args[0];\n',
-    replace:
-      '        // ' +
-      CONNECTION_MARKER +
-      ': trailers too. Node refuses them only as it\n' +
-      '        // sends the trailers, as an uncaught error. It takes trailers as an object over HTTP/2.\n' +
-      '        if (isHttp2(trackedResponse) && args[0])\n' +
-      '            args[0] = wirescryDropConnectionHeaders(Array.isArray(args[0])\n' +
-      '                ? (0, header_utils_1.rawHeadersToObject)(args[0])\n' +
-      '                : args[0]);\n' +
-      '        const trailersArg = args[0];\n',
-  },
-  {
-    name: 'connection-write-head',
-    tag: `        // ${CONNECTION_MARKER}: left out`,
-    find: '        const h2Headers = Array.isArray(headers) ? (0, header_utils_1.rawHeadersToObject)(headers) : headers ?? {};\n',
-    replace:
-      '        // ' +
-      CONNECTION_MARKER +
-      ': left out over HTTP/2.\n' +
-      '        const h2Headers = wirescryDropConnectionHeaders(Array.isArray(headers) ? (0, header_utils_1.rawHeadersToObject)(headers) : headers ?? {});\n',
-  },
   {
     // Mockttp's guess at a request Node refused read its first line as 'ascii', which in Node
     // clears each byte's top bit: 0xE7 became "g", so "goo\xE7le.com" was shown as google.com.
@@ -1256,30 +1141,27 @@ export const LISTEN_EDITS = [
       '                        server.listen(port, this.wirescryListenHost);\n',
   },
   {
-    name: 'h2-unprocessable-reset',
-    tag: `            // ${H2_RESET_MARKER}:`,
-    find: '        if (h2Session) {\n            this.handleInvalidHttp2Request(error, h2Session);\n        }\n',
+    name: 'h2-refusal-reason',
+    tag: `            // ${H2_REASON_MARKER}:`,
+    find:
+      '        if (stream && !stream.destroyed && !stream.headersSent) {\n' +
+      "            stream.respond({ ':status': 400 }, { endStream: true });\n",
     replace:
-      '        if (h2Session) {\n' +
-      '            this.handleInvalidHttp2Request(error, h2Session);\n' +
-      `            // ${H2_RESET_MARKER}: Mockttp only reports it (as aborted),\n` +
-      '            // and nothing else answers the stream, so the client would wait forever. Answer 400 with\n' +
-      '            // the reason, as HTTP/1.1 gets 400; if that fails, reset the stream (RFC 9113, 8.1.1).\n' +
-      '            const wirescryStream = req.stream;\n' +
-      '            if (wirescryStream && !wirescryStream.destroyed && !wirescryStream.closed) {\n' +
-      '                try {\n' +
-      "                    if (wirescryStream.headersSent) throw new Error('head already sent');\n" +
-      "                    wirescryStream.respond({ ':status': 400, 'content-type': 'text/plain; charset=utf-8' });\n" +
-      '                    wirescryStream.end(`Bad request: ${error.message}\\n`);\n' +
-      '                }\n' +
-      '                catch (e) {\n' +
-      '                    try {\n' +
-      "                        wirescryStream.close(require('http2').constants.NGHTTP2_PROTOCOL_ERROR);\n" +
-      '                    }\n' +
-      '                    catch (e2) { }\n' +
-      '                }\n' +
-      '            }\n' +
-      '        }\n',
+      '        if (stream && !stream.destroyed && !stream.closed && !stream.headersSent) {\n' +
+      `            // ${H2_REASON_MARKER}: the reason, which Mockttp leaves out. And not for a\n` +
+      '            // stream the client has already reset: Node throws, and the error is never reported.\n' +
+      "            stream.respond({ ':status': 400, 'content-type': 'text/plain; charset=utf-8' });\n" +
+      '            stream.end(`Bad request: ${error.message}\\n`);\n',
+  },
+  {
+    name: 'h2-refusal-headers',
+    tag: `                // ${H2_REASON_MARKER}: the headers sent`,
+    find: "                statusMessage: '', // H2 has no status messages\n                headers: {},\n                rawHeaders: [],\n",
+    replace:
+      "                statusMessage: '', // H2 has no status messages\n" +
+      `                // ${H2_REASON_MARKER}: the headers sent above.\n` +
+      "                headers: { 'content-type': 'text/plain; charset=utf-8' },\n" +
+      "                rawHeaders: [['content-type', 'text/plain; charset=utf-8']],\n",
   },
   {
     name: 'client-error-reason-h1',
@@ -1393,21 +1275,13 @@ export const URL_EDITS = [
 ];
 
 /** The text the packaging check looks for in TARGET: every part of the patch is in place. */
-export const MARKERS = [
-  CALLBACK_MARKER,
-  BEFORE_RESPONSE_MARKER,
-  TRAILERS_MARKER,
-  UPGRADE_MARKER,
-  FLUSH_AS_SENT_MARKER,
-  BOUNDED_BODY_MARKER,
-];
+export const MARKERS = [UPGRADE_MARKER, FLUSH_AS_SENT_MARKER, BOUNDED_BODY_MARKER];
 
 /** The same for SERVER_TARGET. */
 export const SERVER_MARKERS = [UPGRADE_MARKER, TUNNEL_CERT_MARKER, WHOLE_HEAD_MARKER];
 
 /** The same for UTILS_TARGET. */
 export const UTILS_MARKERS = [
-  CONNECTION_MARKER,
   REQUEST_LINE_MARKER,
   HEADERS_LATIN1_MARKER,
   HOST_PORT_MARKER,
@@ -1417,10 +1291,13 @@ export const UTILS_MARKERS = [
   BOUNDED_BODY_MARKER,
 ];
 
+/** The same for HEADERS_TARGET. */
+export const HEADERS_MARKERS = [CONNECTION_MARKER];
+
 /** The same for LISTEN_TARGET. */
 export const LISTEN_MARKERS = [
   LISTEN_MARKER,
-  H2_RESET_MARKER,
+  H2_REASON_MARKER,
   CLIENT_ERROR_REASON_MARKER,
   WS_NOT_PASSED_ON_MARKER,
 ];
@@ -1452,7 +1329,10 @@ export const WS_MARKERS = [
 ];
 
 /** The same for EXCHANGE_TARGET. */
-export const EXCHANGE_MARKERS = [PROXY_REFUSAL_MARKER, FLUSH_AS_SENT_MARKER];
+export const EXCHANGE_MARKERS = [FLUSH_AS_SENT_MARKER];
+
+/** The same for CONNECT_TARGET. */
+export const CONNECT_MARKERS = [PROXY_REFUSAL_MARKER];
 
 export const TARGET = 'dist/rules/requests/request-step-impls.js';
 
@@ -1495,6 +1375,8 @@ export function patchMockttp(packageDir) {
     [SOCKET_TARGET, SOCKET_EDITS],
     [WS_TARGET, WS_EDITS],
     [EXCHANGE_TARGET, EXCHANGE_EDITS],
+    [CONNECT_TARGET, CONNECT_EDITS],
+    [HEADERS_TARGET, HEADERS_EDITS],
   ].map(([target, edits]) => {
     const file = path.join(packageDir, target);
     const text = readFileSync(file, 'utf8');
@@ -1511,7 +1393,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   try {
     const result = patchMockttp(packageDir);
     console.log(
-      `Mockttp: ${result} (headers-only HTTP/2 callback replies and replies after beforeResponse, upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 requests it cannot read, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range, early heads as latin1, bounded callback bodies).`,
+      `Mockttp: ${result} (upgrade offers, HTTP/2 per-connection headers, listening address, HTTP/2 refusal reasons, client error reasons, IPv6 authority with a port, IPv6 upstream TLS host, certificates for unnamed tunnels, loops by both ends, WebSocket loops, WebSocket backpressure, WebSocket close timeout, WebSocket messages not passed on, upstream proxy refusals, whole heads for client errors, request line as latin1, header values as latin1, URL despite a bad Host port, Host as sent in UTF-8, target as sent, ports are digits, ports in range, URL ports in range, early heads as latin1, bounded callback bodies).`,
     );
   } catch (error) {
     console.error(`Mockttp patch failed. ${error instanceof Error ? error.message : error}`);

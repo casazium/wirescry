@@ -8,9 +8,6 @@ const path = require('node:path');
 const MOCKTTP_PATCHED_FILES = {
   // MARKERS in scripts/patch-mockttp.mjs.
   'dist/rules/requests/request-step-impls.js': [
-    'Wirescry patch: headers-only HTTP/2 callback replies',
-    'Wirescry patch: headers-only HTTP/2 replies after beforeResponse',
-    'Wirescry patch: trailers after an empty body',
     'Wirescry patch: non-WebSocket upgrade offers',
     'Wirescry patch: early heads as latin1',
     'Wirescry patch: bounded callback bodies',
@@ -23,7 +20,6 @@ const MOCKTTP_PATCHED_FILES = {
   ],
   // UTILS_MARKERS.
   'dist/util/request-utils.js': [
-    'Wirescry patch: HTTP/2 per-connection headers',
     'Wirescry patch: request line as latin1',
     'Wirescry patch: header values as latin1',
     'Wirescry patch: URL despite a bad Host port',
@@ -32,10 +28,12 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: early heads as latin1',
     'Wirescry patch: bounded callback bodies',
   ],
+  // HEADERS_MARKERS.
+  'dist/util/header-utils.js': ['Wirescry patch: HTTP/2 per-connection headers'],
   // LISTEN_MARKERS.
   'dist/server/mockttp-server.js': [
     'Wirescry patch: listening address',
-    'Wirescry patch: HTTP/2 requests it cannot read',
+    'Wirescry patch: HTTP/2 refusal reasons',
     'Wirescry patch: client error reasons',
     'Wirescry patch: WebSocket messages not passed on',
   ],
@@ -64,10 +62,9 @@ const MOCKTTP_PATCHED_FILES = {
     'Wirescry patch: early heads as latin1',
   ],
   // EXCHANGE_MARKERS.
-  'dist/rules/upstream/h1-exchange.js': [
-    'Wirescry patch: upstream proxy refusals',
-    'Wirescry patch: early heads as latin1',
-  ],
+  'dist/rules/upstream/h1-exchange.js': ['Wirescry patch: early heads as latin1'],
+  // CONNECT_MARKERS.
+  'dist/rules/connect-proxy-agent.js': ['Wirescry patch: upstream proxy refusals'],
 };
 
 /** Throws unless every patched file in Mockttp's package folder holds all its markers. */

@@ -1042,16 +1042,16 @@ describe('reading a client-error event', () => {
     expect(exact?.summary.failure!.message).not.toContain('Only the first 16 KB');
   });
 
-  it('shows no status when the client got no answer, except the 400 Wirescry gives HTTP/2', () => {
+  it('shows no status when the client got no answer, over HTTP/1 or HTTP/2', () => {
     const aborted = invalidAnswer(
       event({ method: 'GET' }, { response: 'aborted', errorCode: 'HPE_INVALID_EOF_STATE' }),
     );
     expect(aborted.status).toBeUndefined();
-    const h2 = invalidAnswer(
-      event({ httpVersion: '2.0' }, { response: 'aborted', errorCode: 'PREPROCESSING_FAILED' }),
-    );
-    expect(h2.status).toBe(400);
-    // Not for another HTTP/2 error (a bad preface gets no answer), nor PREPROCESSING_FAILED over HTTP/1.
+    // Over HTTP/2 Mockttp gives the 400 it sent; without one, the client had reset the stream.
+    expect(
+      invalidAnswer(event({ httpVersion: '2.0' }, { response: 'aborted', errorCode: 'PREPROCESSING_FAILED' }))
+        .status,
+    ).toBeUndefined();
     expect(
       invalidAnswer(event({ httpVersion: '2' }, { response: 'aborted', errorCode: 'ERR_HTTP2_ERROR' }))
         .status,

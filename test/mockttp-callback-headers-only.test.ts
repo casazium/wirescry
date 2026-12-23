@@ -1,8 +1,8 @@
 /**
  * Replies made by a plugin's rule (a callback step, or `beforeRequest` on a pass-through step) with
  * no body and no trailers go out over HTTP/2 as one block of headers marked as the end of the
- * stream: a gRPC "Trailers-Only" reply. Wirescry's Mockttp patch (scripts/patch-mockttp.mjs) does
- * this; without it, the headers go first and the end follows on its own, and gRPC clients then
+ * stream: a gRPC "Trailers-Only" reply. Mockttp does this itself from 4.8.0 (Wirescry's patch did
+ * before); without it, the headers go first and the end follows on its own, and gRPC clients then
  * report INTERNAL instead of the status.
  */
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -438,9 +438,9 @@ describe('HTTP/2 replies from plugin rules, through Wirescry', () => {
       expect(result.rstCode).toBe(http2.constants.NGHTTP2_NO_ERROR);
     });
 
-    it('treats trailers given, even none, as trailers', async () => {
+    it('treats trailers given with none in them as no trailers', async () => {
       const result = await viaWirescry('/with-empty-trailers');
-      expect(result.headersEnded).toBe(false);
+      expect(result.headersEnded).toBe(true);
       expect(result.rstCode).toBe(http2.constants.NGHTTP2_NO_ERROR);
     });
 

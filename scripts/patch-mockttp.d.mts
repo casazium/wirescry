@@ -1,17 +1,11 @@
-/** Marks the part for callback replies, added later. */
-export const CALLBACK_MARKER: string;
-/** Marks the part for replies passed on through a rule with beforeResponse (TARGET). */
-export const BEFORE_RESPONSE_MARKER: string;
-/** Marks that the beforeResponse part keeps trailers that follow an empty body. */
-export const TRAILERS_MARKER: string;
 /** Marks the parts for requests offering an upgrade other than WebSocket, in both files. */
 export const UPGRADE_MARKER: string;
-/** Marks the parts that leave out per-connection headers over HTTP/2, in TARGET and UTILS_TARGET. */
+/** Marks the part that leaves out per-connection headers over HTTP/2 however they're typed (HEADERS_TARGET). */
 export const CONNECTION_MARKER: string;
 /** Marks the part that lets Wirescry choose the proxy's listening address (LISTEN_TARGET). */
 export const LISTEN_MARKER: string;
-/** Marks the part that resets an HTTP/2 request Mockttp can't read (LISTEN_TARGET). */
-export const H2_RESET_MARKER: string;
+/** Marks the parts that give the reason when an HTTP/2 request can't be read (LISTEN_TARGET). */
+export const H2_REASON_MARKER: string;
 /** Marks the parts that pass on why a request couldn't be read (LISTEN_TARGET). */
 export const CLIENT_ERROR_REASON_MARKER: string;
 /** Marks the part that reads an IPv6 authority without brackets, with a port (URL_TARGET). */
@@ -37,7 +31,7 @@ export const WS_CLOSE_TIMEOUT: number;
 export const WS_HIGH: number;
 export const WS_LOW: number;
 export const WS_OVERHEAD: number;
-/** Marks the part that passes on an upstream proxy's refusal (EXCHANGE_TARGET). */
+/** Marks the part that passes on an upstream proxy's refusal (CONNECT_TARGET). */
 export const PROXY_REFUSAL_MARKER: string;
 /** Marks the parts that keep a request head's chunks for a client error (SERVER_TARGET). */
 export const WHOLE_HEAD_MARKER: string;
@@ -81,6 +75,10 @@ export const SOCKET_MARKERS: readonly string[];
 export const WS_MARKERS: readonly string[];
 /** The same for EXCHANGE_TARGET. */
 export const EXCHANGE_MARKERS: readonly string[];
+/** The same for HEADERS_TARGET. */
+export const HEADERS_MARKERS: readonly string[];
+/** The same for CONNECT_TARGET. */
+export const CONNECT_MARKERS: readonly string[];
 /** One part of the patch: text found exactly once in Mockttp's file, what replaces it, and text only that part has. */
 export interface Edit {
   name: string;
@@ -106,6 +104,10 @@ export const SOCKET_EDITS: ReadonlyArray<Edit>;
 export const WS_EDITS: ReadonlyArray<Edit>;
 /** The parts for EXCHANGE_TARGET. */
 export const EXCHANGE_EDITS: ReadonlyArray<Edit>;
+/** The parts for HEADERS_TARGET. */
+export const HEADERS_EDITS: ReadonlyArray<Edit>;
+/** The parts for CONNECT_TARGET. */
+export const CONNECT_EDITS: ReadonlyArray<Edit>;
 /** The patched files, relative to Mockttp's package folder. */
 export const TARGET: string;
 export const SERVER_TARGET: string;
@@ -116,8 +118,8 @@ export const PASSTHROUGH_TARGET: string;
 export const SOCKET_TARGET: string;
 export const WS_TARGET: string;
 export const EXCHANGE_TARGET: string;
-/** The code of wirescryDropConnectionHeaders, as added to UTILS_TARGET. */
-export const CONNECTION_HELPER: string;
+export const CONNECT_TARGET: string;
+export const HEADERS_TARGET: string;
 /** The code of wirescryDropUpgradeOffer, as added to TARGET. */
 export const UPGRADE_HELPER: string;
 /**

@@ -329,7 +329,7 @@ export function isBodyError(code: unknown): boolean {
 /** What the client got back, as Traffic shows it. */
 export interface InvalidAnswer {
   failure: ExchangeFailure;
-  /** The status Mockttp (or Wirescry's patch) answered with; unset when it couldn't answer. */
+  /** The status Mockttp answered with; unset when it couldn't answer. */
   status?: number;
   statusMessage?: string;
   responseHeaders?: Header[];
@@ -365,12 +365,6 @@ export function invalidAnswer(event: ClientErrorEvent, headersCut = false, partw
       statusMessage: response.statusMessage,
       responseHeaders: keptHeaders(response.rawHeaders).headers,
     };
-  }
-  // Wirescry's patch ("HTTP/2 requests it cannot read") answers these 400 after Mockttp reports
-  // them as aborted.
-  const httpVersion = event.request?.httpVersion;
-  if ((httpVersion === '2' || httpVersion === '2.0') && code === 'PREPROCESSING_FAILED') {
-    return { failure, status: 400, statusMessage: '' };
   }
   return { failure };
 }

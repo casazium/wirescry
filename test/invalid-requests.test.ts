@@ -616,6 +616,36 @@ describe('requests the proxy cannot read', () => {
     expect(row.failure!.message).toContain('abc');
   });
 
+  it('shows no status for an HTTP/2 request it cannot read that the client reset at once, and goes on', async () => {
+    const session = http2.connect('http://example.com', {
+      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    });
+    session.on('error', () => undefined);
+    try {
+      await new Promise((resolve) => session.once('connect', resolve));
+      // The request and its reset go in one write, so the stream is closed before Mockttp sees it. A
+      // reset with NO_ERROR leaves it closed but not destroyed: answering it then throws.
+      const req = session.request({ ':path': '/h2-bad-reset', ':authority': 'example.com:abc' });
+      req.on('error', () => undefined);
+      const closed = new Promise((resolve) => req.once('close', resolve));
+      req.close(http2.constants.NGHTTP2_NO_ERROR);
+      await closed;
+      const row = await invalidAt('/h2-bad-reset');
+      expect(row.status).toBeUndefined();
+      // The backend is still there, and so is the session.
+      const status = await new Promise<number>((resolve, reject) => {
+        const next = session.request({ ':path': '/h2-bad-after-reset', ':authority': 'example.com:abc' });
+        next.on('response', (h) => resolve(Number(h[':status'])));
+        next.on('error', reject);
+        next.resume();
+        next.end();
+      });
+      expect(status).toBe(400);
+    } finally {
+      session.close();
+    }
+  });
+
   it("shows an HTTP/2 request's :authority as sent when Mockttp read its port as another", async () => {
     const session = http2.connect('http://example.com', {
       createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
