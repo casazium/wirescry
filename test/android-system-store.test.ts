@@ -6,7 +6,7 @@
  * in android-system-store-device.test.ts.
  */
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -103,9 +103,9 @@ describe('SystemStore', () => {
     for (const script of [scripts.add(ca.cert, subjectHashOld(ca.cert)), scripts.remove, scripts.state]) {
       expect(script).not.toMatch(/rm -[a-z]*r/);
       expect(script).not.toMatch(/rmdir/);
-      // Every removal names a file inside the folder.
+      // Every removal names a file inside the folder, or a link Wirescry made (unlink_users, below).
       for (const rm of script.match(/rm -f \S+/g) ?? [])
-        expect(rm).toMatch(/^rm -f "\/data\/local\/tmp\/wirescry-cacerts\/\$\{f/);
+        expect(rm).toMatch(/^rm -f ("\/data\/local\/tmp\/wirescry-cacerts\/\$\{f|"\$l";;$)/);
     }
   });
 
@@ -206,6 +206,95 @@ describe('Which mount is on top at the store (the script’s top(), run by this 
     },
   );
 });
+
+describe.skipIf(process.platform === 'win32')(
+  'The links Chrome needs (the script’s own functions, run by this computer’s sh)',
+  () => {
+    const store = '/apex/com.android.conscrypt/cacerts';
+    let dir: string;
+    beforeEach(async () => {
+      dir = await mkdtemp(path.join(os.tmpdir(), 'wirescry-users-'));
+      await mkdir(path.join(dir, '0', 'cacerts-added'), { recursive: true });
+    });
+    afterEach(() => rm(dir, { recursive: true, force: true }));
+    /** Runs `then` after the functions, with the users' folders in `dir`, and Android's commands stubbed. */
+    const users = async (then: string): Promise<string[]> => {
+      const stubs = ['chown', 'chcon', 'am'].map((c) => `${c}() { echo "${c} $*" >> ${dir}/log; }`);
+      stubs.push('getprop() { echo 36; }');
+      // Without a timeout command (a function can't be run by one).
+      const functions = scripts.users
+        .replaceAll('/data/misc/user/', `${dir}/`)
+        .replace('command -v timeout', 'false');
+      const script = `set -u\nC=${store}\n${stubs.join('\n')}\n${functions}${then}\n`;
+      const { stdout } = await run('/bin/sh', ['-c', script]);
+      return stdout.trim().split('\n');
+    };
+    const added = (user: string, ...file: string[]) => path.join(dir, user, 'cacerts-added', ...file);
+
+    it('links the certificate for every Android user, making the folder where there’s none', async () => {
+      await mkdir(path.join(dir, '10'));
+      await users('link_users 0322822d.1; tell_apps');
+      for (const user of ['0', '10']) {
+        expect(await readdir(added(user))).toEqual(['0322822d.77']);
+        expect(await readlink(added(user, '0322822d.77'))).toBe(`${store}/0322822d.1`);
+      }
+      const log = await readFile(path.join(dir, 'log'), 'utf8');
+      // The link itself (-h), never the certificate it leads to.
+      expect(log).toContain(`chcon -h u:object_r:system_file:s0 ${added('0', '0322822d.77')}`);
+      expect(log).toContain(`chown -h system:system ${added('10', '0322822d.77')}`);
+      expect(log).toContain('am broadcast -a android.security.action.TRUST_STORE_CHANGED');
+    });
+
+    it('takes only its own links away, never a certificate or link of the user’s', async () => {
+      await users('link_users 0322822d.0');
+      await writeFile(added('0', '0322822d.0'), 'the user’s');
+      await writeFile(added('0', 'aaaaaaaa.77'), 'a file with that number');
+      await symlink('/sdcard/else', added('0', 'bbbbbbbb.77'));
+      await symlink(`${store}/0322822d.0`, added('0', 'cccccccc.0'));
+      await users('unlink_users');
+      expect((await readdir(added('0'))).sort()).toEqual([
+        '0322822d.0',
+        'aaaaaaaa.77',
+        'bbbbbbbb.77',
+        'cccccccc.0',
+      ]);
+    });
+
+    it('says it couldn’t when a file is in the link’s place, and leaves the file', async () => {
+      await writeFile(added('0', '0322822d.77'), 'the user’s');
+      expect(
+        await users('unlink_users; if link_users 0322822d.0 2>/dev/null; then echo yes; else echo no; fi'),
+      ).toEqual(['no']);
+      expect((await lstat(added('0', '0322822d.77'))).isFile()).toBe(true);
+    });
+
+    it('doesn’t wait long for Android to pass the news on, and lets it finish', async () => {
+      const began = Date.now();
+      // A program, as on Android: a function in the background keeps dash's output open.
+      await writeFile(path.join(dir, 'am'), `#!/bin/sh\nsleep 8\necho told >> ${dir}/log\n`, { mode: 0o755 });
+      expect(await users(`unset -f am; PATH=${dir}:$PATH; tell_apps; echo went-on`)).toEqual(['went-on']);
+      expect(Date.now() - began).toBeLessThan(7000);
+      await expect
+        .poll(() => readFile(path.join(dir, 'log'), 'utf8').catch(() => ''), { timeout: 15_000 })
+        .toContain('told');
+    }, 30_000);
+
+    it('tells Android 7 by the name it knows, and Android 8 on by the new one', async () => {
+      const told = async (sdk: number) => {
+        await users(`getprop() { [ "$1" = ro.build.version.sdk ] && echo ${sdk}; }; tell_apps`);
+        return (await readFile(path.join(dir, 'log'), 'utf8')).trim().split('\n').at(-1);
+      };
+      expect(await told(25)).toBe('am broadcast -a android.security.STORAGE_CHANGED');
+      expect(await told(26)).toBe('am broadcast -a android.security.action.TRUST_STORE_CHANGED');
+    });
+
+    it('does nothing without Android users, and doesn’t fail', async () => {
+      await rm(path.join(dir, '0'), { recursive: true });
+      expect(await users('unlink_users; link_users 0322822d.0 && echo fine')).toEqual(['fine']);
+      expect(await readdir(dir)).toEqual([]);
+    });
+  },
+);
 
 describe('The system store through Android setup', () => {
   let dir: string;
