@@ -285,7 +285,7 @@ function CertificateSteps({
 /**
  * An emulator that allows root: Wirescry's certificate in its system store, which apps trust
  * without opting in (system-store.ts). Measured on Google APIs emulators, API 33, 36 and 37: an
- * app targeting API 35 or 37 with no network security config, and Chrome, trusted it.
+ * app targeting API 35 or 37 with no network security config trusted it, and so did Chrome.
  */
 function SystemStoreSteps({
   device,

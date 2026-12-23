@@ -9,6 +9,14 @@
  * in every mount namespace but init's: zygote's (apps started later inherit it) and each running
  * app's. A reboot undoes it.
  *
+ * Chrome needs more. Since version 115 or so it has its own list of roots, and from Android takes
+ * only the certificates the user installed, never the system store's (Chromium's
+ * net/cert/internal/trust_store_android.cc and X509Util.getUserAddedRoots). So each Android user's
+ * store of those (/data/misc/user/N/cacerts-added) gets a link to the certificate in the system
+ * store: after a reboot, or once it's taken out, the link leads nowhere and Android skips it.
+ * Measured December 23, 2026: Chrome 133 (API 36) and 145 (API 37) refuse the certificate without
+ * the link and trust it with it; Chrome 109 (API 33) trusts it either way.
+ *
  * Measured on Google APIs emulators, API 33, 36 and 37 (android-system-store-design.md):
  * - AOSP's su lets the shell user run `su 0 …` on these images, so adbd isn't restarted (adb root
  *   would, dropping the capture tunnel). Google Play images have no su: not offered there.
@@ -41,6 +49,13 @@ export type SystemStoreState = 'on' | 'old' | 'off';
 export const FOLDER = '/data/local/tmp/wirescry-cacerts';
 const OWNED = '/data/local/tmp/wirescry-cacerts.owned';
 const ROOT = 'su 0 sh';
+/**
+ * The number that ends the link's name, <hash>.77 (Android's code expects a number there). Android
+ * looks a certificate up by its hash from .0 on and stops at the first gap, so a link this far out
+ * never stands in the way of the user installing the same certificate from Settings; Chrome and
+ * Settings list the whole folder, and find it.
+ */
+const LINK = 77;
 
 const PEM = /^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\r?\n?$/;
 const HASH = /^[0-9a-f]{8}$/;
@@ -91,6 +106,35 @@ Z=$(pidof zygote64 zygote | cut -d' ' -f1)
 [ -n "$Z" ] || { echo "error: no zygote"; exit 0; }
 `;
 
+/**
+ * For Chrome: the links in each Android user's own certificates, and telling running apps. Apps may
+ * follow a link there only if it has the label of a file of /system's (measured: with the folder's
+ * own label, or the store's, SELinux refuses). Chrome reads them again when Android says the trust
+ * store changed, and not before. `am` mustn't read the rest of the script on stdin. Nor may it hold
+ * the script up: just after a start, when Wirescry adds the certificate again, Android can take many
+ * seconds to answer it (measured, API 33). So it goes on by itself after two.
+ */
+const USERS = `unlink_users() {
+  for l in /data/misc/user/[0-9]*/cacerts-added/*.${LINK}; do
+    case "$(readlink "$l")" in */cacerts/*) rm -f "$l";; esac
+  done
+}
+link_users() {
+  for u in /data/misc/user/[0-9]*; do
+    [ -d "$u" ] || continue
+    d="$u/cacerts-added"; l="$d/\${1%.*}.${LINK}"
+    [ -d "$d" ] || { mkdir -m 755 "$d" && chown system:system "$d"; } || return 1
+    ln -s "$C/$1" "$l" && chown -h system:system "$l" && chcon -h u:object_r:system_file:s0 "$l" || return 1
+  done
+}
+tell_apps() {
+  t=""; if command -v timeout >/dev/null; then t="timeout 60"; fi
+  $t am broadcast -a android.security.action.TRUST_STORE_CHANGED </dev/null >/dev/null 2>&1 &
+  k=0
+  while [ $k -lt 20 ] && kill -0 $! 2>/dev/null; do k=$((k+1)); sleep 0.1; done
+}
+`;
+
 /** What the device has: whether zygote shows Wirescry's folder, and the certificate in it. */
 const STATE = `${COMMON}if ours /proc/$Z; then echo "mounted yes"; else echo "mounted no"; fi
 if [ -f ${OWNED} ]; then
@@ -123,14 +167,19 @@ for pass in 1 2; do for e in $(spaces); do
     n=$((n+1))
   fi
 done; done
-if ours /proc/$Z; then echo "done mounted=$m already=$a failed=$f unreached=$n"
+if ours /proc/$Z; then
+  unlink_users
+  if link_users "$w" 2>/dev/null; then l=yes; else l=no; fi
+  tell_apps
+  if [ $l = yes ]; then echo "done mounted=$m already=$a failed=$f unreached=$n"
+  else echo "error: it's there, but Chrome won't trust it: can't link it into the user's certificates"; fi
 elif [ $n -gt 0 ]; then echo "error: this Android has no nsenter, and its apps don't follow init's mounts"
 else echo "error: zygote doesn't show it (mounted $m, failed $f)"; fi
 `;
 
 /** Adds `pem`, named `hash`.N, replacing the certificate Wirescry added before, then mounts. */
 function addScript(pem: string, hash: string): string {
-  return `${COMMON}L=$(ls -dZ $C | cut -d' ' -f1)
+  return `${COMMON}${USERS}L=$(ls -dZ $C | cut -d' ' -f1)
 case "$L" in u:object_r:*) ;; *) echo "error: can't read the store's label"; exit 0;; esac
 [ -d ${FOLDER} ] || mkdir -m 755 ${FOLDER} || { echo "error: can't make ${FOLDER}"; exit 0; }
 # The store's own certificates, unless this namespace shows Wirescry's folder already (zygote
@@ -153,6 +202,7 @@ fi
 # A certificate of the store with the same name hash keeps its file: Wirescry's takes the next.
 n=0
 while [ -e "${FOLDER}/${hash}.$n" ]; do n=$((n+1)); done
+w=${hash}.$n
 # Written under another name, then moved into place whole, with its owner, mode and label.
 cat > ${FOLDER}/.wirescry-new <<'${END}'
 ${pem.replace(/\r/g, '').trimEnd()}
@@ -164,10 +214,11 @@ ${MOUNT}`;
 }
 
 /**
- * Unmounts Wirescry's folder wherever it shows. Only Wirescry's: where another tool's mount is on
+ * Takes the links for Chrome away, and unmounts Wirescry's folder wherever it shows. Only Wirescry's: where another tool's mount is on
  * top of it, that namespace is left as it is, and the removal fails saying so.
  */
-const REMOVE = `${COMMON}u=0; f=0; b=0
+const REMOVE = `${COMMON}${USERS}unlink_users
+u=0; f=0; b=0
 # A second pass for namespaces new since: an app zygote forked during the first pass, before
 # zygote lost the mount, has it too.
 seen=" "
@@ -182,6 +233,7 @@ for pass in 1 2; do for e in $(spaces); do
     if [ "$ns" = "$I" ]; then umount $C 2>/dev/null; elif command -v nsenter >/dev/null; then nsenter --mount=$d/ns/mnt -- umount $C 2>/dev/null; else false; fi && u=$((u+1)) || { f=$((f+1)); break; }
   done
 done; done
+tell_apps
 if ! ours /proc/$Z; then echo "done unmounted=$u failed=$f"
 elif [ $b -gt 0 ]; then echo "error: another tool has mounted its own store over Wirescry's, so Wirescry left it. Restarting the emulator removes both"
 else echo "error: zygote still shows it (unmounted $u, failed $f)"; fi
@@ -246,4 +298,4 @@ export class SystemStore {
 }
 
 /** The scripts, for tests that run them in a real shell. */
-export const scripts = { state: STATE, remove: REMOVE, add: addScript, top: TOP };
+export const scripts = { state: STATE, remove: REMOVE, add: addScript, top: TOP, users: USERS };

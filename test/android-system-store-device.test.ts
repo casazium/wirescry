@@ -9,12 +9,13 @@
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { generateCACertificate } from 'mockttp';
+import { generateCACertificate, getLocal } from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { adbEndpoint, adbShell } from '../src/backend/android/adb-client';
 import { findAdb } from '../src/backend/android/adb-server';
 import { subjectHashOld } from '../src/backend/android/subject-hash';
 import { FOLDER, SystemStore } from '../src/backend/android/system-store';
+import { startUpstreamOnPickedPort } from './helpers';
 
 const SERIAL = process.env.WIRESCRY_ANDROID_DEVICE;
 
@@ -215,6 +216,99 @@ describe.skipIf(!SERIAL)('The system store on a real emulator', () => {
       }
       await store.remove(SERIAL!);
       expect(await store.state(SERIAL!, first)).toBe('off');
+    },
+  );
+
+  /** The links to Wirescry's certificate among the user's own (`ls -Z` lines, links only). */
+  const links = async (): Promise<string[]> =>
+    (await root('ls -lZ /data/misc/user/0/cacerts-added 2>/dev/null || true\n'))
+      .split('\n')
+      .filter((l) => l.startsWith('l'));
+
+  it(
+    'links it into the user’s certificates, one link however often it’s added, and takes the link away',
+    { timeout: 120_000 },
+    async () => {
+      // A certificate of the user's own stays.
+      const own = '/data/misc/user/0/cacerts-added/00000000.0';
+      expect(await links()).toEqual([]);
+      await store.add(SERIAL!, first);
+      await store.add(SERIAL!, first);
+      await store.add(SERIAL!, second);
+      const hash = subjectHashOld(second);
+      const [link, ...more] = await links();
+      expect(more).toEqual([]);
+      expect(link).toContain('u:object_r:system_file:s0');
+      expect(link).toMatch(new RegExp(` ${hash}\\.77 -> ${storePath}/${hash}\\.0$`));
+      await root(`echo mine > ${own}\n`);
+      try {
+        await store.remove(SERIAL!);
+        expect(await links()).toEqual([]);
+        expect(await root(`cat ${own}\n`)).toBe('mine');
+      } finally {
+        await root(`rm -f ${own}\n`);
+      }
+    },
+  );
+
+  it(
+    'makes Chrome trust it, open or started afresh, until it’s taken out',
+    { timeout: 180_000 },
+    async (context) => {
+      const chrome = 'com.android.chrome';
+      if (!(await adb('shell', `pm list packages ${chrome}`)).includes(chrome)) return context.skip();
+      const authority = await generateCACertificate({ subject: { commonName: 'Wirescry test Chrome' } });
+      const server = getLocal({ https: authority });
+      await startUpstreamOnPickedPort(server);
+      await server.forAnyRequest().thenReply(200, 'hello');
+      const seen: string[] = [];
+      let refusals = 0;
+      await server.on('request', (r) => void seen.push(r.path));
+      await server.on('tls-client-error', () => void (refusals += 1));
+      const port = `tcp:${server.port}`;
+      const flags = '/data/local/tmp/chrome-command-line';
+      let visit = 0;
+      /** Opens a page in Chrome: whether it trusted the certificate (the page was asked for) or refused it. */
+      const trusts = async (restart: boolean): Promise<boolean> => {
+        if (restart) await adb('shell', `am force-stop ${chrome}`);
+        const page = `/visit-${++visit}`;
+        const before = refusals;
+        await adb(
+          'shell',
+          `am start -a android.intent.action.VIEW -d https://localhost:${server.port}${page} -p ${chrome}`,
+        );
+        // Chrome tries a refused page again, so a refusal just after opening may be the last page's:
+        // it counts only once this page has had time to load.
+        const opened = Date.now();
+        await expect
+          .poll(() => seen.includes(page) || (refusals > before && Date.now() - opened > 8000), {
+            timeout: 45_000,
+          })
+          .toBe(true);
+        return seen.includes(page);
+      };
+      // Skips Chrome's welcome screens. It reads the file on a debuggable Android, or as the app to debug.
+      const hadFlags = (await root(`[ -e ${flags} ] && echo yes || echo no\n`)) === 'yes';
+      try {
+        await adb('reverse', port, port);
+        if (!hadFlags)
+          await root(
+            `echo '_ --disable-fre --no-first-run --no-default-browser-check' > ${flags}; chmod 644 ${flags}\n`,
+          );
+        await adb('shell', `am set-debug-app --persistent ${chrome}`);
+        expect(await trusts(true)).toBe(false);
+        await store.add(SERIAL!, authority.cert);
+        expect(await trusts(false)).toBe(true);
+        expect(await trusts(true)).toBe(true);
+        await store.remove(SERIAL!);
+        expect(await trusts(true)).toBe(false);
+      } finally {
+        await adb('shell', `am force-stop ${chrome}`).catch(() => undefined);
+        await adb('shell', 'am clear-debug-app').catch(() => undefined);
+        if (!hadFlags) await root(`rm -f ${flags}\n`).catch(() => undefined);
+        await adb('reverse', '--remove', port).catch(() => undefined);
+        await server.stop();
+      }
     },
   );
 });
