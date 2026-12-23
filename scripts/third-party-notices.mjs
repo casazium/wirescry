@@ -118,8 +118,21 @@ function authorName(pkg) {
   return name?.trim() || undefined;
 }
 
+const embeddedLicense = (file) => readFileSync(join(root, 'licenses/embedded', file), 'utf8').trim();
+
 /** Notices for code a package carries that its own license files don't cover. */
 const EXTRA_NOTICES = {
+  // Ships QuickJS compiled to WebAssembly, for PAC scripts (dist/rules/pac-worker-source.js).
+  mockttp: [
+    {
+      name: 'quickjs-wasi (built into mockttp), MIT License',
+      text: embeddedLicense('quickjs-wasi-LICENSE.txt'),
+    },
+    {
+      name: 'QuickJS-NG (built into mockttp), MIT License',
+      text: embeddedLicense('quickjs-ng-LICENSE.txt'),
+    },
+  ],
   // Ships Zstandard compiled to WebAssembly and asm.js.
   'zstd-codec': {
     name: 'Zstandard (built into zstd-codec), BSD License',
@@ -192,7 +205,7 @@ for (const dir of dirs) {
     });
   }
   const extra = EXTRA_NOTICES[pkg.name];
-  if (extra) files.push(extra);
+  if (extra) files.push(...[extra].flat());
   entries.push({ id, license: license ?? 'see the license text', homepage: pkg.homepage, files });
 }
 entries.sort((a, b) => a.id.localeCompare(b.id));

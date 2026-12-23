@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
@@ -7,18 +9,20 @@ import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import * as mockttp from 'mockttp';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { CONNECTION_HELPER } from '../scripts/patch-mockttp.mjs';
+import { CONNECTION_MARKER, HEADERS_EDITS, HEADERS_TARGET, patchText } from '../scripts/patch-mockttp.mjs';
 import { startUpstreamOnPickedPort } from './helpers';
 
 // HTTP/2 forbids headers that apply to one connection only (RFC 9113, section 8.2.2). Node takes them
 // as a response's headers are set, but refuses them as it sends the head, and keeps them, so even
 // Mockttp's own error reply failed and the response never finished; in trailers, the refusal was
-// an uncaught error. Wirescry's Mockttp patch (scripts/patch-mockttp.mjs) leaves them out of HTTP/2
-// heads and trailers.
+// an uncaught error. Mockttp leaves them out from 4.8.0; Wirescry's patch (scripts/patch-mockttp.mjs)
+// makes that so however a name is typed.
 
-const drop = new Function('exports', `${CONNECTION_HELPER}\nreturn wirescryDropConnectionHeaders;`)({}) as (
-  headers: Record<string, unknown>,
-) => Record<string, unknown>;
+const require = createRequire(import.meta.url);
+const headersFile = path.join(path.dirname(path.dirname(require.resolve('mockttp'))), HEADERS_TARGET);
+const { dropH2ForbiddenHeaders: drop } = require(headersFile) as {
+  dropH2ForbiddenHeaders(headers: [string, string][]): [string, string][];
+};
 
 const PER_CONNECTION = {
   'Transfer-Encoding': 'chunked',
@@ -32,40 +36,42 @@ const PER_CONNECTION = {
 
 describe('leaving out per-connection headers', () => {
   it('leaves out each one HTTP/2 forbids, in any case, and keeps the rest', () => {
-    expect(drop({ ...PER_CONNECTION, 'Content-Type': 'text/plain', 'x-a': ['1', '2'] })).toEqual({
-      'Content-Type': 'text/plain',
-      'x-a': ['1', '2'],
-    });
-    expect(drop({ 'KEEP-ALIVE': 'x', Upgrade: 'h2c', 'x-b': 'kept' })).toEqual({ 'x-b': 'kept' });
+    const headers = Object.entries(PER_CONNECTION) as [string, string][];
+    expect(drop([...headers, ['Content-Type', 'text/plain'], ['x-a', '1'], ['x-a', '2']])).toEqual([
+      ['Content-Type', 'text/plain'],
+      ['x-a', '1'],
+      ['x-a', '2'],
+    ]);
   });
 
-  it('keeps TE only when it is "trailers" alone, as Node allows', () => {
-    expect(drop({ te: 'trailers' })).toEqual({ te: 'trailers' });
-    expect(drop({ TE: ['trailers'] })).toEqual({ TE: ['trailers'] });
-    for (const te of ['gzip', 'Trailers', ' trailers', '', ['trailers', 'gzip'], ['trailers', 'trailers']])
-      expect(drop({ te })).toEqual({});
-    // Two TE headers, even both "trailers": Node refuses them too.
-    expect(drop({ te: 'trailers', TE: 'trailers', 'x-a': '1' })).toEqual({ 'x-a': '1' });
+  it('keeps one TE, as "trailers", as Node allows', () => {
+    expect(drop([['te', 'trailers']])).toEqual([['te', 'trailers']]);
+    expect(drop([['TE', 'gzip']])).toEqual([]);
+    const twice: [string, string][] = [
+      ['te', 'trailers'],
+      ['TE', 'trailers'],
+    ];
+    expect(drop(twice)).toEqual([['te', 'trailers']]);
   });
 
   it('matches names as Node stores them, trimmed', () => {
-    expect(drop({ 'keep-alive ': 'x', ' Transfer-Encoding': 'chunked', ' te ': 'gzip', 'x-a': '1' })).toEqual(
-      {
-        'x-a': '1',
-      },
-    );
-    expect(drop({ ' te': 'trailers' })).toEqual({ ' te': 'trailers' });
+    const typed: [string, string][] = [
+      ['keep-alive ', 'x'],
+      [' Transfer-Encoding', 'chunked'],
+      [' te ', 'gzip'],
+      ['x-a ', '1'],
+    ];
+    expect(drop(typed)).toEqual([['x-a ', '1']]);
   });
 
-  it('returns the same object when there is nothing to leave out', () => {
-    const headers = { 'content-type': 'application/grpc', 'grpc-status': '5', te: 'trailers' };
-    expect(drop(headers)).toBe(headers);
-    const empty = {};
-    expect(drop(empty)).toBe(empty);
-  });
-
-  it('ignores a TE header given no value', () => {
-    expect(drop({ te: undefined, 'x-a': '1' })).toStrictEqual({ te: undefined, 'x-a': '1' });
+  it('has its part in the installed Mockttp once, and refuses a file where it no longer fits', () => {
+    const installed = readFileSync(headersFile, 'utf8');
+    expect(installed.split(CONNECTION_MARKER).length - 1).toBe(1);
+    const [edit] = HEADERS_EDITS;
+    const original = installed.replace(edit!.replace, () => edit!.find);
+    expect(original).not.toContain('Wirescry patch');
+    expect(patchText(original, HEADERS_EDITS, HEADERS_TARGET)).toBe(installed);
+    expect(() => patchText('nothing here\n', HEADERS_EDITS, HEADERS_TARGET)).toThrow(/matches 0 places/);
   });
 });
 
@@ -198,6 +204,23 @@ describe('Mockttp replies over HTTP/2 with per-connection headers', () => {
     expect(repeated.headersEnded).toBe(true);
     expect(repeated.headers.vary).toBe('a, b');
     expectNoneForbidden(repeated.headers);
+  });
+
+  it('sends a reply whose header or trailer names have a space around them, without them', async () => {
+    const typed = { 'Keep-Alive ': 'x', ' Transfer-Encoding': 'chunked' };
+    await server.forGet('/spaced').thenCallback(() => ({
+      statusCode: 200,
+      headers: { ...typed, 'x-kept': 'yes' },
+      body: 'made',
+      trailers: { ...typed, 'grpc-status': '0' },
+    }));
+    const result = await h2Request(server.url, '/spaced');
+    expect(result.timedOut).toBeUndefined();
+    expect(result.body).toBe('made');
+    expect(result.headers['x-kept']).toBe('yes');
+    expect(result.trailers?.['grpc-status']).toBe('0');
+    expectNoneForbidden(result.headers);
+    expectNoneForbidden(result.trailers ?? {});
   });
 
   it('keeps TE: trailers, as HTTP/2 allows', async () => {

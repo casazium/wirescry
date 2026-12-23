@@ -159,7 +159,7 @@ The UI fetches headers and bodies only for the exchange you select. Bodies are d
 
 ## Notes
 
-- Mockttp is patched after install by `scripts/patch-mockttp.mjs` (run by `npm install`'s `postinstall`), until the fixes are in a Mockttp release: HTTP/2 responses that end with their headers (gRPC's Trailers-Only), and plain-http requests that offer an upgrade other than WebSocket. Packaging refuses an unpatched install, for example one made with `--ignore-scripts`.
+- Mockttp is patched after install by `scripts/patch-mockttp.mjs` (run by `npm install`'s `postinstall`), until the fixes are in a Mockttp release; the script's opening comment lists them (plain-http requests that offer an upgrade other than WebSocket, for one). Packaging refuses an unpatched install, for example one made with `--ignore-scripts`.
 - `tls-impersonate`, an optional Mockttp dependency for TLS fingerprint mirroring, is not built and not packaged. Mockttp works without it, and Wirescry doesn't use that feature.
 
 ## License

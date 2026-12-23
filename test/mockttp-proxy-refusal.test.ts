@@ -9,12 +9,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import * as mockttp from 'mockttp';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  EXCHANGE_EDITS,
-  EXCHANGE_TARGET,
-  patchText,
-  PROXY_REFUSAL_MARKER,
-} from '../scripts/patch-mockttp.mjs';
+import { CONNECT_EDITS, CONNECT_TARGET, patchText, PROXY_REFUSAL_MARKER } from '../scripts/patch-mockttp.mjs';
 import { startUpstreamOnPickedPort, tunnelThroughProxy } from './helpers';
 
 // Wirescry's device egress guard is an upstream proxy that refuses a CONNECT to a private address
@@ -37,26 +32,24 @@ interface Seen {
 
 describe("Mockttp's part for an upstream proxy that refuses a CONNECT", () => {
   it('is in the installed Mockttp, and fits the unpatched file once', () => {
-    const installed = readFileSync(path.join(mockttpDir, EXCHANGE_TARGET), 'utf8');
+    const installed = readFileSync(path.join(mockttpDir, CONNECT_TARGET), 'utf8');
     expect(installed).toContain(PROXY_REFUSAL_MARKER);
-    expect(installed).not.toContain('E_PROXY_CONNECT_REFUSED');
     let original = installed;
-    for (const edit of EXCHANGE_EDITS) original = original.replace(edit.replace, () => edit.find);
-    expect(original).toContain('E_PROXY_CONNECT_REFUSED');
+    for (const edit of CONNECT_EDITS) original = original.replace(edit.replace, () => edit.find);
     expect(original).not.toContain('Wirescry patch');
-    expect(patchText(original, EXCHANGE_EDITS, EXCHANGE_TARGET)).toBe(installed);
-    expect(patchText(installed, EXCHANGE_EDITS, EXCHANGE_TARGET)).toBe(installed);
+    expect(patchText(original, CONNECT_EDITS, CONNECT_TARGET)).toBe(installed);
+    expect(patchText(installed, CONNECT_EDITS, CONNECT_TARGET)).toBe(installed);
   });
 
   it('refuses a file with another version of the part, or one that has changed', () => {
-    const [edit] = EXCHANGE_EDITS;
-    expect(() => patchText(`${edit!.tag} old\n`, EXCHANGE_EDITS, EXCHANGE_TARGET)).toThrow(
+    const [edit] = CONNECT_EDITS;
+    expect(() => patchText(`${edit!.tag} old\n`, CONNECT_EDITS, CONNECT_TARGET)).toThrow(
       /another version of this patch/,
     );
-    expect(() => patchText('nothing here\n', EXCHANGE_EDITS, EXCHANGE_TARGET)).toThrow(
+    expect(() => patchText('nothing here\n', CONNECT_EDITS, CONNECT_TARGET)).toThrow(
       /matches 0 places, not 1/,
     );
-    expect(() => patchText(`${edit!.find}${edit!.find}`, EXCHANGE_EDITS, EXCHANGE_TARGET)).toThrow(
+    expect(() => patchText(`${edit!.find}${edit!.find}`, CONNECT_EDITS, CONNECT_TARGET)).toThrow(
       /matches 2 places, not 1/,
     );
   });

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  H2_RESET_MARKER,
+  H2_REASON_MARKER,
   IPV6_AUTHORITY_MARKER,
   STRICT_PORT_MARKER,
   PORT_RANGE_MARKER,
@@ -21,12 +21,12 @@ import {
 import { startBackend, type RunningBackend } from '../src/backend/backend';
 import { apiClient, latestExchange, TOKEN, UI_ORIGIN } from './helpers';
 
-// Two parts of Wirescry's Mockttp patch (scripts/patch-mockttp.mjs) for Mockttp 4.7.0:
+// Two parts of Wirescry's Mockttp patch (scripts/patch-mockttp.mjs):
 // - Node's own HTTP/2 client sends an IPv6 address's :authority without brackets ("::1:54561").
-//   4.7.0 took that for one address with no port: the request's URL had the wrong host, or (for a
+//   Mockttp, from 4.7.0, takes that for one address with no port: the request's URL had the wrong host, or (for a
 //   port of five digits) was no URL, and the request was refused.
-// - A request Mockttp refuses over HTTP/2 was never answered, so the client waited forever. Now it
-//   gets 400 with the reason, as over HTTP/1.1 it gets 400.
+// - A request Mockttp refuses over HTTP/2 gets 400 with the reason. (Mockttp 4.7.0 never answered
+//   one; 4.8.0 answers a bare 400.)
 
 const require = createRequire(import.meta.url);
 const packageDir = path.dirname(path.dirname(require.resolve('mockttp')));
@@ -106,7 +106,7 @@ describe('the Mockttp patch script, for IPv6 authorities and requests Mockttp ca
     expect(URL_EDITS[1]!.tag).toContain(STRICT_PORT_MARKER);
     expect(URL_EDITS[2]!.tag).toContain(PORT_RANGE_MARKER);
     expect(URL_EDITS[3]!.tag).toContain(EFFECTIVE_PORT_MARKER);
-    expect(LISTEN_EDITS[1]!.tag).toContain(H2_RESET_MARKER);
+    expect(LISTEN_EDITS[1]!.tag).toContain(H2_REASON_MARKER);
   });
 
   it('refuses another version of a part, or a Mockttp that has changed, naming the file', () => {
@@ -124,24 +124,18 @@ describe('the Mockttp patch script, for IPv6 authorities and requests Mockttp ca
       LISTEN_TARGET,
     );
     expect(() => patchText(listenOnly, LISTEN_EDITS, LISTEN_TARGET)).toThrow(
-      /mockttp-server\.js has changed: the "h2-unprocessable-reset" part of the patch matches 0 places/,
+      /mockttp-server\.js has changed: the "h2-refusal-reason" part of the patch matches 0 places/,
     );
     expect(() =>
       patchText(`${listenOnly}${reset.tag} (an older wording)\n${reset.find}`, LISTEN_EDITS, LISTEN_TARGET),
-    ).toThrow(/"h2-unprocessable-reset" part of another version/);
+    ).toThrow(/"h2-refusal-reason" part of another version/);
   });
 
-  it('answers 400 with the reason, and resets the stream only if that fails', () => {
-    const reset = LISTEN_EDITS[1]!.replace;
-    expect(reset).toContain("respond({ ':status': 400, 'content-type': 'text/plain; charset=utf-8' })");
-    expect(reset).toContain('end(`Bad request: ${error.message}\\n`)');
-    expect(reset).toMatch(
-      /catch \(e\) \{\n\s*try \{\n\s*wirescryStream\.close\(require\('http2'\)\.constants\.NGHTTP2_PROTOCOL_ERROR\)/,
-    );
-    // After Mockttp's own report, which is left as it was.
-    expect(reset.indexOf('this.handleInvalidHttp2Request(error, h2Session);')).toBeLessThan(
-      reset.indexOf('wirescryStream'),
-    );
+  it('gives the reason only on a stream still open', () => {
+    const reason = LISTEN_EDITS[1]!.replace;
+    expect(reason).toContain('!stream.destroyed && !stream.closed && !stream.headersSent');
+    expect(reason).toContain("respond({ ':status': 400, 'content-type': 'text/plain; charset=utf-8' })");
+    expect(reason).toContain('end(`Bad request: ${error.message}\\n`)');
   });
 });
 
