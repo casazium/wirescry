@@ -129,7 +129,9 @@ link_users() {
 }
 tell_apps() {
   t=""; if command -v timeout >/dev/null; then t="timeout 60"; fi
-  $t am broadcast -a android.security.action.TRUST_STORE_CHANGED </dev/null >/dev/null 2>&1 &
+  # Before Android 8 this news had another name (AOSP's KeyChain.java).
+  if [ "$(getprop ro.build.version.sdk)" -lt 26 ]; then c=android.security.STORAGE_CHANGED; else c=android.security.action.TRUST_STORE_CHANGED; fi
+  $t am broadcast -a $c </dev/null >/dev/null 2>&1 &
   k=0
   while [ $k -lt 20 ] && kill -0 $! 2>/dev/null; do k=$((k+1)); sleep 0.1; done
 }
