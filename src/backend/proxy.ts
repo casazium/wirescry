@@ -766,7 +766,7 @@ async function startListener(
     if (data.downstreamAborted) {
       // The client went away and Mockttp dropped the upstream request: not the server's
       // fault, and the 'abort' event records it. Only Mockttp's error text is left to remove.
-      if (answered.has(id) || brokenMidBody.has(id)) brokenMidBody.set(id, tail);
+      if (answered.has(id) || brokenMidBody.has(id)) brokeMidBody(id, tail);
       else {
         clientGone.add(id);
         // Mockttp's error reply normally follows at once and clears it; this is in case it never
@@ -776,7 +776,7 @@ async function startListener(
       return;
     }
     upstreamErrors.set(id, error);
-    if (answered.has(id)) brokenMidBody.set(id, tail);
+    if (answered.has(id)) brokeMidBody(id, tail);
   });
 
   // Bodies stream into the store chunk by chunk, so large ones never sit in memory whole.
@@ -845,6 +845,15 @@ async function startListener(
         ? { ...existing, requestBody: info, summary: { ...existing.summary, requestReceived: undefined } }
         : { ...existing, responseBody: info, summary: { ...existing.summary, responseSize: info?.size } },
     );
+  };
+
+  // Notes that a response broke part way through, and opens its body if no bytes have come yet: the
+  // last batch can come before the 'abort' event, and is kept only for an open body.
+  const brokeMidBody = (id: string, tail: string | undefined): void => {
+    const key = `${id}:response`;
+    if (!brokenMidBody.has(id) && !writers.has(key) && !store.get(id)?.responseBody)
+      writers.set(key, bodies.open(id, 'response'));
+    brokenMidBody.set(id, tail);
   };
 
   const onBodyData = (side: BodySide, data: mockttp.BodyData): void => {
@@ -988,7 +997,10 @@ async function startListener(
     }
     if (brokenMidBody.has(res.id)) {
       // Late chunks for this response are still ignored for a moment, then forget it.
-      setTimeout(() => brokenMidBody.delete(res.id), 5000).unref();
+      setTimeout(() => {
+        finishBody(res.id, 'response', false);
+        brokenMidBody.delete(res.id);
+      }, 5000).unref();
     }
     const code = upstream?.code ?? errorCode;
     const responseType = mediaType(res.headers['content-type']);
@@ -1060,11 +1072,13 @@ async function startListener(
     // When the response had started (the server broke off, or the client left), its last
     // bytes can still come after this event, even if none have yet: Mockttp sends them in one
     // batch when the response closes. The body-data handler stores that batch as incomplete
-    // (minus any error text); if none comes, the body is finished after a moment.
+    // (minus any error text); if none comes, the body is finished after a moment. When a rule event
+    // noted the break first, it opened the body, and the batch may have come and finished it
+    // since: opening it again would replace it with an empty one.
     const responseKey = `${req.id}:response`;
     if (!partial) finishBody(req.id, 'response', false);
     else {
-      if (!writers.has(responseKey) && store.get(req.id)) {
+      if (!brokenMidBody.has(req.id) && !writers.has(responseKey) && store.get(req.id)) {
         writers.set(responseKey, bodies.open(req.id, 'response'));
       }
       setTimeout(() => finishBody(req.id, 'response', false), LATE_BODY_MS).unref();
