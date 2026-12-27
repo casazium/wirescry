@@ -4,6 +4,10 @@ A desktop tool for seeing, debugging and rewriting HTTP traffic. Built with Elec
 
 **To use Wirescry,** [download it](https://github.com/casazium/wirescry-releases/releases/latest) for macOS, Windows or Linux (free, no account), and see the [documentation](https://docs.casazium.com/docs/wirescry/intro) to get started. [casazium.com/wirescry](https://casazium.com/wirescry) has an overview and Wirescry Pro.
 
+<a href="https://youtu.be/6rM3DlTehiE"><img src="docs/demo-video.jpg" width="640" alt="Video: Why did checkout fail? Wirescry finds the reason."></a>
+
+[Watch the demo](https://youtu.be/6rM3DlTehiE) (1:34, captions, no sound): a shop's checkout fails, and Wirescry finds the reason and tests the fix.
+
 The rest of this README is for building and working on it. [FEATURES.md](FEATURES.md) has the plan.
 
 ## Requirements
