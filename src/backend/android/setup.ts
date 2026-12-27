@@ -29,7 +29,10 @@ export interface AndroidSetupOptions {
   readInfo?: (endpoint: AdbEndpoint, serial: string) => Promise<DeviceInfo>;
   /** Called whenever status() changes. */
   onStatusChange?: () => void;
-  /** Waits between tries to reach the server after losing it; the last repeats. */
+  /**
+   * Waits between tries to reach the server after losing it, and to read a device that couldn't
+   * be read; the last repeats.
+   */
   retryDelaysMs?: number[];
   /**
    * Whether start() starts an ADB server when none is running (default true). The app passes
@@ -92,6 +95,8 @@ export class AndroidSetup {
   private readonly reading = new Map<string, number>();
   /** Devices to read again once the read now running ends. */
   private readonly readAgain = new Set<string>();
+  /** Connected devices not read yet: reads that failed in a row, and the timer to try again. */
+  private readonly unread = new Map<string, { count: number; timer: NodeJS.Timeout }>();
   /** Connects run one after another, so two never start a server at once. */
   private queue: Promise<void> = Promise.resolve();
   private tracker: DeviceTracker | undefined;
@@ -237,6 +242,7 @@ export class AndroidSetup {
     clearInterval(this.pollTimer);
     clearTimeout(this.refusalsTimer);
     this.refusalsTimer = undefined;
+    for (const key of [...this.unread.keys()]) this.forgetUnread(key);
     for (const failed of this.systemFailures.values()) clearTimeout(failed.timer);
     this.systemFailures.clear();
     for (const away of this.away.values()) clearTimeout(away.timer);
@@ -497,6 +503,7 @@ export class AndroidSetup {
     this.listed = false;
     // Read every device afresh after a reconnect or "Check again".
     this.info.clear();
+    for (const key of [...this.unread.keys()]) this.forgetUnread(key);
     // Only when it may start a server: a retry that just looks would flicker the reason away.
     if (startServer && this.current.state !== 'ready') this.set({ ...this.current, state: 'starting' });
     const server = await ensureAdbServer({
@@ -544,6 +551,8 @@ export class AndroidSetup {
         // Forget transports that have gone; a reconnected device is read again.
         const listed = new Set(lines.map(infoKey));
         for (const key of this.info.keys()) if (!listed.has(key)) this.info.delete(key);
+        const readable = new Set(lines.filter((l) => l.state === 'device').map(infoKey));
+        for (const key of [...this.unread.keys()]) if (!readable.has(key)) this.forgetUnread(key);
         for (const line of lines) if (line.state === 'device') this.readInfo(line, generation);
         this.publishDevices();
       },
@@ -951,7 +960,10 @@ export class AndroidSetup {
       if (again) this.readAgain.add(key);
       return;
     }
-    if ((this.info.has(key) && !again) || !this.endpoint) return;
+    // One that couldn't be read is waiting for its next try, unless it went offline meanwhile.
+    const known = this.info.get(key);
+    const settled = known && (!('error' in known) || this.unread.has(key));
+    if ((settled && !again) || !this.endpoint) return;
     this.reading.set(key, generation);
     const read = this.options.readInfo ?? ((endpoint, serial) => readDeviceInfo(endpoint, serial));
     read(this.endpoint, line.serial)
@@ -971,9 +983,38 @@ export class AndroidSetup {
           this.options.log?.(`couldn't read ${line.serial} again: ${result.error}`);
         } else {
           this.info.set(key, result);
+          if ('error' in result) this.readLater(line, generation);
+          else this.forgetUnread(key);
         }
-        this.publishDevices();
+        // Failing again for the same reason changes nothing shown.
+        const same = before && 'error' in before && 'error' in result && before.error === result.error;
+        if (!same) this.publishDevices();
         if (this.readAgain.delete(key)) this.readInfo(line, generation, true);
       });
+  }
+
+  /**
+   * A device that couldn't be read is tried again for as long as it's connected: one that's
+   * starting up is listed before Android can answer, and a capturing one has no internet until
+   * it's read and its tunnel is back.
+   */
+  private readLater(line: AdbDeviceLine, generation: number): void {
+    const key = infoKey(line);
+    // Its connection may have gone (or it needs approval) while it was being read.
+    if (this.stopped || !this.lines.some((l) => infoKey(l) === key && l.state === 'device')) return;
+    const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS;
+    const count = this.unread.get(key)?.count ?? 0;
+    this.forgetUnread(key);
+    const timer = setTimeout(
+      () => this.readInfo(line, generation, true),
+      delays[Math.min(count, delays.length - 1)]!,
+    );
+    timer.unref?.();
+    this.unread.set(key, { count: count + 1, timer });
+  }
+
+  private forgetUnread(key: string): void {
+    clearTimeout(this.unread.get(key)?.timer);
+    this.unread.delete(key);
   }
 }

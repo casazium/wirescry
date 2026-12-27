@@ -160,6 +160,100 @@ describe('Android setup', () => {
     expect(setup.status().devices[1]?.apiLevel).toBeUndefined();
   });
 
+  it('reads a device that was still starting up again by itself, until it can', async () => {
+    const { fake, setList } = await listServer();
+    let reads = 0;
+    const { setup } = setupWith({
+      endpoint: () => fake.endpoint,
+      readInfo: async () => {
+        reads += 1;
+        if (reads < 4) throw new Error("cmd: Can't find service: settings");
+        return PIXEL;
+      },
+    });
+    await setup.start();
+    // The list is sent once: nothing but Wirescry's own retry reads it again.
+    setList('emulator-5554\tdevice transport_id:2\n');
+    await expect.poll(() => setup.status().devices[0]?.error).toMatch(/Can't find service/);
+    await expect.poll(() => setup.status().devices[0]?.id).toBeTruthy();
+    expect(setup.status().devices[0]).toMatchObject({ state: 'ready', label: 'Pixel 8', apiLevel: 34 });
+    expect(setup.status().devices[0]?.error).toBeUndefined();
+    // Read now, so it's left alone.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(reads).toBe(4);
+  });
+
+  it('waits longer between tries, and tells the window nothing new while they fail the same way', async () => {
+    const { fake, setList } = await listServer();
+    const times: number[] = [];
+    const { setup, changes } = setupWith({
+      endpoint: () => fake.endpoint,
+      retryDelaysMs: [10, 150],
+      readInfo: async () => {
+        times.push(performance.now());
+        throw new Error('closed');
+      },
+    });
+    await setup.start();
+    setList('R58\tdevice transport_id:4\n');
+    await expect.poll(() => setup.status().devices[0]?.error).toMatch(/closed/);
+    const shown = changes();
+    await expect.poll(() => times.length).toBe(4);
+    // Timers may fire a little early, never this much.
+    expect(times[2]! - times[1]!).toBeGreaterThan(120);
+    expect(times[3]! - times[2]!).toBeGreaterThan(120);
+    expect(changes()).toBe(shown);
+  });
+
+  it.each([
+    ['unplugged', ''],
+    ['offline', 'R58\toffline transport_id:4\n'],
+    ['waiting for approval', 'R58\tunauthorized transport_id:4\n'],
+  ])('stops trying to read a device that is %s, and reads it when it is back', async (_name, away) => {
+    const { fake, setList } = await listServer();
+    let reads = 0;
+    let ready = false;
+    const { setup } = setupWith({
+      endpoint: () => fake.endpoint,
+      readInfo: async () => {
+        reads += 1;
+        if (!ready) throw new Error('closed');
+        return PIXEL;
+      },
+    });
+    await setup.start();
+    setList('R58\tdevice transport_id:4\n');
+    await expect.poll(() => reads).toBeGreaterThan(1);
+    setList(away);
+    await expect.poll(() => setup.status().devices[0]?.state).toBe(away ? away.split(/\s/)[1] : undefined);
+    const before = reads;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(reads).toBe(before);
+    ready = true;
+    setList('R58\tdevice transport_id:4\n');
+    await expect.poll(() => setup.status().devices[0]?.id).toBeTruthy();
+    expect(reads).toBe(before + 1);
+  });
+
+  it('stops trying to read a device once stopped', async () => {
+    const { fake, setList } = await listServer();
+    let reads = 0;
+    const { setup } = setupWith({
+      endpoint: () => fake.endpoint,
+      readInfo: async () => {
+        reads += 1;
+        throw new Error('closed');
+      },
+    });
+    await setup.start();
+    setList('R58\tdevice transport_id:4\n');
+    await expect.poll(() => reads).toBeGreaterThan(1);
+    setup.stop();
+    const before = reads;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(reads).toBe(before);
+  });
+
   it('reads a device again after "Check again" during a read', async () => {
     const { fake, setList } = await listServer();
     const pending: Array<(info: DeviceInfo) => void> = [];
