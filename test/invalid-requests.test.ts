@@ -3,6 +3,7 @@ import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
+import { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import os from 'node:os';
 import path from 'node:path';
@@ -617,19 +618,43 @@ describe('requests the proxy cannot read', () => {
   });
 
   it('shows no status for an HTTP/2 request it cannot read that the client reset at once, and goes on', async () => {
-    const session = http2.connect('http://example.com', {
-      createConnection: () => net.connect(backend.proxyPort, '127.0.0.1'),
+    // Node may send the request and its reset in two writes, and then the 400 can go out between them.
+    // So what the client writes is held here meanwhile, and goes to the proxy in one.
+    const socket = net.connect(backend.proxyPort, '127.0.0.1');
+    let held: Buffer[] | undefined;
+    const connection = new Duplex({
+      read: () => undefined,
+      write(chunk: Buffer, _encoding, done) {
+        if (held) held.push(chunk);
+        else socket.write(chunk);
+        done();
+      },
+      destroy(error, done) {
+        socket.destroy();
+        done(error);
+      },
     });
+    socket.on('data', (chunk) => connection.push(chunk));
+    socket.on('end', () => connection.push(null));
+    socket.on('error', () => connection.destroy());
+    const session = http2.connect('http://example.com', { createConnection: () => connection });
     session.on('error', () => undefined);
     try {
       await new Promise((resolve) => session.once('connect', resolve));
-      // The request and its reset go in one write, so the stream is closed before Mockttp sees it. A
-      // reset with NO_ERROR leaves it closed but not destroyed: answering it then throws.
+      // In one write, the stream is closed before Mockttp sees it. A reset with NO_ERROR leaves it
+      // closed but not destroyed: answering it then throws.
+      held = [];
       const req = session.request({ ':path': '/h2-bad-reset', ':authority': 'example.com:abc' });
       req.on('error', () => undefined);
       const closed = new Promise((resolve) => req.once('close', resolve));
       req.close(http2.constants.NGHTTP2_NO_ERROR);
       await closed;
+      const together = Buffer.concat(held);
+      held = undefined;
+      // The request's HEADERS frame and the RST_STREAM, 13 bytes, at its end.
+      expect(together.length).toBeGreaterThan(9 + 13);
+      expect(together.at(-13 + 3)).toBe(0x3);
+      socket.write(together);
       const row = await invalidAt('/h2-bad-reset');
       expect(row.status).toBeUndefined();
       // The backend is still there, and so is the session.
