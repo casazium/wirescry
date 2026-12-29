@@ -107,6 +107,8 @@ Needs a paid Azure subscription and an [Artifact Signing](https://learn.microsof
 | `AZURE_SIGNING_PROFILE`   | Certificate profile name                                                        |
 | `AZURE_SIGNING_PUBLISHER` | The publisher name on the certificate, exactly as validated                     |
 
+Releases use the `casazium-public` profile, validated as **Casazium**. The Basic plan allows one Public Trust profile, so changing identity means deleting that profile and creating another, then updating `AZURE_SIGNING_PROFILE` and `AZURE_SIGNING_PUBLISHER`.
+
 New Windows releases show a SmartScreen warning until they build reputation. No certificate type avoids this since 2024; signing every release with the same identity is what builds it.
 
 ### Linux
@@ -129,7 +131,7 @@ Anyone who can push a branch to this repo and start a manual run could change th
 ## How updates work
 
 - The app checks `casazium/wirescry-releases` 30 seconds after launch and every 6 hours, downloads a newer version in the background, and asks to restart when it's ready. Otherwise it installs on the next quit. **Check for Updates…** (app menu on macOS, Help on Windows and Linux) checks on demand.
-- Update files come over HTTPS from GitHub and are verified by SHA-512. On macOS the update must be signed by the same Developer ID as the running app, so **unsigned builds can't update themselves**. On Windows, signed builds check the installer is signed by one of the identities in `electron-builder.cjs` (`windowsPublishers`): Robert Casazza, pinned by name, organization and country, and a placeholder for Casazium. Before moving Windows signing to the Casazium identity, replace the placeholder with the exact certificate subject from a test-signed build, and ship a release with it first; otherwise installed copies refuse the first Casazium-signed update.
+- Update files come over HTTPS from GitHub and are verified by SHA-512. On macOS the update must be signed by the same Developer ID as the running app, so **unsigned builds can't update themselves**. On Windows, signed builds check the installer is signed by one of the identities in `electron-builder.cjs` (`windowsPublishers`): Casazium, which signs releases after 0.1.62, and Robert Casazza, which signed the earlier ones. Both are pinned by name, organization and country. Before signing as anyone else, ship a release that lists the new certificate's exact subject first; otherwise installed copies refuse the first update signed with it.
 - Updates are off in development, for `.deb` installs (reinstall instead), and when `WIRESCRY_DISABLE_UPDATES` is set.
 - Update checks and errors are written to the log (**Help → Show Log File**).
 
