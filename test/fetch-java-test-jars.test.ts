@@ -318,7 +318,8 @@ describe('the Java agent workflow’s jar cache', () => {
         }
       }
     }
-    expect(savers).toEqual(['java-agent.yml versions']);
+    // Its macOS job runs the same steps (checked in java-agent-workflow.test.ts).
+    expect(savers).toEqual(['java-agent.yml versions', 'java-agent.yml macos']);
   });
 
   it('runs when the fetch script changes', () => {
